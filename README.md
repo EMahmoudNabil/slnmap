@@ -129,21 +129,21 @@ call.
 
 | Tool | Parameters | Description |
 |---|---|---|
-| `find_symbol` | `query` *(required)*, `kind` *(optional)* | Search symbols by name or FQN, case-insensitive substring; returns kind, FQN, and file for up to 20 matches. |
+| `find_symbol` | `query` *(required)*, `kind` *(optional)*, `offset` *(optional, default 0)* | Search symbols by name or FQN, case-insensitive substring; returns kind, FQN, and file — 20 per call (50 with a `kind` filter), with the exact total and the `offset` of the next page. |
 | `get_architecture_overview` | *(none)* | Projects, project-to-project dependencies, node/edge counts by kind, and top-level namespaces. |
 | `get_symbol_source` | `fqn` *(required)*, `context_lines` *(optional, 0–20, default 5)* | Print a symbol's source, read from its file at the declaration span. |
-| `find_usages` | `fqn` *(required)* | Where a symbol is called or referenced — containing member, file, and line, up to 50. |
+| `find_usages` | `fqn` *(required)*, `includeImplementations` *(optional, default false)*, `offset` *(optional, default 0)* | Where a symbol is called or referenced — containing member, and the file and line of its first reference to the symbol; 50 per call, with the `offset` of the next page. On a property or field, the first page adds a separate, clearly labelled section of DTO members a Mapster / AutoMapper mapping may fill by name. |
 | `get_dependencies` | `fqn` *(required)*, `direction` *(optional: `outgoing`/`incoming`, default `outgoing`)*, `depth` *(optional, 1–3, default 1)* | A symbol's dependencies grouped by relationship kind (Calls, Implements, Inherits, References). |
-| `find_implementations` | `fqn` *(required)* | Concrete types implementing an interface / deriving from a base, or members overriding a virtual/interface member. |
-| `get_type_hierarchy` | `fqn` *(required)*, `direction` *(optional: `up`/`down`/`both`, default `both`)*, `depth` *(optional, 1–10, default 5)* | Base and/or derived type tree as an indented text tree. |
+| `find_implementations` | `fqn` *(required)* | Concrete types implementing an interface / deriving from a base, or members overriding a virtual/interface member. Also accepts an external type (from a package or the framework) by FQN or bare name. |
+| `get_type_hierarchy` | `fqn` *(required)*, `direction` *(optional: `up`/`down`/`both`, default `both`)*, `depth` *(optional, 1–10, default 5)* | Base and/or derived type tree as an indented text tree. Going up, base types and interfaces from packages or the framework appear as `[external]` lines (`[unresolved]` when the project isn't restored). |
 | `get_project_dependencies` | `project` *(optional, default `all`)* | Project-to-project reference map with cross-project reference counts and a hotspot line. |
-| `impact_analysis` | `fqn` *(required)* | Every symbol that transitively depends on the given one (depth 5) — counts first, then nearest-first. |
+| `impact_analysis` | `fqn` *(required)* | Every symbol that transitively depends on the given one (depth 5) — counts first, then nearest-first. On a property or field, a separate section (never counted as dependents) lists DTO members a Mapster / AutoMapper mapping may fill by name. |
 | `find_tests_for_symbol` | `fqn` *(required)* | Test members that transitively exercise a symbol, grouped by project with file:line. |
 | `find_circular_dependencies` | `scope` *(optional: `project`/`namespace`, default `project`)* | Dependency cycles reported as path chains, worst offenders first. |
 | `list_endpoints` | `verb` *(optional: `GET`/`POST`/`PUT`/`DELETE`/`PATCH`)*, `prefix` *(optional route prefix, e.g. `/api/sellers`)* | HTTP endpoints (Minimal APIs + attribute-routed controllers) grouped by project: `VERB /route → handler — file:line`; unresolved registrations and conventionally-routed controllers disclosed in trailing notes. |
-| `find_endpoint` | `route` *(required: a template or a concrete path)*, `verb` *(optional)* | Endpoints matching a route — case-insensitive, `{param}` holes bind concrete segments; a miss suggests near matches. After `slnmap link`, also lists its frontend callers. |
+| `find_endpoint` | `route` *(required: a template or a concrete path)*, `verb` *(optional)* | Endpoints matching a route — case-insensitive, `{param}` holes bind concrete segments the parameter's route constraint accepts (`/api/orders/status-options` does not bind `{id:int}`), optional `{id?}` segments may be absent and a catch-all `{*path}` takes the rest of the path; a miss suggests near matches and names endpoints a constraint rejected. After `slnmap link`, also lists its frontend callers. |
 | `find_orphan_calls` | `category` *(optional: `no-match`/`verb-mismatch`/`verb-unknown`)* | Frontend call sites with no matching endpoint, grouped by exact reason — computed live, always current even if `slnmap link` hasn't run since the last change. |
-| `list_frontend_callsites` | `verb` *(optional)*, `prefix` *(optional)* | Every frontend HTTP call site with its live linking status — the endpoint(s) it hits, or why it doesn't. |
+| `list_frontend_callsites` | `verb` *(optional)*, `prefix` *(optional)*, `unresolved` *(optional, default false)*, `reason` *(optional)*, `offset` *(optional, default 0)* | Every frontend HTTP call site with its live linking status — the endpoint(s) it hits, or why it doesn't; paged. With `unresolved` (or a `reason`), the call sites the extractor could not resolve, grouped by reason with a count per reason. |
 | `find_unused_symbols` | `scope` *(optional: a project name or `all`, default `all`)*, `kind` *(optional: `Class`/`Interface`/`Struct`/`Record`/`Enum`/`Delegate`/`Method`/`Property`/`Field`/`Event`)* | Public/internal symbols with zero incoming references. Leads with a caveat (zero static references is not dead code); overrides, interface implementations, entry points, tests and generated files are excluded and counted. |
 | `get_attribute_usages` | `attribute` *(required: short or fully qualified name)* | Where an attribute is applied — types, members, parameters/return values (attributed to their member), assembly-level (to the project) — grouped by project with file:line. |
 | `get_di_registrations` | `project` *(optional, default `all`)*, `type` *(optional: substring of the service or implementation FQN)* | DI registrations as `service -> implementation [lifetime]`, grouped by project with file:line; registrations that can't be read statically are listed separately. |
@@ -164,7 +164,7 @@ slnmap link                      # join frontend call sites to the C# endpoints 
 slnmap check                     # CI gate: fail on new orphan frontend calls, project cycles, unrestored projects
 slnmap watch <solution>          # analyze once, then keep a warm workspace and re-analyze on save
 slnmap serve                     # serve the graph to MCP clients over stdio
-slnmap status                    # show node/edge counts and when it was last analyzed
+slnmap status                    # show node/edge counts, when it was last analyzed, and the commit it was built from
 slnmap viz                       # export the graph as a self-contained interactive HTML file
 slnmap doctor                    # check the environment can run Slnmap
 ```
@@ -176,6 +176,12 @@ These nine verbs are the whole CLI. Symbol, usage, and impact querying is MCP-on
 `--route-prefix <prefix>` (see [route conventions](#what-you-can-ask)). `-v`/`--verbose` prints per-document
 progress on its own line per update — useful in an interactive terminal, but it floods piped or
 redirected output (logs, CI), so omit it there.
+
+`analyze` and `analyze-ts` record the git commit, branch and dirty state of the repository they
+read (nothing is recorded without git, and an analysis never fails because of it). `status` shows
+them, and when the repository's HEAD has moved on since, every MCP answer starts with a one-line
+warning that the graph may be stale — a graph from another branch otherwise answers "no usages" or
+"unknown endpoint" with full confidence.
 
 ## Frontend call sites (`analyze-ts`)
 
@@ -204,6 +210,13 @@ dropped or guessed at. A fluent method chain (two HTTP-verb-named calls register
 statement, e.g. an Express `app.use(...).get(A).get(B)` shape) is disambiguated per link, never
 collapsed. Ask your agent to find a frontend call site by route the same way it already finds C#
 symbols.
+
+Leave files out of the walk with `--exclude <glob>` (repeatable; `*`, `?`, `**`, `{a,b}`; a folder
+name excludes everything under it), or add the common test conventions with `--exclude-tests`
+(`**/__tests__/**`, `**/__mocks__/**`, `**/*.test.*`, `**/*.spec.*`, `**/*.cy.*`, `**/e2e/**`,
+`**/cypress/**`). Test code is walked by default: an API call in a spec really does use the
+endpoint. Excluded files still resolve imports; only their own call sites are skipped. The summary
+says how many files were excluded and names a glob that matched nothing.
 
 **Known limits:** a fully-constant `+`-built URL (every operand a literal or `const`, e.g.
 `'/api' + '/users'`) still folds to a real route template, same as always — but the moment any
@@ -322,6 +335,13 @@ about (or check for) new versions. To update:
 ```console
 dotnet tool update -g Slnmap
 ```
+
+**On Windows, close your MCP clients first.** Every running `slnmap serve` (one per open MCP
+client — Claude Code, Cursor, …) keeps `slnmap.exe` and its DLLs open, and Windows does not let an
+open file be replaced, so the update fails while any of them is running. Quit the clients (or stop
+the `serve` processes), update, then start them again. If the tools don't come back in a client
+that stayed open, reconnect the server from the client (for example `/mcp` in Claude Code). When
+you are already on the latest version, `dotnet tool update` changes nothing.
 
 To hear about releases, watch the GitHub repo (**Watch → Custom → Releases**); each release ships
 with notes in the [changelog](CHANGELOG.md). After a major-version update, re-run
