@@ -10,6 +10,9 @@ internal sealed record DocumentResult(
     IReadOnlyList<RelationshipEdge> Edges,
     IReadOnlyList<string> Warnings)
 {
+    /// <summary>Object-mapper calls pairing a source type with a destination type (schema v3).</summary>
+    public IReadOnlyList<MappingPair> MappingPairs { get; init; } = [];
+
     /// <summary>
     /// What this document's walk found but could not model. Counters are derived from these over
     /// the merged graph (never summed per run), so they survive incremental re-analysis.
@@ -28,7 +31,7 @@ internal sealed record DocumentResult(
 /// containment/hierarchy edges; bodies produce call and reference edges via the semantic model.
 /// Nodes for edge endpoints in other files are emitted too — the graph deduplicates by id.
 /// </summary>
-internal sealed class DocumentWalker
+internal sealed partial class DocumentWalker
 {
     private readonly SemanticModel _model;
     private readonly string _projectNodeId;
@@ -75,6 +78,7 @@ internal sealed class DocumentWalker
         walker.Visit(root);
         return new DocumentResult(walker._nodes, walker._edges, walker._warnings)
         {
+            MappingPairs = walker._mappingPairs,
             Disclosures = walker._disclosures,
             AttributeUsages = walker._attributeUsages,
             DiRegistrations = walker._diRegistrations,
@@ -276,6 +280,8 @@ internal sealed class DocumentWalker
                 invocation.SpanStart,
                 _projectName));
         }
+
+        RecordMappingPair(invocation, method);
 
         // Minimal-API endpoint registrations (Map* calls) would otherwise die at the external-target
         // early return below — the framework Map* is not in source. Handled additively, before the

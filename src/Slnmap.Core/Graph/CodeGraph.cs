@@ -6,7 +6,7 @@ namespace Slnmap.Core.Graph;
 /// In-memory code graph: symbols and the relationships between them.
 /// Nodes are keyed by id; edges are deduplicated by value. Not thread-safe.
 /// </summary>
-public sealed class CodeGraph
+public sealed partial class CodeGraph
 {
     private readonly Dictionary<string, SymbolNode> _nodes = new(StringComparer.Ordinal);
     private readonly HashSet<RelationshipEdge> _edges = [];
@@ -38,7 +38,8 @@ public sealed class CodeGraph
     public IEnumerable<Disclosure> Disclosures => _disclosures;
 
     /// <summary>Total number of file-owned facts across all fact kinds.</summary>
-    public int FactCount => _externalCalls.Count + _diRegistrations.Count + _attributeUsages.Count + _disclosures.Count;
+    public int FactCount => _mappingPairs.Count
+        + _externalCalls.Count + _diRegistrations.Count + _attributeUsages.Count + _disclosures.Count;
 
     public bool AddDisclosure(Disclosure disclosure)
     {
@@ -76,6 +77,8 @@ public sealed class CodeGraph
     public void CopyFactsFrom(CodeGraph source, Func<string, bool>? keepFile = null)
     {
         ArgumentNullException.ThrowIfNull(source);
+        CopyMappingPairsFrom(source, keepFile);
+
         foreach (var call in source._externalCalls)
         {
             if (keepFile is null || keepFile(call.FilePath))
@@ -113,7 +116,8 @@ public sealed class CodeGraph
     public bool FactsEqual(CodeGraph other)
     {
         ArgumentNullException.ThrowIfNull(other);
-        return _externalCalls.SetEquals(other._externalCalls)
+        return MappingPairsEqual(other)
+            && _externalCalls.SetEquals(other._externalCalls)
             && _diRegistrations.SetEquals(other._diRegistrations)
             && _attributeUsages.SetEquals(other._attributeUsages)
             && _disclosures.SetEquals(other._disclosures);
