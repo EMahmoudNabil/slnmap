@@ -31,7 +31,7 @@ public sealed partial class SlnmapQueries
             {
                 return ToolFailure.InvalidParameter(
                     "verb",
-                    ["verb", "prefix"],
+                    ToolParameters.Of(nameof(SlnmapTools.ListEndpoints)),
                     $"Unknown verb '{verb}'. Valid verbs: {string.Join(", ", KnownVerbs)}.");
             }
         }
@@ -91,7 +91,7 @@ public sealed partial class SlnmapQueries
         {
             return ToolFailure.MissingParameter(
                 "route",
-                ["route", "verb"],
+                ToolParameters.Of(nameof(SlnmapTools.FindEndpoint)),
                 "Provide a route in 'route', e.g. {\"route\": \"/api/sellers/{id}\"} — a concrete path like \"/api/sellers/42\" also matches its template.");
         }
 
@@ -103,7 +103,7 @@ public sealed partial class SlnmapQueries
             {
                 return ToolFailure.InvalidParameter(
                     "verb",
-                    ["route", "verb"],
+                    ToolParameters.Of(nameof(SlnmapTools.FindEndpoint)),
                     $"Unknown verb '{verb}'. Valid verbs: {string.Join(", ", KnownVerbs)}.");
             }
         }

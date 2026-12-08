@@ -42,12 +42,18 @@ public interface IGraphStore : IAsyncDisposable
 
     /// <summary>
     /// Finds up to <paramref name="limit"/> nodes whose name or fully qualified name matches
-    /// <paramref name="pattern"/> (SQL LIKE semantics, <c>%</c> and <c>_</c> wildcards).
+    /// <paramref name="pattern"/> (SQL LIKE semantics, <c>%</c> and <c>_</c> wildcards), shortest
+    /// FQN first, then by FQN, then by id — a stable order, so <paramref name="offset"/> (the number
+    /// of matches to skip) pages through it.
     /// </summary>
     Task<IReadOnlyList<SymbolNode>> FindNodesAsync(
         string pattern,
         int limit = 50,
+        int offset = 0,
         CancellationToken cancellationToken = default);
+
+    /// <summary>How many nodes <see cref="FindNodesAsync"/> matches for <paramref name="pattern"/>, with no limit.</summary>
+    Task<int> CountNodesAsync(string pattern, CancellationToken cancellationToken = default);
 
     /// <summary>Returns edges touching <paramref name="nodeId"/> in the given direction, optionally filtered by kind.</summary>
     Task<IReadOnlyList<RelationshipEdge>> GetEdgesAsync(

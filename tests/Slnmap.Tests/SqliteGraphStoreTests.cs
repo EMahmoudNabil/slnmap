@@ -162,6 +162,38 @@ public sealed class SqliteGraphStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task FindNodes_OffsetPagesThroughEveryMatchOnce_AndCountNodesGivesTheTotal()
+    {
+        var graph = new CodeGraph();
+        for (int i = 0; i < 5; i++)
+        {
+            graph.AddNode(Type($"Widget{i}"));
+        }
+
+        // Two nodes sharing one FQN: only the id tie-break keeps the order total, so no page repeats one.
+        graph.AddNode(Type("WidgetTwin"));
+        graph.AddNode(Type("WidgetTwin", NodeKind.Interface));
+        graph.AddNode(Type("Gadget"));
+
+        await using var store = NewStore();
+        await store.SaveAsync(graph, [], NoMeta);
+
+        Assert.Equal(7, await store.CountNodesAsync("Widget%"));
+        Assert.Equal(0, await store.CountNodesAsync("Nothing%"));
+
+        var all = await store.FindNodesAsync("Widget%", limit: 50);
+        var paged = new List<SymbolNode>();
+        for (int offset = 0; offset < 7; offset += 2)
+        {
+            paged.AddRange(await store.FindNodesAsync("Widget%", limit: 2, offset: offset));
+        }
+
+        Assert.Equal(all.Select(static n => n.Id), paged.Select(static n => n.Id));
+        Assert.Equal(7, paged.Select(static n => n.Id).Distinct(StringComparer.Ordinal).Count());
+        Assert.Empty(await store.FindNodesAsync("Widget%", limit: 2, offset: 7));
+    }
+
+    [Fact]
     public async Task GetEdges_FiltersByDirectionAndKind()
     {
         var a = Type("A");
