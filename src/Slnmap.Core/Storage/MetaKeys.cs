@@ -19,6 +19,46 @@ public static class MetaKeys
     public const string ToolVersion = "tool_version";
 
     /// <summary>
+    /// Full SHA of HEAD in the git repository containing the solution when <c>analyze</c> last ran
+    /// (issue S-011). Absent when the solution is not in a git repository, git is not installed, or
+    /// git failed — <c>analyze</c> records nothing then and never fails because of it. Every
+    /// <c>analyze</c> run rewrites or removes all four <c>git_*</c> keys together, so they always
+    /// describe the same run. See <see cref="Slnmap.Core.Provenance.GraphProvenance"/>.
+    /// </summary>
+    public const string GitCommit = "git_commit";
+
+    /// <summary>The branch HEAD was on at <see cref="GitCommit"/> (short name, e.g. <c>main</c>); absent on a detached HEAD.</summary>
+    public const string GitBranch = "git_branch";
+
+    /// <summary>
+    /// <c>"true"</c> when the work tree had uncommitted changes (tracked or untracked files) at
+    /// <see cref="GitCommit"/>, <c>"false"</c> when clean; absent when git could not tell in time.
+    /// </summary>
+    public const string GitDirty = "git_dirty";
+
+    /// <summary>
+    /// Absolute path of the working-tree root of the repository <see cref="GitCommit"/> was read
+    /// from — where the MCP server checks the current HEAD to warn about a stale graph.
+    /// </summary>
+    public const string GitRepoRoot = "git_repo_root";
+
+    /// <summary>
+    /// <see cref="GitCommit"/>'s counterpart for the frontend root <c>analyze-ts</c> last read — it
+    /// may live in a different repository than the solution. Every <c>analyze-ts</c> run rewrites
+    /// or removes all four <c>frontend_git_*</c> keys together.
+    /// </summary>
+    public const string FrontendGitCommit = "frontend_git_commit";
+
+    /// <summary><see cref="GitBranch"/>'s counterpart for the frontend repository.</summary>
+    public const string FrontendGitBranch = "frontend_git_branch";
+
+    /// <summary><see cref="GitDirty"/>'s counterpart for the frontend repository.</summary>
+    public const string FrontendGitDirty = "frontend_git_dirty";
+
+    /// <summary><see cref="GitRepoRoot"/>'s counterpart for the frontend repository.</summary>
+    public const string FrontendGitRepoRoot = "frontend_git_repo_root";
+
+    /// <summary>
     /// Count of endpoint registrations the last analysis could not resolve statically (counted,
     /// never guessed — see the endpoint-nodes design). Absent or "0" when everything resolved.
     /// </summary>
