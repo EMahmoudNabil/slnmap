@@ -3,7 +3,7 @@ using Slnmap.Core.Graph;
 namespace Slnmap.Core.Storage;
 
 /// <summary>Persists and queries a code graph.</summary>
-public interface IGraphStore : IAsyncDisposable
+public partial interface IGraphStore : IAsyncDisposable
 {
     /// <summary>
     /// Ensures the database file and schema exist (creating an empty graph if absent).

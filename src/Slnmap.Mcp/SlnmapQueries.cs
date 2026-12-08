@@ -295,7 +295,8 @@ public sealed partial class SlnmapQueries
             : $"{matches.Count} symbols named {fqn}";
         if (impacted.Count == 0)
         {
-            return $"Impact of changing {targetLabel}: nothing else in the graph depends on it.";
+            return ($"Impact of changing {targetLabel}: nothing else in the graph depends on it.\n"
+                + await ConventionMappingSectionAsync(matches, cancellationToken).ConfigureAwait(false)).TrimEnd();
         }
 
         var all = impacted.Values.OrderBy(r => r.Depth).ThenBy(r => r.Node.Fqn, StringComparer.Ordinal).ToList();
@@ -352,6 +353,7 @@ public sealed partial class SlnmapQueries
             await AppendStoredLinksStalenessNoteAsync(builder, cancellationToken).ConfigureAwait(false);
         }
 
+        builder.Append(await ConventionMappingSectionAsync(matches, cancellationToken).ConfigureAwait(false));
         return builder.ToString().TrimEnd();
     }
 
@@ -524,7 +526,8 @@ public sealed partial class SlnmapQueries
 
         if (userIds.Count == 0)
         {
-            return $"No usages found for {matches[0].Fqn}{implementationsNote}.";
+            return ($"No usages found for {matches[0].Fqn}{implementationsNote}.\n"
+                + await ConventionUsageSectionAsync(matches, cancellationToken).ConfigureAwait(false)).TrimEnd();
         }
 
         var users = await _store.GetNodesByIdsAsync(userIds, cancellationToken).ConfigureAwait(false);
@@ -552,6 +555,7 @@ public sealed partial class SlnmapQueries
             builder.AppendLine($"  ...and {ordered.Count - UsageCap} more.");
         }
 
+        builder.Append(await ConventionUsageSectionAsync(matches, cancellationToken).ConfigureAwait(false));
         return builder.ToString().TrimEnd();
     }
 

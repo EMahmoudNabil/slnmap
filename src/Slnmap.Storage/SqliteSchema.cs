@@ -12,8 +12,14 @@ internal static class SqliteSchema
     /// (<c>external_calls</c>, <c>di_registrations</c>, <c>attribute_usages</c>, <c>disclosures</c>). A v1 database is
     /// never migrated in place — <c>analyze</c> rebuilds it — but read paths must still tolerate
     /// one (a running server pointed at a not-yet-rebuilt graph).
+    /// <para>
+    /// v3: the <c>mapping_pairs</c> fact table — object-mapper calls (Mapster, AutoMapper) pairing a
+    /// source type with a destination type, so impact_analysis/find_usages can list the destination
+    /// members a mapper fills by name. A v2 database has no such table; it reads as "no pairs", and
+    /// <c>analyze</c> rebuilds it in full because the version differs.
+    /// </para>
     /// </remarks>
-    public const int Version = 2;
+    public const int Version = 3;
 
     /// <summary>
     /// Schema per the E3 plan. <c>nodes.kind</c> / <c>edges.kind</c> store the enum member
@@ -97,6 +103,19 @@ internal static class SqliteSchema
         );
 
         CREATE INDEX IF NOT EXISTS idx_attribute_usages_fqn ON attribute_usages(attribute_fqn);
+
+        CREATE TABLE IF NOT EXISTS mapping_pairs (
+            source_fqn          TEXT NOT NULL,
+            destination_fqn     TEXT NOT NULL,
+            kind                TEXT NOT NULL,
+            caller_id           TEXT NULL,
+            file                TEXT NOT NULL,
+            span_start          INTEGER NOT NULL,
+            destination_members TEXT NOT NULL,
+            configured_members  TEXT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_mapping_pairs_source ON mapping_pairs(source_fqn);
 
         CREATE TABLE IF NOT EXISTS disclosures (
             kind       TEXT NOT NULL,

@@ -58,6 +58,8 @@ public static class SlnmapTools
         "the tool. On a C# handler method backing an HTTP endpoint (after `slnmap link` has run), " +
         "the walk continues through the endpoint to its frontend callers — \"what breaks in the " +
         "React app if I change this handler?\" is a real, checkable answer, not a separate query. " +
+        "On a property or field, a separate section lists the same-name DTO members a Mapster/AutoMapper " +
+        "mapping may fill by name — inferred, not counted as dependents. " +
         "Pass a fully qualified name. Example: {\"fqn\": \"Fixture.Lib.IShape.Area()\"}")]
     public static Task<string> ImpactAnalysis(
         IGraphStore store,
@@ -82,7 +84,8 @@ public static class SlnmapTools
         "explicit-interface-ness; if several symbols share the FQN, usages of all are reported. " +
         "By default only direct usages count; set includeImplementations to also count usages of " +
         "the types that implement/derive from the symbol, or of the matching member on each of them " +
-        "(each such usage says which implementation it came through). " +
+        "(each such usage says which implementation it came through). On a property or field, a separate " +
+        "section lists the Mapster/AutoMapper mapping sites that may read it by name (inferred). " +
         "Example: {\"fqn\": \"Fixture.Lib.IShape.Area()\", \"includeImplementations\": true}")]
     public static Task<string> FindUsages(
         IGraphStore store,
