@@ -277,13 +277,21 @@ public static class SlnmapTools
         "status: the endpoint(s) it hits, a set of endpoints for a truthful fan-out/ambiguity, or " +
         "its disclosed outcome (NoSkeletonMatch/VerbMismatch/UnknownVerb) when it doesn't link. " +
         "Optionally filter by verb and/or route prefix, same shape as list_endpoints. For just the " +
-        "unlinked ones use find_orphan_calls. Example: {\"verb\": \"POST\", \"prefix\": \"/sellers\"}")]
+        "unlinked ones use find_orphan_calls. Set unresolved (or pass a reason) to list instead the " +
+        "call sites whose URL could not be worked out statically, grouped by reason with a count per " +
+        "reason in the header — e.g. {\"unresolved\": true, \"reason\": \"runtime-computed-segment\"}. " +
+        "Results are paged; the output names the offset of the next page. " +
+        "Example: {\"verb\": \"POST\", \"prefix\": \"/sellers\"}")]
     public static Task<string> ListFrontendCallSites(
         IGraphStore store,
         [Description("Optional HTTP verb filter: GET, POST, PUT, DELETE, or PATCH.")] string? verb = null,
-        [Description("Optional route prefix filter, compared against the call site's resolved template.")] string? prefix = null,
+        [Description("Optional route prefix filter, compared against the call site's resolved template (resolved call sites only).")] string? prefix = null,
+        [Description("List the unresolved call sites instead of the resolved ones. Default false.")] bool unresolved = false,
+        [Description("Optional unresolved reason filter (implies unresolved): dynamic-base-url, runtime-computed-segment, " +
+            "non-constant-identifier, unrecognized-callee, dynamic-import-or-indirection, resolution-depth-exceeded, string-concatenation.")] string? reason = null,
+        [Description("Zero-based position to start listing from; the previous page's output names it. Default 0.")] int offset = 0,
         CancellationToken cancellationToken = default)
-        => new SlnmapQueries(store).ListFrontendCallSitesAsync(verb, prefix, cancellationToken);
+        => new SlnmapQueries(store).ListFrontendCallSitesAsync(verb, prefix, unresolved, reason, offset, cancellationToken);
 
     [McpServerTool(Name = "get_symbol_source")]
     [Description(

@@ -173,7 +173,7 @@ public sealed partial class SlnmapQueries
         var results = await ComputeLiveLinkResultsAsync(cancellationToken).ConfigureAwait(false);
         if (results.Count == 0)
         {
-            return "The graph contains no FrontendCallSite nodes. Run 'slnmap analyze-ts <frontend-root>' first.";
+            return await NoResolvedCallSitesMessageAsync(cancellationToken).ConfigureAwait(false);
         }
 
         var disclosed = results
@@ -189,6 +189,7 @@ public sealed partial class SlnmapQueries
                 : $"0 call sites in category '{category}'.");
             await AppendLinkerStalenessNoteAsync(builder, cancellationToken).ConfigureAwait(false);
             await AppendRouteConventionNoteAsync(builder, cancellationToken).ConfigureAwait(false);
+            await AppendUnresolvedPointerNoteAsync(builder, cancellationToken).ConfigureAwait(false);
             return builder.ToString().TrimEnd();
         }
 
@@ -213,19 +214,39 @@ public sealed partial class SlnmapQueries
 
         await AppendLinkerStalenessNoteAsync(builder, cancellationToken).ConfigureAwait(false);
         await AppendRouteConventionNoteAsync(builder, cancellationToken).ConfigureAwait(false);
+        await AppendUnresolvedPointerNoteAsync(builder, cancellationToken).ConfigureAwait(false);
         return builder.ToString().TrimEnd();
     }
 
     /// <summary>
     /// Lists frontend HTTP call sites (analyze-ts-verb-report.md §7's named UX gap), each with its
     /// live linking status, optionally filtered by verb and/or route prefix — the same filter
-    /// shape as list_endpoints.
+    /// shape as list_endpoints. With <paramref name="unresolved"/> (or a <paramref name="reason"/>)
+    /// it lists the call sites the extractor could NOT resolve instead, grouped by reason
+    /// (S-014, <see cref="ListUnresolvedCallSitesAsync"/>).
     /// </summary>
-    public async Task<string> ListFrontendCallSitesAsync(string? verb, string? prefix, CancellationToken cancellationToken = default)
+    /// <param name="offset">
+    /// Where in the full, ordered list this page starts. A page is <see cref="CrossStackListCap"/>
+    /// resolved call sites, or <see cref="UnresolvedPageSize"/> unresolved ones; the output names
+    /// the next page's offset, as get_dependencies does.
+    /// </param>
+    public async Task<string> ListFrontendCallSitesAsync(
+        string? verb,
+        string? prefix,
+        bool unresolved = false,
+        string? reason = null,
+        int offset = 0,
+        CancellationToken cancellationToken = default)
     {
         if (await NotAnalyzedAsync(cancellationToken).ConfigureAwait(false) is { } notReady)
         {
             return notReady;
+        }
+
+        offset = Math.Max(offset, 0);
+        if (unresolved || !string.IsNullOrWhiteSpace(reason))
+        {
+            return await ListUnresolvedCallSitesAsync(verb, prefix, reason, offset, cancellationToken).ConfigureAwait(false);
         }
 
         string? verbFilter = null;
@@ -237,7 +258,7 @@ public sealed partial class SlnmapQueries
         var results = await ComputeLiveLinkResultsAsync(cancellationToken).ConfigureAwait(false);
         if (results.Count == 0)
         {
-            return "The graph contains no FrontendCallSite nodes. Run 'slnmap analyze-ts <frontend-root>' first.";
+            return await NoResolvedCallSitesMessageAsync(cancellationToken).ConfigureAwait(false);
         }
 
         var filtered = results
@@ -254,14 +275,25 @@ public sealed partial class SlnmapQueries
             return builder.ToString().TrimEnd();
         }
 
-        builder.AppendLine($"{filtered.Count} call site(s):");
-        foreach (var result in filtered.Take(CrossStackListCap))
+        var page = filtered.Skip(offset).Take(CrossStackListCap).ToList();
+        if (page.Count == 0)
+        {
+            int lastPageStart = (filtered.Count - 1) / CrossStackListCap * CrossStackListCap;
+            builder.AppendLine($"offset {offset} is past the end: {filtered.Count} call site(s) in total; the last page starts at offset {lastPageStart}.");
+            return builder.ToString().TrimEnd();
+        }
+
+        string pageNote = offset > 0 || filtered.Count > CrossStackListCap
+            ? $" (showing {offset + 1}-{offset + page.Count} of {filtered.Count})"
+            : string.Empty;
+        builder.AppendLine($"{filtered.Count} call site(s){pageNote}:");
+        foreach (var result in page)
         {
             string status = result.Outcome switch
             {
                 CallSiteLinkOutcome.Unique or CallSiteLinkOutcome.PrecedenceResolved => $"-> {result.Endpoints[0].Fqn}",
-                CallSiteLinkOutcome.SetEdge when result.AmbiguityReason is { } reason =>
-                    $"-> {result.Endpoints.Count} endpoints: " + string.Join(", ", result.Endpoints.Select(e => e.Fqn)) + $" ({reason})",
+                CallSiteLinkOutcome.SetEdge when result.AmbiguityReason is { } ambiguity =>
+                    $"-> {result.Endpoints.Count} endpoints: " + string.Join(", ", result.Endpoints.Select(e => e.Fqn)) + $" ({ambiguity})",
                 CallSiteLinkOutcome.SetEdge => $"-> {result.Endpoints.Count} endpoints: " + string.Join(", ", result.Endpoints.Select(e => e.Fqn)),
                 CallSiteLinkOutcome.AmbiguousHost => $"[AmbiguousHost] {result.AmbiguityReason}",
                 _ => $"[{result.Outcome}]",
@@ -275,13 +307,16 @@ public sealed partial class SlnmapQueries
             builder.AppendLine($"  {result.CallSite.Fqn} ({result.CallSite.Name}) {status}{result.InferredMarker}{hostNote}");
         }
 
-        if (filtered.Count > CrossStackListCap)
+        int remaining = filtered.Count - offset - page.Count;
+        if (remaining > 0)
         {
-            builder.AppendLine($"  ...and {filtered.Count - CrossStackListCap} more — filter by verb or prefix.");
+            builder.AppendLine($"  ...{remaining} more; pass offset={offset + page.Count} for the next page, or filter by verb or prefix.");
         }
 
         await AppendLinkerStalenessNoteAsync(builder, cancellationToken).ConfigureAwait(false);
         await AppendRouteConventionNoteAsync(builder, cancellationToken).ConfigureAwait(false);
+        await AppendUnresolvedPointerNoteAsync(builder, cancellationToken).ConfigureAwait(false);
+        await AppendFrontendExclusionNoteAsync(builder, cancellationToken).ConfigureAwait(false);
         return builder.ToString().TrimEnd();
     }
 

@@ -72,6 +72,20 @@ public static class MetaKeys
     public const string FrontendUnresolvedCallSites = "frontend_unresolved_call_sites";
 
     /// <summary>
+    /// How many frontend source files the last `analyze-ts` run left out of the walk because an
+    /// <c>--exclude</c>/<c>--exclude-tests</c> glob matched them (S-014) — their call sites are not
+    /// in the graph, and the frontend listings say so. Absent when that run excluded nothing
+    /// (each run rewrites or removes it), or when `analyze-ts` has never run.
+    /// </summary>
+    public const string FrontendExcludedFiles = "frontend_excluded_files";
+
+    /// <summary>
+    /// The exclude globs the last `analyze-ts` run passed to the extractor, newline-separated —
+    /// shown beside <see cref="FrontendExcludedFiles"/>. Absent under the same conditions.
+    /// </summary>
+    public const string FrontendExcludePatterns = "frontend_exclude_patterns";
+
+    /// <summary>
     /// Round-trip ("O") timestamp of the last completed `slnmap link` run (the cross-stack
     /// linker, cross-stack-linker-investigation.md §Q3/§Q6). Neither <c>analyze</c> nor
     /// <c>analyze-ts</c> clears this key — both preserve whatever meta they don't own — but

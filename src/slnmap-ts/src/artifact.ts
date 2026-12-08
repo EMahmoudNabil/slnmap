@@ -1,10 +1,16 @@
-import type { CallSiteRecord, ExtractionArtifact } from './types.js';
+import type { CallSiteRecord, ExtractionArtifact, ExtractionExclusions } from './types.js';
 
 /** Bump alongside package.json's version; kept separate so the emitted artifact records exactly
  * which extractor build produced it even if the schema itself hasn't changed. */
 const PRODUCER_VERSION = '0.3.1';
 
-export function buildArtifact(tsconfigRelative: string, callSites: CallSiteRecord[]): ExtractionArtifact {
+const NO_EXCLUSIONS: ExtractionExclusions = { patterns: [], excludedFileCount: 0, unmatchedPatterns: [] };
+
+export function buildArtifact(
+  tsconfigRelative: string,
+  callSites: CallSiteRecord[],
+  exclusions: ExtractionExclusions = NO_EXCLUSIONS,
+): ExtractionArtifact {
   const resolvedCount = callSites.filter((c) => c.kind === 'FrontendCallSite').length;
   const unresolvedCount = callSites.length - resolvedCount;
 
@@ -23,6 +29,11 @@ export function buildArtifact(tsconfigRelative: string, callSites: CallSiteRecor
     producer: 'slnmap-ts',
     producerVersion: PRODUCER_VERSION,
     project: { root: '.', tsconfig: tsconfigRelative },
+    exclusions: {
+      patterns: [...exclusions.patterns],
+      excludedFileCount: exclusions.excludedFileCount,
+      unmatchedPatterns: [...exclusions.unmatchedPatterns],
+    },
     stats: { resolvedCount, unresolvedCount, coveragePercent, byCategory },
     callSites,
   };

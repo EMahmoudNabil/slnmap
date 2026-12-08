@@ -59,6 +59,18 @@ export interface ExtractionStats {
   byCategory: Record<string, number>;
 }
 
+/** What `--exclude` left out of the walk (new after 0.3.1). Always present — empty `patterns` and a 0
+ * count when nothing was excluded. Additive: schemaVersion stays 2, and a consumer that predates
+ * the field ignores it (System.Text.Json skips unknown properties by default). */
+export interface ExtractionExclusions {
+  /** The exclude globs as given (trimmed, empty ones dropped, de-duplicated, order kept). */
+  patterns: string[];
+  /** In-project source files at least one pattern matched — present in the program, not walked. */
+  excludedFileCount: number;
+  /** Patterns that matched no in-project file — most often a typo or a wrong root. */
+  unmatchedPatterns: string[];
+}
+
 export interface ExtractionArtifact {
   schemaVersion: 2;
   producer: 'slnmap-ts';
@@ -67,6 +79,7 @@ export interface ExtractionArtifact {
     root: string;
     tsconfig: string;
   };
+  exclusions: ExtractionExclusions;
   stats: ExtractionStats;
   callSites: CallSiteRecord[];
 }

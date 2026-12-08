@@ -137,7 +137,7 @@ public sealed class AnalyzeTsCommandTests
     private static (int ExitCode, string Stdout, string Stderr) RunCli(params string[] args) =>
         RunCli(args, environment: null);
 
-    private static (int ExitCode, string Stdout, string Stderr) RunCli(
+    internal static (int ExitCode, string Stdout, string Stderr) RunCli(
         IReadOnlyList<string> args, IReadOnlyDictionary<string, string?>? environment)
     {
         string config = AppContext.BaseDirectory.Replace('\\', '/')
@@ -233,6 +233,13 @@ public sealed class FakeSlnmapTs : IDisposable
         File.WriteAllText(Path.Combine(directory, "fake-extract.mjs"), """
             import fs from 'node:fs';
             const args = process.argv.slice(2);
+            if (process.env.FAKE_SLNMAP_TS_ARGS_FILE) {
+              fs.writeFileSync(process.env.FAKE_SLNMAP_TS_ARGS_FILE, JSON.stringify(args));
+            }
+            if (process.env.FAKE_SLNMAP_TS_FAIL_STDERR) {
+              process.stderr.write(process.env.FAKE_SLNMAP_TS_FAIL_STDERR);
+              process.exit(1);
+            }
             const outIndex = args.indexOf('--out');
             const outPath = args[outIndex + 1];
             fs.writeFileSync(outPath, process.env.FAKE_SLNMAP_TS_ARTIFACT ?? '{}');
@@ -265,6 +272,25 @@ public sealed class FakeSlnmapTs : IDisposable
         return new FakeSlnmapTs(directory, artifactContent);
     }
 
+    /// <summary>A fake that prints <paramref name="stderr"/> and exits 1 — an extractor failure
+    /// (e.g. an older slnmap-ts rejecting an option it doesn't know).</summary>
+    public static FakeSlnmapTs FailingWith(string stderr)
+    {
+        var fake = WritingRawArtifact("{}");
+        fake._failStderr = stderr;
+        return fake;
+    }
+
+    private string? _failStderr;
+
+    private string ArgumentsFile => Path.Combine(_directory, "args.json");
+
+    /// <summary>The argv the shim was last invoked with (after `slnmap-ts`), or null if never run.</summary>
+    public IReadOnlyList<string>? RecordedArguments() =>
+        File.Exists(ArgumentsFile)
+            ? System.Text.Json.JsonSerializer.Deserialize<List<string>>(File.ReadAllText(ArgumentsFile))
+            : null;
+
     /// <summary>PATH with this shim's directory prepended, plus the artifact content the shim
     /// writes on invocation — passed to the child process as environment overrides.</summary>
     public IReadOnlyDictionary<string, string?> PathPrependedEnvironment()
@@ -274,6 +300,8 @@ public sealed class FakeSlnmapTs : IDisposable
         {
             ["PATH"] = _directory + Path.PathSeparator + path,
             ["FAKE_SLNMAP_TS_ARTIFACT"] = _artifactContent,
+            ["FAKE_SLNMAP_TS_ARGS_FILE"] = ArgumentsFile,
+            ["FAKE_SLNMAP_TS_FAIL_STDERR"] = _failStderr,
         };
     }
 
