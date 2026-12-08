@@ -55,7 +55,7 @@ public sealed partial class SlnmapQueries
             {
                 return ToolFailure.InvalidParameter(
                     "kind",
-                    ["scope", "kind"],
+                    ToolParameters.Of(nameof(SlnmapTools.FindUnusedSymbols)),
                     $"Unknown kind '{kind}'. Valid kinds: {string.Join(", ", FilterableUnusedKinds)}.");
             }
 
@@ -71,7 +71,7 @@ public sealed partial class SlnmapQueries
             {
                 return ToolFailure.InvalidParameter(
                     "scope",
-                    ["scope", "kind"],
+                    ToolParameters.Of(nameof(SlnmapTools.FindUnusedSymbols)),
                     $"Unknown project '{scope}'. Use 'all' or one of: {string.Join(", ", projectNodes.Select(p => p.Name).OrderBy(n => n, StringComparer.Ordinal))}.");
             }
         }

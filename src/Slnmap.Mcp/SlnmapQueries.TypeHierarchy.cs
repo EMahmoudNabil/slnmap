@@ -26,7 +26,7 @@ public sealed partial class SlnmapQueries
         {
             return ToolFailure.InvalidParameter(
                 "direction",
-                ["fqn", "direction", "depth"],
+                ToolParameters.Of(nameof(SlnmapTools.GetTypeHierarchy)),
                 "direction must be 'up' (base types), 'down' (derived types), or 'both'.");
         }
 

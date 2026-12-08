@@ -197,31 +197,35 @@ public sealed class SqliteGraphStore : IGraphStore
     public async Task<IReadOnlyList<SymbolNode>> FindNodesAsync(
         string pattern,
         int limit = 50,
+        int offset = 0,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(pattern);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
 
         await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
         bool hasV2Columns = await HasColumnAsync(connection, "nodes", "member_flags", cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
+        // id breaks ties (several nodes can share an FQN), so the order is total and pages are stable.
         command.CommandText = hasV2Columns
             ? """
               SELECT id, kind, name, fqn, file, span_start, span_end, accessibility, member_flags
               FROM nodes
               WHERE name LIKE $pattern OR fqn LIKE $pattern
-              ORDER BY length(fqn), fqn
-              LIMIT $limit;
+              ORDER BY length(fqn), fqn, id
+              LIMIT $limit OFFSET $offset;
               """
             : """
               SELECT id, kind, name, fqn, file, span_start, span_end
               FROM nodes
               WHERE name LIKE $pattern OR fqn LIKE $pattern
-              ORDER BY length(fqn), fqn
-              LIMIT $limit;
+              ORDER BY length(fqn), fqn, id
+              LIMIT $limit OFFSET $offset;
               """;
         command.Parameters.AddWithValue("$pattern", pattern);
         command.Parameters.AddWithValue("$limit", limit);
+        command.Parameters.AddWithValue("$offset", offset);
 
         var results = new List<SymbolNode>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -231,6 +235,17 @@ public sealed class SqliteGraphStore : IGraphStore
         }
 
         return results;
+    }
+
+    public async Task<int> CountNodesAsync(string pattern, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(pattern);
+
+        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT COUNT(*) FROM nodes WHERE name LIKE $pattern OR fqn LIKE $pattern;";
+        command.Parameters.AddWithValue("$pattern", pattern);
+        return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), CultureInfo.InvariantCulture);
     }
 
     public async Task<IReadOnlyList<RelationshipEdge>> GetEdgesAsync(

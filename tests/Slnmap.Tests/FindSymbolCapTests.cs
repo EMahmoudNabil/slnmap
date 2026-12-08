@@ -7,8 +7,9 @@ using Xunit;
 namespace Slnmap.Tests;
 
 /// <summary>
-/// A synthetic graph with more than the find_symbol cap of matches, plus a unique one, to verify the
-/// count is reported honestly: "20+ … refine your query" when capped, an exact count when not.
+/// A synthetic graph with more than the find_symbol page size of matches, plus a unique one, to
+/// verify the count is reported honestly — always the exact total — and that the matches past the
+/// first page are reachable through <c>offset</c>, the same paging as get_dependencies.
 /// </summary>
 public sealed class FindSymbolCapFixture : IAsyncLifetime
 {
@@ -56,32 +57,62 @@ public sealed class FindSymbolCapTests : IClassFixture<FindSymbolCapFixture>
     public FindSymbolCapTests(FindSymbolCapFixture fixture) => _queries = new SlnmapQueries(fixture.Store);
 
     [Fact]
-    public async Task FindSymbol_OverCap_ReportsPlusAndRefineHint_NotAFalseTotal()
+    public async Task FindSymbol_OverCap_ReportsTheExactTotal_AndTheOffsetOfTheNextPage()
     {
-        string result = await _queries.FindSymbolAsync("Widget", null); // 25 matches, cap is 20
+        string result = await _queries.FindSymbolAsync("Widget", null); // 25 matches, page size is 20
 
-        Assert.Contains("20+ matches", result, StringComparison.Ordinal);
-        Assert.Contains("refine your query", result, StringComparison.Ordinal);
-        // Must NOT present the cap (or the true count) as a definitive total.
-        Assert.DoesNotContain("20 match(es)", result, StringComparison.Ordinal);
-        Assert.DoesNotContain("25 match(es)", result, StringComparison.Ordinal);
+        Assert.StartsWith("25 match(es) for 'Widget' (showing 1-20 of 25):", result, StringComparison.Ordinal);
+        Assert.Contains("Ns.WidgetMethod00()", result, StringComparison.Ordinal);
+        Assert.Contains("Ns.WidgetMethod19()", result, StringComparison.Ordinal);
+        Assert.DoesNotContain("Ns.WidgetMethod20()", result, StringComparison.Ordinal);
+        Assert.EndsWith("...5 more; pass offset=20 for the next page, or refine your query.", result, StringComparison.Ordinal);
+        // Never a lower bound presented as the count.
+        Assert.DoesNotContain("20+", result, StringComparison.Ordinal);
     }
 
     [Fact]
-    public async Task FindSymbol_UnderCap_ReportsExactCount()
+    public async Task FindSymbol_SecondPage_ListsTheRest()
+    {
+        string result = await _queries.FindSymbolAsync("Widget", null, offset: 20);
+
+        Assert.StartsWith("25 match(es) for 'Widget' (showing 21-25 of 25):", result, StringComparison.Ordinal);
+        Assert.DoesNotContain("Ns.WidgetMethod19()", result, StringComparison.Ordinal);
+        Assert.Contains("Ns.WidgetMethod20()", result, StringComparison.Ordinal);
+        Assert.Contains("Ns.WidgetMethod24()", result, StringComparison.Ordinal);
+        Assert.DoesNotContain("more; pass offset", result, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task FindSymbol_OffsetPastTheEnd_SaysSoAndNamesTheLastPage()
+    {
+        string result = await _queries.FindSymbolAsync("Widget", null, offset: 40);
+
+        Assert.Contains("offset 40 is past the end: 25 match(es) in total; the last page starts at offset 20.", result, StringComparison.Ordinal);
+        Assert.DoesNotContain("WidgetMethod", result, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task FindSymbol_NegativeOffset_IsTreatedAsZero()
+    {
+        string result = await _queries.FindSymbolAsync("Widget", null, offset: -3);
+
+        Assert.StartsWith("25 match(es) for 'Widget' (showing 1-20 of 25):", result, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task FindSymbol_UnderCap_ReportsExactCount_WithNoPagingNote()
     {
         string result = await _queries.FindSymbolAsync("Lonely", null); // exactly 1 match
 
-        Assert.Contains("1 match(es) for 'Lonely':", result, StringComparison.Ordinal);
-        Assert.DoesNotContain("20+", result, StringComparison.Ordinal);
+        Assert.Equal("1 match(es) for 'Lonely':" + Environment.NewLine + "  [Class] Ns.Lonely — file.cs", result);
     }
 }
 
 /// <summary>
 /// A kind-filtered find_symbol search is narrowed at the source (GetNodesByKindAsync, not a
-/// post-hoc substring page), so it earns a higher cap (50) than an unfiltered one (20) before
-/// "refine your query" kicks in. 35 Namespace matches — between the two caps — must all be shown;
-/// 55 must still be capped, at 50, not 20.
+/// post-hoc substring page), so it earns a bigger page (50) than an unfiltered one (20). 35
+/// Namespace matches — between the two sizes — must all be shown; 55 must still be paged, at 50,
+/// not 20, with the rest reachable through offset.
 /// </summary>
 public sealed class FindSymbolKindCapFixture : IAsyncLifetime
 {
@@ -136,15 +167,29 @@ public sealed class FindSymbolKindCapTests : IClassFixture<FindSymbolKindCapFixt
 
         Assert.Contains("35 match(es) for 'App.Area':", result, StringComparison.Ordinal);
         Assert.DoesNotContain("refine your query", result, StringComparison.Ordinal);
+        Assert.DoesNotContain("offset", result, StringComparison.Ordinal);
     }
 
     [Fact]
-    public async Task FindSymbol_KindFiltered_OverTheHigherCap_CapsAt50NotAt20()
+    public async Task FindSymbol_KindFiltered_OverTheBiggerPage_PagesAt50NotAt20()
     {
         string result = await _queries.FindSymbolAsync("OverflowClass", "Class"); // 55 matches
 
-        Assert.Contains("50+ matches", result, StringComparison.Ordinal);
-        Assert.Contains("refine your query", result, StringComparison.Ordinal);
-        Assert.DoesNotContain("20+ matches", result, StringComparison.Ordinal);
+        Assert.StartsWith("55 match(es) for 'OverflowClass' (showing 1-50 of 55):", result, StringComparison.Ordinal);
+        Assert.Contains("App.OverflowClass49", result, StringComparison.Ordinal);
+        Assert.DoesNotContain("App.OverflowClass50", result, StringComparison.Ordinal);
+        Assert.Contains("...5 more; pass offset=50 for the next page", result, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task FindSymbol_KindFiltered_SecondPage_ListsTheRest()
+    {
+        string result = await _queries.FindSymbolAsync("OverflowClass", "Class", offset: 50);
+
+        Assert.StartsWith("55 match(es) for 'OverflowClass' (showing 51-55 of 55):", result, StringComparison.Ordinal);
+        Assert.DoesNotContain("App.OverflowClass49", result, StringComparison.Ordinal);
+        Assert.Contains("App.OverflowClass50", result, StringComparison.Ordinal);
+        Assert.Contains("App.OverflowClass54", result, StringComparison.Ordinal);
+        Assert.DoesNotContain("more; pass offset", result, StringComparison.Ordinal);
     }
 }
