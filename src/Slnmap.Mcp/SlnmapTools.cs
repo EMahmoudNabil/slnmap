@@ -243,7 +243,8 @@ public static class SlnmapTools
     [Description(
         "Find the endpoint(s) matching a route — an exact template (\"/api/sellers/{id}\") or a " +
         "concrete path (\"/api/sellers/42\"), matched with the framework's own semantics: " +
-        "case-insensitive, {param}/{param:constraint} holes bind concrete segments. Returns each " +
+        "case-insensitive, {param}/{param:constraint} holes bind concrete segments the constraint " +
+        "accepts (\"/api/sellers/current\" does not bind {id:int}). Returns each " +
         "match with its handler method and registration file:line, plus (after `slnmap link` has " +
         "run) a \"Called from the frontend by:\" line naming its frontend callers; a miss suggests " +
         "near matches. Use impact_analysis on the handler to see an endpoint's blast radius, " +

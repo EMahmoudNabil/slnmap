@@ -78,7 +78,9 @@ public sealed partial class SlnmapQueries
     /// <summary>
     /// Finds endpoints whose route template matches <paramref name="route"/> — exact, or by the
     /// framework's own matching semantics (case-insensitive; a {param} hole binds a concrete
-    /// segment, in either direction). Optionally narrowed by verb.
+    /// segment, in either direction — but only a segment the parameter's inline route
+    /// constraints accept, so "status-options" never binds {orderId:int}). Optionally narrowed by
+    /// verb. A miss names the same-shaped endpoints a constraint ruled out.
     /// </summary>
     public async Task<string> FindEndpointAsync(string route, string? verb, CancellationToken cancellationToken = default)
     {
@@ -117,7 +119,7 @@ public sealed partial class SlnmapQueries
         string normalizedQuery = RouteTemplate.Normalize(route);
         var matches = endpoints
             .Where(e => verbFilter is null || VerbOf(e).Equals(verbFilter, StringComparison.Ordinal))
-            .Where(e => RouteTemplate.Matches(RouteTemplate.Normalize(e.Name), normalizedQuery))
+            .Where(e => RouteTemplate.Matches(RouteTemplate.Normalize(e.Name), normalizedQuery, RouteConstraints.Parse(e.Name)))
             .OrderBy(e => e.Fqn, StringComparer.Ordinal)
             .ToList();
 
@@ -134,7 +136,8 @@ public sealed partial class SlnmapQueries
                 matches = endpoints
                     .Where(e => verbFilter is null || VerbOf(e).Equals(verbFilter, StringComparison.Ordinal))
                     .Where(e => tokenTolerance.TryGetValue(e.Id, out var segments)
-                        && RouteTemplate.MatchesWithTokenTolerance(RouteTemplate.Normalize(e.Name), normalizedQuery, segments))
+                        && RouteTemplate.MatchesWithTokenTolerance(
+                            RouteTemplate.Normalize(e.Name), normalizedQuery, segments, RouteConstraints.Parse(e.Name)))
                     .OrderBy(e => e.Fqn, StringComparer.Ordinal)
                     .ToList();
                 viaTokenTolerance = matches.Count > 0;
@@ -145,8 +148,23 @@ public sealed partial class SlnmapQueries
         if (matches.Count == 0)
         {
             string verbNote = verbFilter is null ? string.Empty : $" with verb {verbFilter}";
-            builder.AppendLine($"No endpoint matches '{route}'{verbNote} (compared case-insensitively, {{param}} holes match concrete segments).");
-            var near = NearMisses(endpoints, normalizedQuery);
+            builder.AppendLine($"No endpoint matches '{route}'{verbNote} (compared case-insensitively, {{param}} holes match concrete segments their route constraints accept).");
+
+            // An endpoint whose shape matches but whose constraint rejects a segment
+            // (":int" cannot bind "status-options") is named, so the miss is not a mystery.
+            var constraintRejected = endpoints
+                .Where(e => verbFilter is null || VerbOf(e).Equals(verbFilter, StringComparison.Ordinal))
+                .Where(e => RouteTemplate.Matches(RouteTemplate.Normalize(e.Name), normalizedQuery))
+                .OrderBy(e => e.Fqn, StringComparer.Ordinal)
+                .Take(SuggestionCap)
+                .ToList();
+            if (constraintRejected.Count > 0)
+            {
+                builder.AppendLine("Same route shape, but a route constraint rejects a segment of this path (e.g. :int cannot bind a non-number):");
+                await AppendEndpointLinesAsync(builder, constraintRejected, cancellationToken).ConfigureAwait(false);
+            }
+
+            var near = NearMisses(endpoints, normalizedQuery).Except(constraintRejected).ToList();
             if (near.Count > 0)
             {
                 builder.AppendLine("Did you mean:");
