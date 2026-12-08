@@ -33,7 +33,7 @@ public sealed record TsArtifactStats(
     [property: JsonPropertyName("byCategory")] Dictionary<string, int>? ByCategory);
 
 /// <summary>
-/// What `--exclude` left out of the extractor's walk (S-014). Additive to schemaVersion 2: an
+/// What `--exclude` left out of the extractor's walk. Additive to schemaVersion 2: an
 /// artifact from a slnmap-ts that predates it simply has no <c>exclusions</c> object, which reads
 /// as <see langword="null"/> here — never a parse failure.
 /// </summary>
@@ -61,8 +61,11 @@ public static class TsArtifactFacts
     public const int SupportedSchemaVersion = 2;
     private const string ExpectedProducer = "slnmap-ts";
 
+    /// <summary>The node kinds frontend ingestion owns: each run replaces all of them (§Q1.2).</summary>
+    public static IReadOnlyList<NodeKind> NodeKinds { get; } = [NodeKind.FrontendCallSite, NodeKind.UnresolvedCallSite];
+
     /// <summary>
-    /// The globs `analyze-ts --exclude-tests` adds (S-014): the file- and folder-name conventions
+    /// The globs `analyze-ts --exclude-tests` adds: the file- and folder-name conventions
     /// of Jest/Vitest (<c>__tests__</c>, <c>__mocks__</c>, <c>*.test.*</c>, <c>*.spec.*</c>),
     /// Playwright (<c>e2e/</c>, <c>*.spec.*</c>) and Cypress (<c>cypress/</c>, <c>*.cy.*</c>) —
     /// names that mean test code and nothing else. Deliberately NOT <c>test/</c> or
@@ -256,13 +259,18 @@ public static class TsArtifactFacts
     /// FIRST, then edges are kept only when both endpoints are still present, mirroring
     /// <c>SolutionAnalysisEngine.PruneDanglingEdges</c>'s already-shipped, kind-agnostic
     /// existence check for the exact same reason.
+    ///
+    /// The in-memory reference for this rule. The `analyze-ts` verb applies it to the stored graph
+    /// in place (<c>IGraphStore.ReplaceNodesAsync</c> with <see cref="NodeKinds"/>) instead of
+    /// loading and rewriting the whole database. It checks only the edges of the nodes it removes;
+    /// a graph `analyze` saved has no other dangling edge (PruneDanglingEdges), so the result is the same.
     /// </summary>
     public static CodeGraph MergeIntoGraph(CodeGraph existing, IReadOnlyList<SymbolNode> newNodes)
     {
         var merged = new CodeGraph();
         foreach (var node in existing.Nodes)
         {
-            if (node.Kind is NodeKind.FrontendCallSite or NodeKind.UnresolvedCallSite)
+            if (NodeKinds.Contains(node.Kind))
             {
                 continue;
             }

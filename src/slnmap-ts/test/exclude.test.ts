@@ -10,7 +10,7 @@ import { createExcludeMatcher, expandBraces } from '../src/exclude.js';
 import { createTempProject, removeTempProject } from './helpers.js';
 
 /**
- * `--exclude <glob>` (S-014): files matching an exclude glob are not walked, the artifact says
+ * `--exclude <glob>`: files matching an exclude glob are not walked, the artifact says
  * how many were left out, and a pattern that matched nothing is named rather than silently
  * ignored. Motivated by a real frontend where most unresolved call sites sat in test code
  * (`__tests__` mocks, Playwright `request` calls in e2e specs) with no way to leave it out.
@@ -107,8 +107,8 @@ const apiClient = axios.create({ baseURL: '/api/proxy' });
 export default apiClient;
 `;
 
-/** A small app with real call sites plus the two kinds of test code S-014 found dominating the
- * unresolved list: a `__tests__` mock (unrecognized-callee) and a spec file. */
+/** A small app with real call sites plus the two kinds of test code found dominating a real
+ * frontend's unresolved list: a `__tests__` mock (unrecognized-callee) and a spec file. */
 function appWithTests(): string {
   return project({
     'src/apiClient.ts': AXIOS_CLIENT,

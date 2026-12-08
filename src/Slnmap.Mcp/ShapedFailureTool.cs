@@ -23,7 +23,7 @@ internal sealed class ShapedFailureTool : DelegatingMcpServerTool
     /// the graph has one (v0.14.0). Null skips the notes.
     /// </param>
     /// <param name="heads">
-    /// The server-wide HEAD cache behind the stale-graph warning (issue S-011), prefixed when the
+    /// The server-wide HEAD cache behind the stale-graph warning, prefixed when the
     /// repository's HEAD has moved off the commit the graph was built from. Null skips that note.
     /// </param>
     public ShapedFailureTool(McpServerTool innerTool, IGraphStore? store = null, GitHeadCache? heads = null)

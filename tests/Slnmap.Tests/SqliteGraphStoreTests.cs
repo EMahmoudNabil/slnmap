@@ -396,4 +396,272 @@ public sealed class SqliteGraphStoreTests : IDisposable
 
         await transaction.RollbackAsync();
     }
+
+    private static SymbolNode Endpoint(string route) =>
+        SymbolNode.Create(NodeKind.Endpoint, route, $"GET {route}", "Endpoints.cs", new SourceSpan(0, 1));
+
+    private static SymbolNode CallSite(string route, int line) =>
+        SymbolNode.Create(NodeKind.FrontendCallSite, route, $"GET src/orders.ts:{line}:1", "/abs/src/orders.ts", new SourceSpan(line, line + 1));
+
+    private static RelationshipEdge Linked(SymbolNode callSite, SymbolNode endpoint) =>
+        new(callSite.Id, endpoint.Id, RelationshipKind.CallsEndpoint);
+
+    private async Task<long> ExecutePragmaAsync(string sql)
+    {
+        string connectionString = new SqliteConnectionStringBuilder { DataSource = DbPath, Pooling = false }.ToString();
+        await using var connection = new SqliteConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = sql;
+        return await command.ExecuteScalarAsync() is long value ? value : 0;
+    }
+
+    /// <summary>A marker a full rebuild would lose: SaveAsync builds a fresh file, whose user_version is 0.</summary>
+    private Task SetMarkerAsync() => ExecutePragmaAsync("PRAGMA user_version = 7;");
+
+    private Task<long> MarkerAsync() => ExecutePragmaAsync("PRAGMA user_version;");
+
+    [Fact]
+    public async Task ReplaceEdges_ReplacesOnlyThatKind_InPlace_AndKeepsEverythingElse()
+    {
+        // `link` used to load the whole graph and rewrite the whole file (a full-size temp
+        // copy plus its WAL) to change only its CallsEndpoint edges.
+        var orders = Endpoint("/api/orders");
+        var customers = Endpoint("/api/customers");
+        var listOrders = CallSite("/orders", 1);
+        var listCustomers = CallSite("/customers", 2);
+        var handler = Type("OrdersHandler");
+        var graph = new CodeGraph();
+        foreach (var node in new[] { orders, customers, listOrders, listCustomers, handler })
+        {
+            graph.AddNode(node);
+        }
+
+        graph.AddEdge(new RelationshipEdge(orders.Id, handler.Id, RelationshipKind.HandledBy));
+        graph.AddEdge(Linked(listOrders, orders));
+        graph.AddEdge(Linked(listCustomers, orders)); // stale: must go
+        graph.AddExternalCall(new ExternalCall(handler.Id, "Ext.Api.Call()", "Ext.Api", "Ext", "OrdersHandler.cs", 5, 1));
+
+        await using var store = NewStore();
+        await store.SaveAsync(
+            graph,
+            [new FileRecord("OrdersHandler.cs", "h1")],
+            new Dictionary<string, string> { [MetaKeys.SolutionPath] = "Shop.sln", [MetaKeys.LinkerLastRun] = "old" });
+        await SetMarkerAsync();
+
+        await store.ReplaceEdgesAsync(
+            RelationshipKind.CallsEndpoint,
+            [Linked(listOrders, orders), Linked(listCustomers, customers)],
+            new Dictionary<string, string> { [MetaKeys.LinkerLastRun] = "new", [MetaKeys.SchemaVersion] = "999" });
+
+        Assert.Equal(7, await MarkerAsync()); // the file was updated, not rebuilt
+        Assert.False(File.Exists(DbPath + ".tmp"));
+
+        var loaded = await store.LoadGraphAsync();
+        var linked = loaded.Edges.Where(e => e.Kind == RelationshipKind.CallsEndpoint).ToHashSet();
+        Assert.True(linked.SetEquals([Linked(listOrders, orders), Linked(listCustomers, customers)]));
+        Assert.Contains(new RelationshipEdge(orders.Id, handler.Id, RelationshipKind.HandledBy), loaded.Edges);
+        Assert.Equal(3, loaded.EdgeCount);
+        Assert.Equal(5, loaded.NodeCount);
+        Assert.Single(loaded.ExternalCalls);
+
+        var meta = await store.GetMetaAsync();
+        Assert.Equal("new", meta[MetaKeys.LinkerLastRun]);
+        Assert.Equal("Shop.sln", meta[MetaKeys.SolutionPath]);
+        Assert.Equal("2", meta[MetaKeys.SchemaVersion]); // never overwritten by a caller
+        Assert.Equal("h1", (await store.GetFileHashesAsync())["OrdersHandler.cs"]);
+    }
+
+    [Fact]
+    public async Task ReplaceEdges_SkipsAnEdgeWhoseNodeIsGone_AndRejectsAnotherKind()
+    {
+        var orders = Endpoint("/api/orders");
+        var listOrders = CallSite("/orders", 1);
+        var graph = new CodeGraph();
+        graph.AddNode(orders);
+        graph.AddNode(listOrders);
+        graph.AddEdge(Linked(listOrders, orders));
+
+        await using var store = NewStore();
+        await store.SaveAsync(graph, [], NoMeta);
+
+        // Computed from a call site a concurrent analyze-ts has since removed: never stored dangling.
+        var removed = CallSite("/gone", 9);
+        await store.ReplaceEdgesAsync(RelationshipKind.CallsEndpoint, [Linked(listOrders, orders), Linked(removed, orders)], NoMeta);
+        Assert.Equal(Linked(listOrders, orders), Assert.Single((await store.LoadGraphAsync()).Edges));
+
+        await Assert.ThrowsAsync<ArgumentException>(() => store.ReplaceEdgesAsync(
+            RelationshipKind.CallsEndpoint, [new RelationshipEdge(listOrders.Id, orders.Id, RelationshipKind.Calls)], NoMeta));
+        Assert.Equal(Linked(listOrders, orders), Assert.Single((await store.LoadGraphAsync()).Edges));
+    }
+
+    [Fact]
+    public async Task ReplaceEdges_FailingMidWrite_RollsBackEveryChange()
+    {
+        var orders = Endpoint("/api/orders");
+        var customers = Endpoint("/api/customers");
+        var listOrders = CallSite("/orders", 1);
+        var graph = new CodeGraph();
+        graph.AddNode(orders);
+        graph.AddNode(customers);
+        graph.AddNode(listOrders);
+        graph.AddEdge(Linked(listOrders, orders));
+
+        await using var store = NewStore();
+        await store.SaveAsync(
+            graph,
+            [],
+            new Dictionary<string, string> { [MetaKeys.LinkerLastRun] = "old", [MetaKeys.LinkerBasePathPrefix] = "/api" });
+
+        // The meta is written last, after the edge rows and the removed meta keys have changed;
+        // failing there must undo them all.
+        await Assert.ThrowsAsync<IOException>(() => store.ReplaceEdgesAsync(
+            RelationshipKind.CallsEndpoint, [Linked(listOrders, customers)], new FailingMeta(), [MetaKeys.LinkerBasePathPrefix]));
+
+        Assert.Equal(Linked(listOrders, orders), Assert.Single((await store.LoadGraphAsync()).Edges));
+        var meta = await store.GetMetaAsync();
+        Assert.Equal("old", meta[MetaKeys.LinkerLastRun]);
+        Assert.Equal("/api", meta[MetaKeys.LinkerBasePathPrefix]);
+    }
+
+    [Fact]
+    public async Task PartialWrites_RemoveTheGivenMetaKeys_InTheSameWrite_ButNeverTheSchemaVersion()
+    {
+        // A partial write updates the meta table in place, so a producer's key that has no value
+        // this run (no git, nothing excluded) must be removed explicitly — a full save drops it by
+        // leaving it out of the rebuilt table.
+        var orders = Endpoint("/api/orders");
+        var listOrders = CallSite("/orders", 1);
+        var graph = new CodeGraph();
+        graph.AddNode(orders);
+        graph.AddNode(listOrders);
+
+        await using var store = NewStore();
+        await store.SaveAsync(graph, [], new Dictionary<string, string>
+        {
+            [MetaKeys.SolutionPath] = "Shop.sln",
+            [MetaKeys.FrontendGitCommit] = "1111111111111111111111111111111111111111",
+            [MetaKeys.FrontendExcludePatterns] = "e2e",
+            [MetaKeys.FrontendExcludedFiles] = "3",
+            [MetaKeys.LinkerBasePathPrefix] = "/api",
+        });
+        string schemaVersion = (await store.GetMetaAsync())[MetaKeys.SchemaVersion];
+
+        await store.ReplaceNodesAsync(
+            Slnmap.Analysis.TsArtifactFacts.NodeKinds,
+            [listOrders],
+            new Dictionary<string, string> { [MetaKeys.FrontendLastAnalyzed] = "now", [MetaKeys.FrontendExcludePatterns] = "src/legacy/**" },
+            [MetaKeys.FrontendGitCommit, MetaKeys.FrontendExcludedFiles, MetaKeys.FrontendExcludePatterns, MetaKeys.SchemaVersion, "never_written"]);
+
+        var meta = await store.GetMetaAsync();
+        Assert.False(meta.ContainsKey(MetaKeys.FrontendGitCommit));
+        Assert.False(meta.ContainsKey(MetaKeys.FrontendExcludedFiles));
+        Assert.Equal("src/legacy/**", meta[MetaKeys.FrontendExcludePatterns]); // in both: removed first, so the new value stands
+        Assert.Equal("now", meta[MetaKeys.FrontendLastAnalyzed]);
+        Assert.Equal("Shop.sln", meta[MetaKeys.SolutionPath]);
+        Assert.Equal(schemaVersion, meta[MetaKeys.SchemaVersion]);
+
+        await store.ReplaceEdgesAsync(
+            RelationshipKind.CallsEndpoint, [Linked(listOrders, orders)], NoMeta, [MetaKeys.LinkerBasePathPrefix, MetaKeys.SchemaVersion]);
+
+        meta = await store.GetMetaAsync();
+        Assert.False(meta.ContainsKey(MetaKeys.LinkerBasePathPrefix));
+        Assert.Equal(schemaVersion, meta[MetaKeys.SchemaVersion]); // so the next partial write is not refused
+        Assert.Equal("Shop.sln", meta[MetaKeys.SolutionPath]);
+        Assert.Equal(Linked(listOrders, orders), Assert.Single((await store.LoadGraphAsync()).Edges));
+    }
+
+    [Fact]
+    public async Task PartialWrites_RefuseADatabaseOfAnotherSchemaVersion()
+    {
+        await using var store = NewStore();
+        await store.SaveAsync(new CodeGraph(), [], NoMeta);
+        await ExecutePragmaAsync("UPDATE meta SET value = '1' WHERE key = 'schema_version';");
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.ReplaceEdgesAsync(RelationshipKind.CallsEndpoint, [], NoMeta));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.ReplaceNodesAsync([NodeKind.FrontendCallSite], [], NoMeta));
+    }
+
+    [Fact]
+    public async Task ReplaceNodes_InPlace_MatchesTheInMemoryMergeRule()
+    {
+        // analyze-ts had the same full load + full rewrite as link. Its in-place replacement must
+        // give exactly what TsArtifactFacts.MergeIntoGraph gives in memory.
+        var orders = Endpoint("/api/orders");
+        var handler = Type("OrdersHandler");
+        var kept = CallSite("/orders", 1);          // still extracted: keeps its edge
+        var renamed = CallSite("/orders/{x}", 2);   // same position, new template: updated, keeps its edge
+        var gone = CallSite("/customers", 3);       // no longer extracted: removed with its edges
+        var unresolved = SymbolNode.Create(
+            NodeKind.UnresolvedCallSite, "dynamic-base-url: env", "GET dynamic-base-url src/a.ts:4:1", "/abs/src/a.ts", new SourceSpan(4, 5));
+        var existing = new CodeGraph();
+        foreach (var node in new[] { orders, handler, kept, renamed, gone, unresolved })
+        {
+            existing.AddNode(node);
+        }
+
+        existing.AddEdge(new RelationshipEdge(orders.Id, handler.Id, RelationshipKind.HandledBy));
+        existing.AddEdge(Linked(kept, orders));
+        existing.AddEdge(Linked(renamed, orders));
+        existing.AddEdge(Linked(gone, orders));
+        existing.AddEdge(new RelationshipEdge(handler.Id, gone.Id, RelationshipKind.References));
+        existing.AddDisclosure(new Disclosure(DisclosureKinds.RouteConvention, "X", "Program.cs", 1));
+
+        var added = CallSite("/invoices", 5);
+        SymbolNode[] newNodes = [kept, renamed with { Name = "/orders/{id}" }, added, added with { Name = "/duplicate" }];
+
+        await using var store = NewStore();
+        await store.SaveAsync(existing, [new FileRecord("a.cs", "h")], new Dictionary<string, string> { [MetaKeys.SolutionPath] = "Shop.sln" });
+        await SetMarkerAsync();
+
+        await store.ReplaceNodesAsync(
+            Slnmap.Analysis.TsArtifactFacts.NodeKinds,
+            newNodes,
+            new Dictionary<string, string> { [MetaKeys.FrontendLastAnalyzed] = "now" });
+
+        var expected = Slnmap.Analysis.TsArtifactFacts.MergeIntoGraph(existing, newNodes);
+        var loaded = await store.LoadGraphAsync();
+        Assert.True(expected.Nodes.ToHashSet().SetEquals(loaded.Nodes));
+        Assert.True(expected.Edges.ToHashSet().SetEquals(loaded.Edges));
+        Assert.True(expected.FactsEqual(loaded));
+        Assert.Equal(5, loaded.NodeCount);
+        Assert.Equal(3, loaded.EdgeCount);
+        Assert.Equal(7, await MarkerAsync());
+
+        var meta = await store.GetMetaAsync();
+        Assert.Equal("now", meta[MetaKeys.FrontendLastAnalyzed]);
+        Assert.Equal("Shop.sln", meta[MetaKeys.SolutionPath]);
+        Assert.Equal("h", (await store.GetFileHashesAsync())["a.cs"]);
+
+        // A node of a kind that is not being replaced is refused, and nothing changes.
+        await Assert.ThrowsAsync<ArgumentException>(() => store.ReplaceNodesAsync(Slnmap.Analysis.TsArtifactFacts.NodeKinds, [handler], NoMeta));
+        Assert.True(expected.Nodes.ToHashSet().SetEquals((await store.LoadGraphAsync()).Nodes));
+    }
+
+    private sealed class FailingMeta : IReadOnlyDictionary<string, string>
+    {
+        public string this[string key] => throw new KeyNotFoundException(key);
+
+        public IEnumerable<string> Keys => [];
+
+        public IEnumerable<string> Values => [];
+
+        public int Count => 1;
+
+        public bool ContainsKey(string key) => false;
+
+        public bool TryGetValue(string key, [System.Diagnostics.CodeAnalysis.MaybeNullWhen(false)] out string value)
+        {
+            value = null;
+            return false;
+        }
+
+        public IEnumerator<KeyValuePair<string, string>> GetEnumerator()
+        {
+            yield return new KeyValuePair<string, string>(MetaKeys.LinkerLastRun, "new");
+            throw new IOException("simulated failure mid-write");
+        }
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
 }

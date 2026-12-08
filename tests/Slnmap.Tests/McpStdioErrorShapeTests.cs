@@ -136,7 +136,7 @@ public sealed class McpStdioErrorShapeTests : IClassFixture<AnalyzedFixtureGraph
     [Fact]
     public async Task StaleGraph_HeadMovedOffTheRecordedCommit_PrefixesEverySuccess_AndLeavesFailurePayloadsParseable()
     {
-        // Issue S-011: a graph recorded at a commit this checkout is not on. Needs a real HEAD to
+        // A graph recorded at a commit this checkout is not on. Needs a real HEAD to
         // compare against — the slnmap checkout the tests run from.
         var head = await new Slnmap.Core.Provenance.GitCommandReader().ReadAsync(TestPaths.RepoRoot, includeDirty: false);
         if (head is null)

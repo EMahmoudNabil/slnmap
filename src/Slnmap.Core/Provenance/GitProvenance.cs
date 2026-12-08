@@ -1,7 +1,7 @@
 namespace Slnmap.Core.Provenance;
 
 /// <summary>
-/// The git state of a repository at one moment: what a graph was built from (issue S-011), or
+/// The git state of a repository at one moment: what a graph was built from, or
 /// where HEAD is now. Without it, a graph built a week ago on another branch answers "no tests",
 /// "unknown endpoint" or "no callers" with full confidence.
 /// </summary>

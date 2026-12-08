@@ -5,7 +5,7 @@ using Xunit;
 namespace Slnmap.Tests;
 
 /// <summary>
-/// Issue S-011: `analyze` / `analyze-ts` record the commit, branch and dirty flag of the repository
+/// `analyze` / `analyze-ts` record the commit, branch and dirty flag of the repository
 /// they read, so a stale graph can say it is stale. Recording is best-effort — no git, no
 /// repository or a failing git records nothing and never fails the run — and a run that records
 /// nothing must also drop what an earlier run recorded.
@@ -93,6 +93,22 @@ public sealed class GraphProvenanceTests
         Assert.Equal("/repos/web", meta[MetaKeys.FrontendGitRepoRoot]);
         Assert.Equal(Sha, meta[MetaKeys.GitCommit]); // backend untouched
         Assert.Equal(new GitProvenance("/repos/web", OtherSha, "develop", false), GraphProvenance.Read(meta, ProvenanceSide.Frontend));
+    }
+
+    [Theory]
+    [InlineData(ProvenanceSide.Backend)]
+    [InlineData(ProvenanceSide.Frontend)]
+    public void KeysOf_IsExactlyWhatAFullRecordWrites_ForThatSideOnly(ProvenanceSide side)
+    {
+        // An in-place writer removes the keys of this list a run did not write; one missing here
+        // would let an earlier run's value outlive it.
+        var meta = new Dictionary<string, string>(StringComparer.Ordinal);
+        GraphProvenance.Write(meta, side, new GitProvenance("/repos/shop", Sha, "main", Dirty: true));
+
+        Assert.Equal(meta.Keys.Order(StringComparer.Ordinal), GraphProvenance.KeysOf(side).Order(StringComparer.Ordinal));
+
+        var other = side == ProvenanceSide.Backend ? ProvenanceSide.Frontend : ProvenanceSide.Backend;
+        Assert.Empty(GraphProvenance.KeysOf(side).Intersect(GraphProvenance.KeysOf(other)));
     }
 
     [Fact]

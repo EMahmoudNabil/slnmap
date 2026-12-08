@@ -216,7 +216,7 @@ public sealed class AnalyzeTsIngestionTests
             Assert.Equal(7, graph.Nodes.Count(n => n.Kind == NodeKind.UnresolvedCallSite));
             Assert.Equal(1 + 8 + 7, graph.NodeCount);
 
-            // Issue S-011: the frontend root's own repository state is recorded (this checkout's
+            // The frontend root's own repository state is recorded (this checkout's
             // HEAD here), under the frontend keys only; nothing when git can't tell.
             var meta = await store.GetMetaAsync();
             var expected = await new GitCommandReader().ReadAsync(fixtureDir, includeDirty: false);
@@ -261,6 +261,70 @@ public sealed class AnalyzeTsIngestionTests
         {
             TryDelete(db);
         }
+    }
+
+    [Fact]
+    public async Task EndToEnd_IngestsInPlace_DroppingOnlyTheStaleCallSiteAndItsEdges()
+    {
+        // analyze-ts used to load the whole graph and rewrite the whole database through a
+        // full-size temp copy. A rebuilt file would lose the user_version marker set below.
+        string db = Path.Combine(Path.GetTempPath(), $"slnmap-ts-inplace-{Guid.NewGuid():N}.db");
+        try
+        {
+            var endpoint = SymbolNode.Create(NodeKind.Endpoint, "/api/orders", "GET /api/orders", "Endpoints.cs", new SourceSpan(0, 1));
+            var handler = SymbolNode.Create(NodeKind.Class, "OrdersHandler", "Shop.OrdersHandler", "OrdersHandler.cs", new SourceSpan(0, 10));
+            var stale = SymbolNode.Create(
+                NodeKind.FrontendCallSite, "/orders", "GET this-file-does-not-exist.ts:999:1", "this-file-does-not-exist.ts", new SourceSpan(0, 5));
+            var seed = new CodeGraph();
+            seed.AddNode(endpoint);
+            seed.AddNode(handler);
+            seed.AddNode(stale);
+            var handledBy = new RelationshipEdge(endpoint.Id, handler.Id, RelationshipKind.HandledBy);
+            seed.AddEdge(handledBy);
+            seed.AddEdge(new RelationshipEdge(stale.Id, endpoint.Id, RelationshipKind.CallsEndpoint));
+
+            await using (var seedStore = new SqliteGraphStore(db))
+            {
+                await seedStore.SaveAsync(
+                    seed,
+                    [new FileRecord("OrdersHandler.cs", "h1")],
+                    new Dictionary<string, string>(StringComparer.Ordinal) { [MetaKeys.LinkerLastRun] = "2026-01-01T00:00:00.0000000+00:00" });
+            }
+
+            await PragmaAsync(db, "PRAGMA user_version = 7;");
+
+            string fixtureDir = Path.Combine(TestPaths.RepoRoot, "tests", "fixtures-ts", "frontend-fixture");
+            var (exit, stdout, stderr) = RunCli("analyze-ts", fixtureDir, "--db", db);
+            Assert.True(exit == 0, $"analyze-ts failed: exit={exit}\n{stdout}\n{stderr}");
+
+            Assert.Equal(7, await PragmaAsync(db, "PRAGMA user_version;"));
+            Assert.False(File.Exists(db + ".tmp"));
+
+            await using var store = new SqliteGraphStore(db);
+            var graph = await store.LoadGraphAsync();
+            Assert.False(graph.ContainsNode(stale.Id));
+            Assert.Equal(handledBy, Assert.Single(graph.Edges));
+            Assert.Equal(2 + 8 + 7, graph.NodeCount);
+            var meta = await store.GetMetaAsync();
+            Assert.Equal("2026-01-01T00:00:00.0000000+00:00", meta[MetaKeys.LinkerLastRun]);
+            Assert.True(meta.ContainsKey(MetaKeys.FrontendLastAnalyzed));
+            Assert.Equal("h1", (await store.GetFileHashesAsync())["OrdersHandler.cs"]);
+        }
+        finally
+        {
+            TryDelete(db);
+            TryDelete(db + "-wal");
+            TryDelete(db + "-shm");
+        }
+    }
+
+    private static async Task<long> PragmaAsync(string db, string sql)
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={db};Pooling=False");
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = sql;
+        return await command.ExecuteScalarAsync() is long value ? value : 0;
     }
 
     private static void TryDelete(string path)

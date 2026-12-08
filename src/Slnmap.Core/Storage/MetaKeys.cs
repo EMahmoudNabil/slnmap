@@ -19,9 +19,9 @@ public static class MetaKeys
     public const string ToolVersion = "tool_version";
 
     /// <summary>
-    /// Full SHA of HEAD in the git repository containing the solution when <c>analyze</c> last ran
-    /// (issue S-011). Absent when the solution is not in a git repository, git is not installed, or
-    /// git failed — <c>analyze</c> records nothing then and never fails because of it. Every
+    /// Full SHA of HEAD in the git repository containing the solution when <c>analyze</c> last ran,
+    /// so a stale graph can say so. Absent when the solution is not in a git repository, git is not
+    /// installed, or git failed — <c>analyze</c> records nothing then and never fails because of it. Every
     /// <c>analyze</c> run rewrites or removes all four <c>git_*</c> keys together, so they always
     /// describe the same run. See <see cref="Slnmap.Core.Provenance.GraphProvenance"/>.
     /// </summary>
@@ -113,7 +113,7 @@ public static class MetaKeys
 
     /// <summary>
     /// How many frontend source files the last `analyze-ts` run left out of the walk because an
-    /// <c>--exclude</c>/<c>--exclude-tests</c> glob matched them (S-014) — their call sites are not
+    /// <c>--exclude</c>/<c>--exclude-tests</c> glob matched them — their call sites are not
     /// in the graph, and the frontend listings say so. Absent when that run excluded nothing
     /// (each run rewrites or removes it), or when `analyze-ts` has never run.
     /// </summary>

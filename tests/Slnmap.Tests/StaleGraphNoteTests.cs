@@ -8,7 +8,7 @@ using Xunit;
 namespace Slnmap.Tests;
 
 /// <summary>
-/// Issue S-011: when the repository's HEAD has moved off the commit the graph was built from, every
+/// When the repository's HEAD has moved off the commit the graph was built from, every
 /// MCP answer carries a one-line warning — a stale graph otherwise answers "no tests" or "unknown
 /// endpoint" with full confidence. Silent when HEAD matches, when nothing was recorded, and when
 /// HEAD can't be read; HEAD is read at most once per cache window, so queries stay fast.

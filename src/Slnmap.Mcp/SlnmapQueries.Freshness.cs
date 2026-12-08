@@ -6,7 +6,7 @@ public sealed partial class SlnmapQueries
 {
     /// <summary>
     /// The warning prefixed to every tool's answer when the repository's HEAD has moved off the
-    /// commit the graph was built from (issue S-011) — one line for the solution's repository, one
+    /// commit the graph was built from — one line for the solution's repository, one
     /// for the frontend's when <c>analyze-ts</c> recorded a different one. A stale graph answers
     /// "no tests", "unknown endpoint" or "no callers" with full confidence, so like the not-restored
     /// note it qualifies every answer and is attached at the tool choke point.

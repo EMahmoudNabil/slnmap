@@ -12,7 +12,9 @@ namespace Slnmap.Storage;
 /// <remarks>
 /// Connections are opened per operation with pooling disabled, so no handle lingers to block the
 /// atomic file swap in <see cref="SaveAsync"/>. Analysis is run-and-exit, so the per-open cost is
-/// negligible; the served read path issues few, small queries.
+/// negligible; the served read path issues few, small queries. The partial writers
+/// (<see cref="ReplaceEdgesAsync"/>, <see cref="ReplaceNodesAsync"/>) update the live file in one
+/// transaction instead of rebuilding it: WAL gives every reader the old or the new state, never a mix.
 /// </remarks>
 public sealed class SqliteGraphStore : IGraphStore
 {
@@ -71,6 +73,196 @@ public sealed class SqliteGraphStore : IGraphStore
             DeleteDatabaseFiles(tempPath);
             throw;
         }
+    }
+
+    public async Task ReplaceEdgesAsync(
+        RelationshipKind kind,
+        IEnumerable<RelationshipEdge> edges,
+        IReadOnlyDictionary<string, string> meta,
+        IReadOnlyCollection<string>? removedMetaKeys = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(edges);
+        ArgumentNullException.ThrowIfNull(meta);
+
+        var wanted = new HashSet<(string Source, string Target)>();
+        foreach (var edge in edges)
+        {
+            if (edge.Kind != kind)
+            {
+                throw new ArgumentException($"Every edge must be of kind {kind}; got {edge.Kind}.", nameof(edges));
+            }
+
+            wanted.Add((edge.SourceId, edge.TargetId));
+        }
+
+        string kindName = kind.ToString();
+        await using var connection = await OpenForPartialWriteAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await BeginPartialWriteAsync(connection, cancellationToken).ConfigureAwait(false);
+
+        // Only the difference is written: a re-link of an unchanged graph touches no edge row.
+        var stored = new HashSet<(string Source, string Target)>();
+        await using (var command = connection.CreateCommand())
+        {
+            command.Transaction = transaction;
+            command.CommandText = "SELECT source_id, target_id FROM edges WHERE kind = $kind;";
+            command.Parameters.AddWithValue("$kind", kindName);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                stored.Add((reader.GetString(0), reader.GetString(1)));
+            }
+        }
+
+        await using (var command = connection.CreateCommand())
+        {
+            command.Transaction = transaction;
+            command.CommandText = "DELETE FROM edges WHERE source_id = $source AND target_id = $target AND kind = $kind;";
+            var source = command.Parameters.Add("$source", SqliteType.Text);
+            var target = command.Parameters.Add("$target", SqliteType.Text);
+            command.Parameters.AddWithValue("$kind", kindName);
+            await command.PrepareAsync(cancellationToken).ConfigureAwait(false);
+            foreach (var (sourceId, targetId) in stored.Where(e => !wanted.Contains(e)))
+            {
+                source.Value = sourceId;
+                target.Value = targetId;
+                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        await using (var command = connection.CreateCommand())
+        {
+            // The edges were computed from nodes read before this transaction; one whose endpoint a
+            // concurrent writer has since removed is skipped rather than stored as a dangling row.
+            command.Transaction = transaction;
+            command.CommandText = """
+                INSERT OR IGNORE INTO edges (source_id, target_id, kind)
+                SELECT $source, $target, $kind
+                WHERE EXISTS (SELECT 1 FROM nodes WHERE id = $source)
+                  AND EXISTS (SELECT 1 FROM nodes WHERE id = $target);
+                """;
+            var source = command.Parameters.Add("$source", SqliteType.Text);
+            var target = command.Parameters.Add("$target", SqliteType.Text);
+            command.Parameters.AddWithValue("$kind", kindName);
+            await command.PrepareAsync(cancellationToken).ConfigureAwait(false);
+            foreach (var (sourceId, targetId) in wanted.Where(e => !stored.Contains(e)))
+            {
+                source.Value = sourceId;
+                target.Value = targetId;
+                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        await DeleteMetaAsync(connection, transaction, removedMetaKeys, cancellationToken).ConfigureAwait(false);
+        await UpsertMetaAsync(connection, transaction, meta, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task ReplaceNodesAsync(
+        IReadOnlyCollection<NodeKind> kinds,
+        IEnumerable<SymbolNode> nodes,
+        IReadOnlyDictionary<string, string> meta,
+        IReadOnlyCollection<string>? removedMetaKeys = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(kinds);
+        ArgumentNullException.ThrowIfNull(nodes);
+        ArgumentNullException.ThrowIfNull(meta);
+        if (kinds.Count == 0)
+        {
+            throw new ArgumentException("At least one node kind is required.", nameof(kinds));
+        }
+
+        // First occurrence of an id wins, as in CodeGraph.AddNode.
+        var wanted = new Dictionary<string, SymbolNode>(StringComparer.Ordinal);
+        foreach (var node in nodes)
+        {
+            if (!kinds.Contains(node.Kind))
+            {
+                throw new ArgumentException($"Node '{node.Fqn}' is of kind {node.Kind}, which is not being replaced.", nameof(nodes));
+            }
+
+            wanted.TryAdd(node.Id, node);
+        }
+
+        await using var connection = await OpenForPartialWriteAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await BeginPartialWriteAsync(connection, cancellationToken).ConfigureAwait(false);
+
+        var stored = new Dictionary<string, SymbolNode>(StringComparer.Ordinal);
+        var kindNames = kinds.Select(static k => k.ToString()).Distinct(StringComparer.Ordinal).ToList();
+        await using (var command = connection.CreateCommand())
+        {
+            command.Transaction = transaction;
+            string placeholders = string.Join(",", kindNames.Select((_, i) => $"$k{i}"));
+            command.CommandText = $"SELECT id, kind, name, fqn, file, span_start, span_end, accessibility, member_flags FROM nodes WHERE kind IN ({placeholders});";
+            for (int i = 0; i < kindNames.Count; i++)
+            {
+                command.Parameters.AddWithValue($"$k{i}", kindNames[i]);
+            }
+
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                var node = ReadNode(reader, hasV2Columns: true);
+                stored[node.Id] = node;
+            }
+        }
+
+        // A removed node takes every edge touching it along; a node that is still present keeps its
+        // edges (TsArtifactFacts.MergeIntoGraph's rule, applied to just the rows that change).
+        await using (var command = connection.CreateCommand())
+        {
+            command.Transaction = transaction;
+            command.CommandText = """
+                DELETE FROM nodes WHERE id = $id;
+                DELETE FROM edges WHERE source_id = $id;
+                DELETE FROM edges WHERE target_id = $id;
+                """;
+            var id = command.Parameters.Add("$id", SqliteType.Text);
+            foreach (string removedId in stored.Keys.Where(storedId => !wanted.ContainsKey(storedId)))
+            {
+                id.Value = removedId;
+                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        await using (var command = connection.CreateCommand())
+        {
+            command.Transaction = transaction;
+            command.CommandText = """
+                INSERT OR REPLACE INTO nodes (id, kind, name, fqn, file, span_start, span_end, accessibility, member_flags)
+                VALUES ($id, $kind, $name, $fqn, $file, $start, $end, $accessibility, $memberFlags);
+                """;
+            var id = command.Parameters.Add("$id", SqliteType.Text);
+            var kind = command.Parameters.Add("$kind", SqliteType.Text);
+            var name = command.Parameters.Add("$name", SqliteType.Text);
+            var fqn = command.Parameters.Add("$fqn", SqliteType.Text);
+            var file = command.Parameters.Add("$file", SqliteType.Text);
+            var start = command.Parameters.Add("$start", SqliteType.Integer);
+            var end = command.Parameters.Add("$end", SqliteType.Integer);
+            var accessibility = command.Parameters.Add("$accessibility", SqliteType.Text);
+            var memberFlags = command.Parameters.Add("$memberFlags", SqliteType.Text);
+            await command.PrepareAsync(cancellationToken).ConfigureAwait(false);
+
+            // An unchanged node is not rewritten.
+            foreach (var node in wanted.Values.Where(n => !stored.TryGetValue(n.Id, out var old) || old != n))
+            {
+                id.Value = node.Id;
+                kind.Value = node.Kind.ToString();
+                name.Value = node.Name;
+                fqn.Value = node.Fqn;
+                file.Value = (object?)node.FilePath ?? DBNull.Value;
+                start.Value = node.Span is { } span ? span.Start : DBNull.Value;
+                end.Value = node.Span is { } span2 ? span2.End : DBNull.Value;
+                accessibility.Value = (object?)node.Accessibility ?? DBNull.Value;
+                memberFlags.Value = (object?)node.MemberFlags ?? DBNull.Value;
+                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        await DeleteMetaAsync(connection, transaction, removedMetaKeys, cancellationToken).ConfigureAwait(false);
+        await UpsertMetaAsync(connection, transaction, meta, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<CodeGraph> LoadGraphAsync(CancellationToken cancellationToken = default)
@@ -496,31 +688,124 @@ public sealed class SqliteGraphStore : IGraphStore
             }
         }
 
-        await using (var command = connection.CreateCommand())
+        await UpsertMetaAsync(connection, transaction, meta, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task UpsertMetaAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        IReadOnlyDictionary<string, string> meta,
+        CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "INSERT OR REPLACE INTO meta (key, value) VALUES ($key, $value);";
+        var key = command.Parameters.Add("$key", SqliteType.Text);
+        var value = command.Parameters.Add("$value", SqliteType.Text);
+        await command.PrepareAsync(cancellationToken).ConfigureAwait(false);
+
+        foreach (var (metaKey, metaValue) in meta)
         {
-            command.Transaction = transaction;
-            command.CommandText = "INSERT OR REPLACE INTO meta (key, value) VALUES ($key, $value);";
-            var key = command.Parameters.Add("$key", SqliteType.Text);
-            var value = command.Parameters.Add("$value", SqliteType.Text);
-            await command.PrepareAsync(cancellationToken).ConfigureAwait(false);
-
-            foreach (var (metaKey, metaValue) in meta)
+            // The schema version describes the file itself, not anything a caller carried forward:
+            // callers copy the previous meta table wholesale to keep producer state, which would
+            // otherwise overwrite a freshly built file's version with the old one.
+            if (metaKey == MetaKeys.SchemaVersion)
             {
-                // The schema version describes the file this store just built, not anything a
-                // caller carried forward: callers copy the previous meta table wholesale to keep
-                // producer state, which would otherwise overwrite the fresh version with the old one.
-                if (metaKey == MetaKeys.SchemaVersion)
-                {
-                    continue;
-                }
-
-                key.Value = metaKey;
-                value.Value = metaValue;
-                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                continue;
             }
+
+            key.Value = metaKey;
+            value.Value = metaValue;
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Deletes the meta rows a partial writer's producer no longer has a value for — a full save
+    /// drops them by leaving them out of the rebuilt file, an in-place write has to say so. The
+    /// schema version is never deleted, for the same reason it is never upserted.
+    /// </summary>
+    private static async Task DeleteMetaAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        IReadOnlyCollection<string>? keys,
+        CancellationToken cancellationToken)
+    {
+        if (keys is not { Count: > 0 })
+        {
+            return;
         }
 
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "DELETE FROM meta WHERE key = $key;";
+        var key = command.Parameters.Add("$key", SqliteType.Text);
+        await command.PrepareAsync(cancellationToken).ConfigureAwait(false);
+
+        foreach (string metaKey in keys)
+        {
+            if (metaKey == MetaKeys.SchemaVersion)
+            {
+                continue;
+            }
+
+            key.Value = metaKey;
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Opens the live database for a partial write. The schema is applied first (idempotent), so a
+    /// missing file starts empty, as <see cref="SaveAsync"/> would make it.
+    /// </summary>
+    private async Task<SqliteConnection> OpenForPartialWriteAsync(CancellationToken cancellationToken)
+    {
+        EnsureDirectory(_databasePath);
+        var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await ApplySchemaAsync(connection, cancellationToken).ConfigureAwait(false);
+            return connection;
+        }
+        catch
+        {
+            await connection.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Begins a partial write's transaction. Microsoft.Data.Sqlite begins it IMMEDIATE, so the write
+    /// lock is held before the rows to compare are read: no other writer can commit in between
+    /// (a concurrent one waits out busy_timeout). A database of another schema version is refused —
+    /// a partial write cannot bring its other tables up to date; a full save rebuilds it.
+    /// </summary>
+    private async Task<SqliteTransaction> BeginPartialWriteAsync(SqliteConnection connection, CancellationToken cancellationToken)
+    {
+        var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = "SELECT value FROM meta WHERE key = $key;";
+            command.Parameters.AddWithValue("$key", MetaKeys.SchemaVersion);
+            string? stored = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
+            string current = SqliteSchema.Version.ToString(CultureInfo.InvariantCulture);
+            if (stored != current)
+            {
+                throw new InvalidOperationException(
+                    $"The graph at {_databasePath} is schema {stored ?? "(unknown)"}; this version writes {current}. "
+                    + "Rebuild it with a full save ('slnmap analyze') before updating it in place.");
+            }
+
+            return transaction;
+        }
+        catch
+        {
+            await transaction.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
     }
 
     private static async Task InsertFactsAsync(

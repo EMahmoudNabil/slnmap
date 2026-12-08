@@ -223,7 +223,7 @@ public sealed partial class SlnmapQueries
     /// live linking status, optionally filtered by verb and/or route prefix — the same filter
     /// shape as list_endpoints. With <paramref name="unresolved"/> (or a <paramref name="reason"/>)
     /// it lists the call sites the extractor could NOT resolve instead, grouped by reason
-    /// (S-014, <see cref="ListUnresolvedCallSitesAsync"/>).
+    /// (<see cref="ListUnresolvedCallSitesAsync"/>).
     /// </summary>
     /// <param name="offset">
     /// Where in the full, ordered list this page starts. A page is <see cref="CrossStackListCap"/>
