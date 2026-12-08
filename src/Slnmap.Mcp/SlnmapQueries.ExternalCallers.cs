@@ -84,10 +84,12 @@ public sealed partial class SlnmapQueries
             return none.ToString().TrimEnd();
         }
 
-        // Generated files (EF migration designers, *.g.cs, obj/) are counted, never listed: on a
-        // real solution they can hold nearly all EF call sites and drown out the code people wrote.
-        var generated = calls.Where(c => IsGeneratedFile(c.FilePath)).ToList();
-        calls = calls.Where(c => !IsGeneratedFile(c.FilePath)).ToList();
+        // Generated files (EF migrations and model snapshots, *.g.cs, obj/ — GeneratedFileClassifier)
+        // are counted, never listed: on a real solution they can hold nearly all EF call sites and
+        // drown out the code people wrote.
+        var generatedFiles = new GeneratedFileClassifier();
+        var generated = calls.Where(c => generatedFiles.IsGenerated(c.FilePath)).ToList();
+        calls = calls.Where(c => !generatedFiles.IsGenerated(c.FilePath)).ToList();
 
         int callSites = calls.Sum(c => c.CallCount);
         var byCaller = calls.GroupBy(c => c.CallerId, StringComparer.Ordinal).ToList();
@@ -102,7 +104,7 @@ public sealed partial class SlnmapQueries
         {
             builder.AppendLine(
                 $"(+ {generated.Sum(c => c.CallCount)} more call site(s) in {generated.Select(c => c.FilePath).Distinct(StringComparer.OrdinalIgnoreCase).Count()} "
-                + "generated file(s) — e.g. EF migration designers — counted, not listed)");
+                + "generated file(s) — e.g. EF migrations and model snapshots — counted, not listed)");
         }
 
         if (byCaller.Count == 0)
