@@ -16,6 +16,7 @@ public sealed class CodeGraph
     private readonly HashSet<DiRegistration> _diRegistrations = [];
     private readonly HashSet<AttributeUsage> _attributeUsages = [];
     private readonly HashSet<Disclosure> _disclosures = [];
+    private readonly HashSet<ExternalBase> _externalBases = [];
 
     public int NodeCount => _nodes.Count;
 
@@ -37,8 +38,11 @@ public sealed class CodeGraph
     /// <summary>Things analysis found but could not model, by location (v0.14.0).</summary>
     public IEnumerable<Disclosure> Disclosures => _disclosures;
 
+    /// <summary>Direct base types and interfaces of source types that live outside the solution (schema v3).</summary>
+    public IEnumerable<ExternalBase> ExternalBases => _externalBases;
+
     /// <summary>Total number of file-owned facts across all fact kinds.</summary>
-    public int FactCount => _externalCalls.Count + _diRegistrations.Count + _attributeUsages.Count + _disclosures.Count;
+    public int FactCount => _externalCalls.Count + _diRegistrations.Count + _attributeUsages.Count + _disclosures.Count + _externalBases.Count;
 
     public bool AddDisclosure(Disclosure disclosure)
     {
@@ -65,6 +69,12 @@ public sealed class CodeGraph
     {
         ArgumentNullException.ThrowIfNull(usage);
         return _attributeUsages.Add(usage);
+    }
+
+    public bool AddExternalBase(ExternalBase externalBase)
+    {
+        ArgumentNullException.ThrowIfNull(externalBase);
+        return _externalBases.Add(externalBase);
     }
 
     /// <summary>
@@ -107,6 +117,14 @@ public sealed class CodeGraph
                 _disclosures.Add(disclosure);
             }
         }
+
+        foreach (var externalBase in source._externalBases)
+        {
+            if (keepFile is null || keepFile(externalBase.FilePath))
+            {
+                _externalBases.Add(externalBase);
+            }
+        }
     }
 
     /// <summary>Set equality over all fact kinds.</summary>
@@ -116,7 +134,32 @@ public sealed class CodeGraph
         return _externalCalls.SetEquals(other._externalCalls)
             && _diRegistrations.SetEquals(other._diRegistrations)
             && _attributeUsages.SetEquals(other._attributeUsages)
-            && _disclosures.SetEquals(other._disclosures);
+            && _disclosures.SetEquals(other._disclosures)
+            && _externalBases.SetEquals(other._externalBases);
+    }
+
+    /// <summary>
+    /// Set equality over edges, locations included: <see cref="RelationshipEdge"/> equality is the
+    /// (source, target, kind) triple alone, so an edit that only moves a reference would otherwise
+    /// compare equal and leave the stored location stale.
+    /// </summary>
+    public bool EdgesEqual(CodeGraph other)
+    {
+        ArgumentNullException.ThrowIfNull(other);
+        if (_edges.Count != other._edges.Count)
+        {
+            return false;
+        }
+
+        foreach (var edge in _edges)
+        {
+            if (!other._edges.TryGetValue(edge, out var match) || match.Location != edge.Location)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /// <summary>Adds a node. Returns false if a node with the same id is already present (the existing node wins).</summary>
@@ -132,9 +175,15 @@ public sealed class CodeGraph
         _nodes.TryGetValue(id, out node);
 
     /// <summary>
-    /// Adds an edge. Returns false for an exact duplicate. Endpoints are not required
-    /// to exist yet — analysis may discover a relationship before the target's declaration.
+    /// Adds an edge. Returns false for a duplicate (same source, target and kind). Endpoints are not
+    /// required to exist yet — analysis may discover a relationship before the target's declaration.
     /// </summary>
+    /// <remarks>
+    /// A duplicate still competes on <see cref="RelationshipEdge.Location"/>: the earliest location
+    /// (<see cref="EdgeLocation.CompareTo"/>) is kept, so the stored one is the member's first
+    /// reference whatever order walks produce or merge them in (a fluent chain is walked outermost
+    /// call first; documents are merged in completion order).
+    /// </remarks>
     public bool AddEdge(RelationshipEdge edge)
     {
         ArgumentNullException.ThrowIfNull(edge);
@@ -143,6 +192,16 @@ public sealed class CodeGraph
 
         if (!_edges.Add(edge))
         {
+            if (edge.Location is { } location
+                && _edges.TryGetValue(edge, out var existing)
+                && (existing.Location is not { } kept || location.CompareTo(kept) < 0))
+            {
+                _edges.Remove(existing);
+                _edges.Add(edge);
+                ReplaceInList(_outgoing[edge.SourceId], existing, edge);
+                ReplaceInList(_incoming[edge.TargetId], existing, edge);
+            }
+
             return false;
         }
 
@@ -158,6 +217,18 @@ public sealed class CodeGraph
     /// <summary>Edges whose target is <paramref name="nodeId"/>, optionally filtered by kind.</summary>
     public IEnumerable<RelationshipEdge> IncomingEdges(string nodeId, RelationshipKind? kind = null) =>
         FilterEdges(_incoming, nodeId, kind);
+
+    private static void ReplaceInList(List<RelationshipEdge> list, RelationshipEdge existing, RelationshipEdge replacement)
+    {
+        for (int i = 0; i < list.Count; i++)
+        {
+            if (ReferenceEquals(list[i], existing))
+            {
+                list[i] = replacement;
+                return;
+            }
+        }
+    }
 
     private static List<RelationshipEdge> GetOrAddList(Dictionary<string, List<RelationshipEdge>> index, string key)
     {

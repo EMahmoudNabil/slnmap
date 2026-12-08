@@ -31,11 +31,14 @@ public interface IGraphStore : IAsyncDisposable
     /// the meta keys in <paramref name="removedMetaKeys"/> and upserts the entries of
     /// <paramref name="meta"/> (other keys are kept), in place and in one transaction — nodes, other
     /// edge kinds, facts and file hashes are not touched, and the file is not rebuilt. Only the
-    /// difference is written. An edge whose source or target is not a stored node is skipped, never
-    /// stored dangling. Every edge must be of <paramref name="kind"/>. The removals are applied
-    /// before the upserts, so a key in both ends with its <paramref name="meta"/> value;
-    /// <see cref="MetaKeys.SchemaVersion"/> is never written or removed (it describes the file).
-    /// Throws <see cref="InvalidOperationException"/> for a database of another schema version.
+    /// difference is written, <see cref="RelationshipEdge.Location"/> included: an edge whose
+    /// location changed is rewritten, and a repeated (source, target) keeps its earliest location as
+    /// in <see cref="CodeGraph.AddEdge"/>. An edge whose source or target is not a stored node is
+    /// skipped, never stored dangling. Every edge must be of <paramref name="kind"/>. The meta
+    /// removals are applied before the upserts, so a key in both ends with its
+    /// <paramref name="meta"/> value; <see cref="MetaKeys.SchemaVersion"/> is never written or
+    /// removed (it describes the file). Throws <see cref="InvalidOperationException"/> for a
+    /// database of another schema version.
     /// </summary>
     Task ReplaceEdgesAsync(
         RelationshipKind kind,
@@ -49,11 +52,12 @@ public interface IGraphStore : IAsyncDisposable
     /// the meta keys in <paramref name="removedMetaKeys"/> and upserts the entries of
     /// <paramref name="meta"/> (other keys are kept), in place and in one transaction. A stored node
     /// that is not in <paramref name="nodes"/> is deleted together with every edge touching it; one
-    /// that is (same id) keeps its edges. Nothing else is touched and the file is not rebuilt;
-    /// unchanged nodes are not rewritten. When an id repeats, the first node wins. Every node must be
-    /// of one of <paramref name="kinds"/>. Meta is written as in <see cref="ReplaceEdgesAsync"/>:
-    /// removals first, never <see cref="MetaKeys.SchemaVersion"/>. Throws
-    /// <see cref="InvalidOperationException"/> for a database of another schema version.
+    /// that is (same id) keeps its edges and their locations, even when its own file changes.
+    /// Nothing else is touched — facts such as external calls and external bases included — and the
+    /// file is not rebuilt; unchanged nodes are not rewritten. When an id repeats, the first node
+    /// wins. Every node must be of one of <paramref name="kinds"/>. Meta is written as in
+    /// <see cref="ReplaceEdgesAsync"/>: removals first, never <see cref="MetaKeys.SchemaVersion"/>.
+    /// Throws <see cref="InvalidOperationException"/> for a database of another schema version.
     /// </summary>
     Task ReplaceNodesAsync(
         IReadOnlyCollection<NodeKind> kinds,
@@ -151,6 +155,21 @@ public interface IGraphStore : IAsyncDisposable
 
     /// <summary>Every usage of the attribute with exactly this FQN, ordered by file and position.</summary>
     Task<IReadOnlyList<AttributeUsage>> GetAttributeUsagesAsync(string attributeFqn, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// The external base class and interfaces declared directly on the type with node id
+    /// <paramref name="typeId"/> (schema v3), ordered by file and position. Empty for a type with
+    /// none, and for a graph built before schema v3.
+    /// </summary>
+    Task<IReadOnlyList<ExternalBase>> GetExternalBasesAsync(string typeId, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Every source type that names the external type <paramref name="fqn"/> in its base list
+    /// (schema v3). Matches the stored FQN exactly, ignoring spaces, or — when
+    /// <paramref name="fqn"/> has no type-parameter list — by the name before it, so
+    /// <c>Vendor.IStep</c> finds <c>Vendor.IStep&lt;TIn, TOut&gt;</c>. Empty before schema v3.
+    /// </summary>
+    Task<IReadOnlyList<ExternalBase>> FindExternalBaseUsesAsync(string fqn, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Disclosures of the given <paramref name="kind"/> (see <see cref="DisclosureKinds"/>), ordered

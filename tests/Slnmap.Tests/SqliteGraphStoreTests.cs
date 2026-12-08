@@ -44,7 +44,7 @@ public sealed class SqliteGraphStoreTests : IDisposable
         Assert.Equal(0, stats.EdgeCount);
 
         var meta = await store.GetMetaAsync();
-        Assert.Equal("2", meta[MetaKeys.SchemaVersion]); // schema v2 (v0.14.0)
+        Assert.Equal("3", meta[MetaKeys.SchemaVersion]); // schema v3: edge locations + external bases
     }
 
     [Fact]
@@ -85,7 +85,7 @@ public sealed class SqliteGraphStoreTests : IDisposable
 
         var readMeta = await store.GetMetaAsync();
         Assert.Equal("X.sln", readMeta[MetaKeys.SolutionPath]);
-        Assert.Equal("2", readMeta[MetaKeys.SchemaVersion]); // schema v2 (v0.14.0)
+        Assert.Equal("3", readMeta[MetaKeys.SchemaVersion]); // schema v3: edge locations + external bases
     }
 
     [Fact]
@@ -468,7 +468,7 @@ public sealed class SqliteGraphStoreTests : IDisposable
         var meta = await store.GetMetaAsync();
         Assert.Equal("new", meta[MetaKeys.LinkerLastRun]);
         Assert.Equal("Shop.sln", meta[MetaKeys.SolutionPath]);
-        Assert.Equal("2", meta[MetaKeys.SchemaVersion]); // never overwritten by a caller
+        Assert.Equal("3", meta[MetaKeys.SchemaVersion]); // never overwritten by a caller
         Assert.Equal("h1", (await store.GetFileHashesAsync())["OrdersHandler.cs"]);
     }
 
@@ -636,6 +636,93 @@ public sealed class SqliteGraphStoreTests : IDisposable
         // A node of a kind that is not being replaced is refused, and nothing changes.
         await Assert.ThrowsAsync<ArgumentException>(() => store.ReplaceNodesAsync(Slnmap.Analysis.TsArtifactFacts.NodeKinds, [handler], NoMeta));
         Assert.True(expected.Nodes.ToHashSet().SetEquals((await store.LoadGraphAsync()).Nodes));
+    }
+
+    [Fact]
+    public async Task ReplaceEdges_StoresAndComparesLocations_AsAFullSaveDoes()
+    {
+        // Schema v3 edges carry where their first reference is written. An in-place replacement
+        // stores it as SaveAsync does (the file only when it is not the source node's), rewrites an
+        // edge whose reference moved, and leaves other kinds' locations alone.
+        var place = SymbolNode.Create(NodeKind.Method, "Place", "Shop.Orders.Place()", "Orders.cs", new SourceSpan(10, 200));
+        var audit = SymbolNode.Create(NodeKind.Method, "Audit", "Shop.Orders.Audit()", "Orders.cs", new SourceSpan(210, 400));
+        var save = SymbolNode.Create(NodeKind.Method, "Save", "Shop.Repo.Save()", "Repo.cs", new SourceSpan(0, 50));
+        var referenced = new RelationshipEdge(audit.Id, save.Id, RelationshipKind.References) { Location = new EdgeLocation("OrdersPart.cs", 7) };
+        var graph = new CodeGraph();
+        foreach (var node in new[] { place, audit, save })
+        {
+            graph.AddNode(node);
+        }
+
+        graph.AddEdge(new RelationshipEdge(place.Id, save.Id, RelationshipKind.Calls) { Location = new EdgeLocation("Orders.cs", 40) });
+        graph.AddEdge(referenced);
+
+        await using var store = NewStore();
+        await store.SaveAsync(graph, [], NoMeta);
+
+        await store.ReplaceEdgesAsync(
+            RelationshipKind.Calls,
+            [
+                new RelationshipEdge(place.Id, save.Id, RelationshipKind.Calls) { Location = new EdgeLocation("OrdersPart.cs", 12) }, // moved to the other part
+                new RelationshipEdge(audit.Id, save.Id, RelationshipKind.Calls) { Location = new EdgeLocation("Orders.cs", 300) },
+                new RelationshipEdge(audit.Id, save.Id, RelationshipKind.Calls) { Location = new EdgeLocation("Orders.cs", 250) }, // the earliest wins
+            ],
+            NoMeta);
+
+        var expected = new CodeGraph();
+        foreach (var node in new[] { place, audit, save })
+        {
+            expected.AddNode(node);
+        }
+
+        expected.AddEdge(new RelationshipEdge(place.Id, save.Id, RelationshipKind.Calls) { Location = new EdgeLocation("OrdersPart.cs", 12) });
+        expected.AddEdge(new RelationshipEdge(audit.Id, save.Id, RelationshipKind.Calls) { Location = new EdgeLocation("Orders.cs", 250) });
+        expected.AddEdge(referenced);
+        Assert.True(expected.EdgesEqual(await store.LoadGraphAsync()));
+        Assert.Equal(1, await ExecutePragmaAsync($"SELECT COUNT(*) FROM edges WHERE kind = 'Calls' AND source_id = '{audit.Id}' AND file IS NULL AND span_start = 250;"));
+        Assert.Equal(1, await ExecutePragmaAsync($"SELECT COUNT(*) FROM edges WHERE kind = 'Calls' AND source_id = '{place.Id}' AND file = 'OrdersPart.cs' AND span_start = 12;"));
+
+        // A location that goes away is cleared, not kept from the previous run.
+        await store.ReplaceEdgesAsync(RelationshipKind.Calls, [new RelationshipEdge(place.Id, save.Id, RelationshipKind.Calls)], NoMeta);
+
+        var call = Assert.Single(await store.GetEdgesAsync(save.Id, EdgeDirection.Incoming, RelationshipKind.Calls));
+        Assert.Equal(place.Id, call.SourceId);
+        Assert.Null(call.Location);
+        Assert.Equal(referenced.Location, Assert.Single(await store.GetEdgesAsync(save.Id, EdgeDirection.Incoming, RelationshipKind.References)).Location);
+    }
+
+    [Fact]
+    public async Task ReplaceNodes_KeepsEdgeLocationsAndExternalBases_EvenWhenAKeptNodesFileMoves()
+    {
+        // A stored edge's file is NULL when it is the source node's own, so a kept node that moves
+        // to another file must not take its edges' locations along: the in-memory merge keeps them
+        // where they were. Facts such as external bases are not the replaced kinds' and stay.
+        var handler = SymbolNode.Create(NodeKind.Class, "OrdersHandler", "Shop.OrdersHandler", "OrdersHandler.cs", new SourceSpan(0, 100));
+        var save = SymbolNode.Create(NodeKind.Method, "Save", "Shop.Repo.Save()", "Repo.cs", new SourceSpan(0, 50));
+        var site = CallSite("/orders", 1);
+        var existing = new CodeGraph();
+        foreach (var node in new[] { handler, save, site })
+        {
+            existing.AddNode(node);
+        }
+
+        existing.AddEdge(new RelationshipEdge(handler.Id, save.Id, RelationshipKind.Calls) { Location = new EdgeLocation("OrdersHandler.cs", 42) });
+        existing.AddEdge(new RelationshipEdge(site.Id, save.Id, RelationshipKind.References) { Location = new EdgeLocation("/abs/src/orders.ts", 3) });
+        existing.AddExternalBase(new ExternalBase(
+            handler.Id, "Vendor.Pipeline.IStep<TIn, TOut>", "Vendor.Pipeline", "Vendor.Pipeline", ExternalBaseKinds.Interface, "OrdersHandler.cs", 20));
+        SymbolNode[] newNodes = [site with { FilePath = "/moved/src/orders.ts" }];
+
+        await using var store = NewStore();
+        await store.SaveAsync(existing, [], NoMeta);
+        await store.ReplaceNodesAsync(Slnmap.Analysis.TsArtifactFacts.NodeKinds, newNodes, NoMeta);
+
+        var expected = Slnmap.Analysis.TsArtifactFacts.MergeIntoGraph(existing, newNodes);
+        var loaded = await store.LoadGraphAsync();
+        Assert.True(expected.Nodes.ToHashSet().SetEquals(loaded.Nodes));
+        Assert.True(expected.EdgesEqual(loaded));
+        Assert.True(expected.FactsEqual(loaded));
+        Assert.Equal(new EdgeLocation("/abs/src/orders.ts", 3), loaded.Edges.Single(e => e.SourceId == site.Id).Location);
+        Assert.Single(await store.GetExternalBasesAsync(handler.Id));
     }
 
     private sealed class FailingMeta : IReadOnlyDictionary<string, string>

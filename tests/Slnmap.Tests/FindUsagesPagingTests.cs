@@ -143,6 +143,49 @@ public sealed class FindUsagesPagingTests
         Assert.DoesNotContain(" via ", Line(first, "Fixture.Lib.A00.Run()"), StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task EveryPage_PrintsTheReferenceLine_NotTheContainingMembersLine()
+    {
+        // Paging and the schema v3 edge location meet here: a usage on page two still prints the
+        // line of its reference (7), never the line its member starts on (4).
+        string dir = Path.Combine(Path.GetTempPath(), "slnmap-usage-pages", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var graph = GraphWithCallers(0, 0);
+            var hub = graph.Nodes.Single(static n => n.Fqn == HubFqn);
+            var callers = new List<string>();
+            for (int i = 0; i < 55; i++)
+            {
+                string file = Path.Combine(dir, $"C{i:D2}.cs");
+                string text = $"namespace Fixture.Lib;\npublic class C{i:D2}\n{{\n    public void Run()\n    {{\n        var hub = new Hub();\n        hub.Process();\n    }}\n}}\n";
+                File.WriteAllText(file, text);
+                var caller = Build.Node(NodeKind.Method, $"Fixture.Lib.C{i:D2}.Run()", file, text.IndexOf("public void Run", StringComparison.Ordinal));
+                graph.AddNode(caller);
+                graph.AddEdge(new RelationshipEdge(caller.Id, hub.Id, RelationshipKind.Calls)
+                {
+                    Location = new EdgeLocation(file, text.IndexOf("hub.Process", StringComparison.Ordinal)),
+                });
+                callers.Add(file);
+            }
+
+            await using var stored = await TestGraph.CreateAsync(graph);
+            string first = await stored.Queries.FindUsagesAsync(HubFqn);
+            string second = await stored.Queries.FindUsagesAsync(HubFqn, includeImplementations: false, offset: 50);
+
+            Assert.StartsWith($"55 usage(s) of {HubFqn} (by containing member, up to 50) (showing 51-55 of 55):", second, StringComparison.Ordinal);
+            Assert.EndsWith($"— {callers[0]}:7", Line(first, "Fixture.Lib.C00.Run()"), StringComparison.Ordinal);
+            for (int i = 50; i < 55; i++)
+            {
+                Assert.EndsWith($"— {callers[i]}:7", Line(second, $"Fixture.Lib.C{i:D2}.Run()"), StringComparison.Ordinal);
+            }
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
     private static IEnumerable<string> UsageLines(string text) =>
         text.Split('\n').Select(static l => l.TrimEnd('\r')).Where(static l => l.StartsWith("  [", StringComparison.Ordinal));
 
