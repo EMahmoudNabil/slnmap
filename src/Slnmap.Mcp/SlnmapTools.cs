@@ -77,8 +77,9 @@ public static class SlnmapTools
 
     [McpServerTool(Name = "find_usages")]
     [Description(
-        "Find where a symbol is used (called or referenced). Returns the containing member, file and " +
-        "line for each usage, up to 50. Pass a fully qualified name. An FQN does not reveal " +
+        "Find where a symbol is used (called or referenced). Returns the containing member for each " +
+        "usage, up to 50, with the file and line of its first reference to the symbol. Pass a fully " +
+        "qualified name. An FQN does not reveal " +
         "explicit-interface-ness; if several symbols share the FQN, usages of all are reported. " +
         "By default only direct usages count; set includeImplementations to also count usages of " +
         "the types that implement/derive from the symbol, or of the matching member on each of them " +
@@ -95,7 +96,9 @@ public static class SlnmapTools
     [Description(
         "List the concrete types that implement an interface / derive from a base type, or the members " +
         "that implement or override an interface member or virtual/abstract member. Transitive over " +
-        "Implements + Inherits, grouped by project with file:line. Pass a fully qualified name. Use " +
+        "Implements + Inherits, grouped by project with file:line. Pass a fully qualified name; an " +
+        "interface or base class from a package or the framework works too (e.g. " +
+        "\"System.IDisposable\"), listing the types that name it in their base list. Use " +
         "this for \"who are the concrete types/overrides\"; for the full blast radius of a change use " +
         "impact_analysis; for the inheritance shape as a tree use get_type_hierarchy; for which one the " +
         "DI container is actually wired with use get_di_registrations. " +
@@ -110,7 +113,9 @@ public static class SlnmapTools
     [Description(
         "Show the base and/or derived type tree for a type as an indented text tree, transitive over " +
         "Inherits + Implements, depth-capped. direction: 'up' = base types/interfaces, 'down' = " +
-        "derived types/implementers, 'both'. Pass a fully qualified name. For just the concrete " +
+        "derived types/implementers, 'both'. A base type or interface from outside the solution (a " +
+        "package or the framework) is shown as an [external] line; its own bases are not known. " +
+        "Pass a fully qualified name. For just the concrete " +
         "implementer list use find_implementations; for a mixed one-hop dependency list use " +
         "get_dependencies. Example: {\"fqn\": \"Fixture.Lib.ShapeBase\", \"direction\": \"down\"}")]
     public static Task<string> GetTypeHierarchy(

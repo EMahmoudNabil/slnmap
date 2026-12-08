@@ -202,6 +202,11 @@ internal static class SolutionAnalysisEngine
                 graph.AddAttributeUsage(usage);
             }
 
+            foreach (var externalBase in result.ExternalBases)
+            {
+                graph.AddExternalBase(externalBase);
+            }
+
             foreach (var disclosure in result.Disclosures)
             {
                 graph.AddDisclosure(disclosure);

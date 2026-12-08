@@ -72,6 +72,43 @@ public sealed record AttributeUsage(
     int SpanStart) : IFileOwnedFact;
 
 /// <summary>
+/// A direct base class or interface of a source type that lives outside the solution — a package
+/// or the framework (schema v3). It cannot be an Inherits/Implements edge: there is no node to
+/// point at. Recorded from each declaration's own base list, so a partial type contributes what
+/// each of its parts writes. Only the direct base is known: the external type's own bases are not.
+/// </summary>
+/// <param name="TypeId">Node id of the source type whose base list names the external type.</param>
+/// <param name="BaseFqn">The external type's FQN as declared (its original definition, e.g. <c>Vendor.Pipeline.IStep&lt;TIn, TOut&gt;</c>), or <c>"unresolved:{name as written}"</c> when it does not bind.</param>
+/// <param name="BaseNamespace">Namespace of the external type ("" for the global namespace or an unresolved type).</param>
+/// <param name="BaseAssembly">Name of the assembly the external type is defined in; null when unresolved.</param>
+/// <param name="Kind">One of <see cref="ExternalBaseKinds"/>.</param>
+/// <param name="SpanStart">Character offset of the base-list entry.</param>
+public sealed record ExternalBase(
+    string TypeId,
+    string BaseFqn,
+    string BaseNamespace,
+    string? BaseAssembly,
+    string Kind,
+    string FilePath,
+    int SpanStart) : IFileOwnedFact;
+
+/// <summary>The recognized <see cref="ExternalBase.Kind"/> values.</summary>
+public static class ExternalBaseKinds
+{
+    /// <summary>The external type is the declaring type's base class.</summary>
+    public const string BaseClass = "base-class";
+
+    /// <summary>The external type is an interface the declaring type implements (or, on an interface, extends).</summary>
+    public const string Interface = "interface";
+
+    /// <summary>The base-list entry does not bind (usually: the project wasn't restored), so whether it is a class or an interface is not known.</summary>
+    public const string Unresolved = "unresolved";
+
+    /// <summary>Prefix of <see cref="ExternalBase.BaseFqn"/> for an entry that does not bind.</summary>
+    public const string UnresolvedPrefix = "unresolved:";
+}
+
+/// <summary>
 /// Something analysis could not model, recorded where it was found so the disclosure survives
 /// incremental re-analysis (v0.14.0). Before this, disclosure counters were summed over only the
 /// documents a run re-walked and written over the stored totals, so any incremental run — every

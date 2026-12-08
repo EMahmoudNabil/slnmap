@@ -109,6 +109,21 @@ public interface IGraphStore : IAsyncDisposable
     Task<IReadOnlyList<AttributeUsage>> GetAttributeUsagesAsync(string attributeFqn, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// The external base class and interfaces declared directly on the type with node id
+    /// <paramref name="typeId"/> (schema v3), ordered by file and position. Empty for a type with
+    /// none, and for a graph built before schema v3.
+    /// </summary>
+    Task<IReadOnlyList<ExternalBase>> GetExternalBasesAsync(string typeId, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Every source type that names the external type <paramref name="fqn"/> in its base list
+    /// (schema v3). Matches the stored FQN exactly, ignoring spaces, or — when
+    /// <paramref name="fqn"/> has no type-parameter list — by the name before it, so
+    /// <c>Vendor.IStep</c> finds <c>Vendor.IStep&lt;TIn, TOut&gt;</c>. Empty before schema v3.
+    /// </summary>
+    Task<IReadOnlyList<ExternalBase>> FindExternalBaseUsesAsync(string fqn, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Disclosures of the given <paramref name="kind"/> (see <see cref="DisclosureKinds"/>), ordered
     /// by file and position. Empty for a graph built before schema v2.
     /// </summary>
