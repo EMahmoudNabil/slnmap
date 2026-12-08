@@ -162,17 +162,19 @@ public static class CrossStackLinker
 
         // v0.14.2: each endpoint's verb and normalized template are computed once here, not once
         // per call site per candidate skeleton (a regex Normalize for every call-site/endpoint pair).
+        // So are its inline route constraints: a call site's literal segment never links
+        // to a parameter whose constraint rejects it ('status-options' never binds {orderId:int}).
         var endpoints = graph.Nodes
             .Where(n => n.Kind == NodeKind.Endpoint)
-            .Select(n => new PreparedEndpoint(n, VerbOf(n.Fqn), RouteTemplate.Normalize(n.Name)))
+            .Select(n => new PreparedEndpoint(n, VerbOf(n.Fqn), RouteTemplate.Normalize(n.Name), RouteConstraints.Parse(n.Name)))
             .ToList();
         return callSites
             .Select(callSite => LinkOne(callSite, endpoints, basePathPrefix, tokenTolerance))
             .ToList();
     }
 
-    /// <summary>An endpoint with its verb and normalized route template precomputed.</summary>
-    private sealed record PreparedEndpoint(SymbolNode Node, string Verb, string Template);
+    /// <summary>An endpoint with its verb, normalized route template and inline route constraints (null: none) precomputed.</summary>
+    private sealed record PreparedEndpoint(SymbolNode Node, string Verb, string Template, RouteConstraints? Constraints);
 
     /// <summary>The framework convention whose registration turns token tolerance on.</summary>
     public const string RouteTokenTransformerConvention = "Microsoft.AspNetCore.Mvc.ApplicationModels.RouteTokenTransformerConvention";
@@ -527,21 +529,21 @@ public static class CrossStackLinker
         endpoints
             .Where(e => e.Verb == verb
                 && tokenTolerance.TryGetValue(e.Node.Id, out var segments)
-                && RouteTemplate.MatchesWithTokenTolerance(e.Template, skeleton, segments))
+                && RouteTemplate.MatchesWithTokenTolerance(e.Template, skeleton, segments, e.Constraints))
             .Select(e => e.Node)
             .OrderBy(e => e.Id, StringComparer.Ordinal)
             .ToList();
 
     private static List<SymbolNode> MatchSameVerb(IReadOnlyList<PreparedEndpoint> endpoints, string verb, string skeleton) =>
         endpoints
-            .Where(e => e.Verb == verb && RouteTemplate.Matches(e.Template, skeleton))
+            .Where(e => e.Verb == verb && RouteTemplate.Matches(e.Template, skeleton, e.Constraints))
             .Select(e => e.Node)
             .OrderBy(e => e.Id, StringComparer.Ordinal)
             .ToList();
 
     private static List<SymbolNode> MatchAnyVerb(IReadOnlyList<PreparedEndpoint> endpoints, string skeleton) =>
         endpoints
-            .Where(e => RouteTemplate.Matches(e.Template, skeleton))
+            .Where(e => RouteTemplate.Matches(e.Template, skeleton, e.Constraints))
             .Select(e => e.Node)
             .OrderBy(e => e.Id, StringComparer.Ordinal)
             .ToList();
