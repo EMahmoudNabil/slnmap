@@ -16,11 +16,42 @@ public interface IGraphStore : IAsyncDisposable
     /// Atomically replaces the stored graph with <paramref name="graph"/>, the file hashes in
     /// <paramref name="files"/>, and the metadata in <paramref name="meta"/>. The new graph is
     /// built in a temporary database and swapped in only on success, so an interrupted call never
-    /// corrupts or truncates the existing graph.
+    /// corrupts or truncates the existing graph. This rewrites the whole file — a change confined to
+    /// one edge kind or a few node kinds belongs in <see cref="ReplaceEdgesAsync"/> /
+    /// <see cref="ReplaceNodesAsync"/>, which update it in place.
     /// </summary>
     Task SaveAsync(
         CodeGraph graph,
         IEnumerable<FileRecord> files,
+        IReadOnlyDictionary<string, string> meta,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Replaces every stored edge of <paramref name="kind"/> with <paramref name="edges"/> and
+    /// upserts the entries of <paramref name="meta"/> (other keys are kept), in place and in one
+    /// transaction — nodes, other edge kinds, facts and file hashes are not touched, and the file is
+    /// not rebuilt. Only the difference is written. An edge whose source or target is not a stored
+    /// node is skipped, never stored dangling. Every edge must be of <paramref name="kind"/>.
+    /// Throws <see cref="InvalidOperationException"/> for a database of another schema version.
+    /// </summary>
+    Task ReplaceEdgesAsync(
+        RelationshipKind kind,
+        IEnumerable<RelationshipEdge> edges,
+        IReadOnlyDictionary<string, string> meta,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Replaces every stored node of <paramref name="kinds"/> with <paramref name="nodes"/> and
+    /// upserts the entries of <paramref name="meta"/> (other keys are kept), in place and in one
+    /// transaction. A stored node that is not in <paramref name="nodes"/> is deleted together with
+    /// every edge touching it; one that is (same id) keeps its edges. Nothing else is touched and
+    /// the file is not rebuilt; unchanged nodes are not rewritten. When an id repeats, the first
+    /// node wins. Every node must be of one of <paramref name="kinds"/>. Throws
+    /// <see cref="InvalidOperationException"/> for a database of another schema version.
+    /// </summary>
+    Task ReplaceNodesAsync(
+        IReadOnlyCollection<NodeKind> kinds,
+        IEnumerable<SymbolNode> nodes,
         IReadOnlyDictionary<string, string> meta,
         CancellationToken cancellationToken = default);
 
