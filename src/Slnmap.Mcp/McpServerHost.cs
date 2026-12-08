@@ -2,6 +2,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using ModelContextProtocol.Server;
+using Slnmap.Core.Provenance;
 using Slnmap.Core.Storage;
 
 namespace Slnmap.Mcp;
@@ -33,13 +34,15 @@ public static class McpServerHost
 
         // The error-shape choke point: rewrap every registered tool in ShapedFailureTool, so
         // argument validation and exception sanitization are structural (one class, 15 tools) —
-        // never per-tool discipline. See reports/mcp-error-shape-report.md.
+        // never per-tool discipline. See reports/mcp-error-shape-report.md. One HEAD cache for the
+        // whole server, so the stale-graph check costs at most one git process per few seconds.
+        var heads = new GitHeadCache(new GitCommandReader());
         foreach (var descriptor in builder.Services.Where(d => d.ServiceType == typeof(McpServerTool)).ToList())
         {
             builder.Services.Remove(descriptor);
             builder.Services.Add(ServiceDescriptor.Describe(
                 typeof(McpServerTool),
-                provider => new ShapedFailureTool((McpServerTool)CreateInner(provider, descriptor), store),
+                provider => new ShapedFailureTool((McpServerTool)CreateInner(provider, descriptor), store, heads),
                 descriptor.Lifetime));
         }
 

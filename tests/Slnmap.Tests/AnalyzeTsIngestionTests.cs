@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Linq;
 using Slnmap.Analysis;
 using Slnmap.Core.Graph;
+using Slnmap.Core.Provenance;
 using Slnmap.Core.Storage;
 using Slnmap.Storage;
 using Xunit;
@@ -214,6 +215,16 @@ public sealed class AnalyzeTsIngestionTests
             Assert.Equal(8, graph.Nodes.Count(n => n.Kind == NodeKind.FrontendCallSite));
             Assert.Equal(7, graph.Nodes.Count(n => n.Kind == NodeKind.UnresolvedCallSite));
             Assert.Equal(1 + 8 + 7, graph.NodeCount);
+
+            // Issue S-011: the frontend root's own repository state is recorded (this checkout's
+            // HEAD here), under the frontend keys only; nothing when git can't tell.
+            var meta = await store.GetMetaAsync();
+            var expected = await new GitCommandReader().ReadAsync(fixtureDir, includeDirty: false);
+            var recorded = GraphProvenance.Read(meta, ProvenanceSide.Frontend);
+            Assert.Equal(expected?.Commit, recorded?.Commit);
+            Assert.Equal(expected?.Branch, recorded?.Branch);
+            Assert.Equal(expected?.RepoRoot, recorded?.RepoRoot);
+            Assert.Null(GraphProvenance.Read(meta, ProvenanceSide.Backend));
         }
         finally
         {
