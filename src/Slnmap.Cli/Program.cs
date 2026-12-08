@@ -1345,14 +1345,15 @@ static void SetRoutePrefixMeta(Dictionary<string, string> meta, string? routePre
 /// <summary>
 /// Set equality over nodes, edges and facts — a whitespace-only touch produces an identical graph,
 /// and watch skips the save. Facts must be compared too: adding a framework attribute or an
-/// external call changes no node or edge at all.
+/// external call changes no node or edge at all. Edge locations too (schema v3): edge equality is
+/// the (source, target, kind) triple alone.
 /// </summary>
 static bool GraphsEqual(CodeGraph a, CodeGraph b) =>
     a.NodeCount == b.NodeCount
     && a.EdgeCount == b.EdgeCount
     && a.FactCount == b.FactCount
     && a.Nodes.ToHashSet().SetEquals(b.Nodes)
-    && a.Edges.ToHashSet().SetEquals(b.Edges)
+    && a.EdgesEqual(b)
     && a.FactsEqual(b);
 
 /// <summary>
