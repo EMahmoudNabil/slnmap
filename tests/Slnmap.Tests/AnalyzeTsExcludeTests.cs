@@ -8,7 +8,7 @@ using Xunit;
 namespace Slnmap.Tests;
 
 /// <summary>
-/// S-014: `analyze-ts --exclude &lt;glob&gt;` (repeatable) and `--exclude-tests` reach the extractor
+/// `analyze-ts --exclude &lt;glob&gt;` (repeatable) and `--exclude-tests` reach the extractor
 /// as `--exclude` pairs, the summary says how many files were left out, the run records it for the
 /// MCP listings — and with neither flag nothing new is sent, so an extractor that predates the
 /// option keeps working. The real-extractor test runs THIS commit's src/slnmap-ts build through a
@@ -136,6 +136,71 @@ public sealed class AnalyzeTsExcludeTests
     }
 
     [Fact]
+    public async Task APlainRun_ClearsTheLastRunsExclusions_AndKeepsTheRestOfTheGraph()
+    {
+        // analyze-ts updates the meta table in place, so "this run excluded nothing" has to remove
+        // the last run's keys explicitly — otherwise the listings would keep claiming files were
+        // left out of a graph that now has them all.
+        using var fake = FakeSlnmapTs.WritingRawArtifact(ArtifactWithoutExclusions);
+        string db = TempDbPath();
+        try
+        {
+            var handler = SymbolNode.Create(NodeKind.Class, "OrdersHandler", "Shop.OrdersHandler", "OrdersHandler.cs", new SourceSpan(0, 10));
+            await SeedAsync(db, handler, new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                [MetaKeys.FrontendExcludePatterns] = "**/__tests__/**\ne2e",
+                [MetaKeys.FrontendExcludedFiles] = "3",
+                [MetaKeys.LinkerLastRun] = "2026-01-01T00:00:00.0000000+00:00",
+            });
+
+            var (exit, stdout, stderr) = AnalyzeTsCommandTests.RunCli(["analyze-ts", FixtureDir, "--db", db], fake.PathPrependedEnvironment());
+
+            Assert.True(exit == 0, $"{stdout}\n{stderr}");
+            await using var store = new SqliteGraphStore(db);
+            var meta = await store.GetMetaAsync();
+            Assert.False(meta.ContainsKey(MetaKeys.FrontendExcludePatterns));
+            Assert.False(meta.ContainsKey(MetaKeys.FrontendExcludedFiles));
+            Assert.Equal("2026-01-01T00:00:00.0000000+00:00", meta[MetaKeys.LinkerLastRun]); // not this verb's to drop
+            Assert.True(meta.ContainsKey(MetaKeys.FrontendLastAnalyzed));
+            Assert.True((await store.LoadGraphAsync()).ContainsNode(handler.Id));
+        }
+        finally
+        {
+            TryDelete(db);
+        }
+    }
+
+    [Fact]
+    public async Task AnExcludeRun_WhoseExtractorReportsNoCount_RecordsThePatterns_AndDropsTheLastRunsCount()
+    {
+        // The count is the extractor's to report; an old count must not sit beside new patterns.
+        using var fake = FakeSlnmapTs.WritingRawArtifact(ArtifactWithoutExclusions);
+        string db = TempDbPath();
+        try
+        {
+            await SeedAsync(db, node: null, new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                [MetaKeys.FrontendExcludePatterns] = "e2e",
+                [MetaKeys.FrontendExcludedFiles] = "3",
+            });
+
+            var (exit, stdout, stderr) = AnalyzeTsCommandTests.RunCli(
+                ["analyze-ts", FixtureDir, "--exclude", "src/legacy/**", "--db", db], fake.PathPrependedEnvironment());
+
+            Assert.True(exit == 0, $"{stdout}\n{stderr}");
+            Assert.Contains("Excluded:  unknown", stdout, StringComparison.Ordinal);
+            await using var store = new SqliteGraphStore(db);
+            var meta = await store.GetMetaAsync();
+            Assert.Equal("src/legacy/**", meta[MetaKeys.FrontendExcludePatterns]);
+            Assert.False(meta.ContainsKey(MetaKeys.FrontendExcludedFiles));
+        }
+        finally
+        {
+            TryDelete(db);
+        }
+    }
+
+    [Fact]
     public void AnExtractorThatPredatesExclude_GetsACorrectiveHint()
     {
         using var fake = FakeSlnmapTs.FailingWith("slnmap-ts: unknown option '--exclude'\n");
@@ -234,7 +299,7 @@ public sealed class AnalyzeTsExcludeTests
 
     /// <summary>A small app: three call sites in a service (two resolved, one built from a
     /// parameter), a Jest mock in __tests__ and a Playwright-style request in an e2e spec — the
-    /// two kinds of test code S-014 found dominating a real frontend's unresolved list.</summary>
+    /// two kinds of test code found dominating a real frontend's unresolved list.</summary>
     private static string WriteFrontendProject()
     {
         string root = Path.Combine(Path.GetTempPath(), $"slnmap-ts-exclude-{Guid.NewGuid():N}");
@@ -280,15 +345,31 @@ public sealed class AnalyzeTsExcludeTests
 
     private static string TempDbPath() => Path.Combine(Path.GetTempPath(), $"slnmap-ts-exclude-{Guid.NewGuid():N}.db");
 
+    /// <summary>A graph as an earlier `analyze` + `analyze-ts --exclude` left it.</summary>
+    private static async Task SeedAsync(string db, SymbolNode? node, IReadOnlyDictionary<string, string> meta)
+    {
+        var graph = new CodeGraph();
+        if (node is not null)
+        {
+            graph.AddNode(node);
+        }
+
+        await using var store = new SqliteGraphStore(db);
+        await store.SaveAsync(graph, [], meta);
+    }
+
     private static void TryDelete(string path)
     {
-        try
+        foreach (string file in new[] { path, path + "-wal", path + "-shm" })
         {
-            File.Delete(path);
-        }
-        catch (IOException)
-        {
-            // Best-effort cleanup of a temp file.
+            try
+            {
+                File.Delete(file);
+            }
+            catch (IOException)
+            {
+                // Best-effort cleanup of a temp file.
+            }
         }
     }
 

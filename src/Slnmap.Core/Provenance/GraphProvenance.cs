@@ -13,9 +13,9 @@ public enum ProvenanceSide
 }
 
 /// <summary>
-/// Stores and reads a graph's git provenance in the <c>meta</c> table (issue S-011): which commit,
-/// branch and dirty state <c>analyze</c> / <c>analyze-ts</c> last ran on. The four keys of a side
-/// are always written or removed together, so they never mix two runs.
+/// Stores and reads a graph's git provenance in the <c>meta</c> table: which commit, branch and
+/// dirty state <c>analyze</c> / <c>analyze-ts</c> last ran on, so a stale graph can say so. The four
+/// keys of a side are always written or removed together, so they never mix two runs.
 /// </summary>
 public static class GraphProvenance
 {
@@ -52,6 +52,19 @@ public static class GraphProvenance
 
         Write(meta, side, provenance);
         return provenance;
+    }
+
+    /// <summary>
+    /// The meta keys <paramref name="side"/>'s record lives in. A producer that writes meta in place
+    /// instead of rebuilding the table (<see cref="IGraphStore.ReplaceNodesAsync"/>) records into a
+    /// dictionary of updates and has the store remove the keys of this list
+    /// <see cref="RecordAsync"/> left out of it — the in-place form of the removal a full save gets
+    /// by leaving them out of the rebuilt table.
+    /// </summary>
+    public static IReadOnlyList<string> KeysOf(ProvenanceSide side)
+    {
+        var keys = Keys(side);
+        return [keys.Commit, keys.Branch, keys.Dirty, keys.RepoRoot];
     }
 
     /// <summary>Replaces <paramref name="side"/>'s keys in <paramref name="meta"/>; <see langword="null"/> removes them.</summary>

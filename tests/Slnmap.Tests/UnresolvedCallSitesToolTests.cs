@@ -8,7 +8,7 @@ using Xunit;
 namespace Slnmap.Tests;
 
 /// <summary>
-/// S-014: every unresolved frontend call site is stored with its exact reason, but no tool listed
+/// Every unresolved frontend call site is stored with its exact reason, but no tool listed
 /// them. list_frontend_callsites now does — <c>unresolved: true</c> and/or <c>reason</c> — grouped
 /// by reason with a count per reason in the header, paged; and the resolved listings point at it.
 /// Nodes are built through <see cref="TsArtifactFacts.BuildNodes"/> so their fqn/name are exactly
@@ -68,7 +68,7 @@ public sealed class UnresolvedCallSitesToolTests : IAsyncLifetime
         return new SlnmapQueries(store);
     }
 
-    /// <summary>The S-014 shape in miniature: test mocks (unrecognized-callee), honest
+    /// <summary>A real frontend's unresolved list in miniature: test mocks (unrecognized-callee), honest
     /// runtime-computed segments, a dynamic import.</summary>
     private static List<TsArtifactCallSite> Mixed() =>
     [

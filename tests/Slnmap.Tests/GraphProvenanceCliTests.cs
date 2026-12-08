@@ -8,9 +8,9 @@ using Xunit;
 namespace Slnmap.Tests;
 
 /// <summary>
-/// Issue S-011 through the real CLI: `analyze` records the commit of the repository containing the
-/// solution (and records nothing — dropping an earlier record — outside one), and `status` prints
-/// what was recorded, flagged when HEAD has moved since.
+/// Graph provenance through the real CLI: `analyze` records the commit of the repository containing
+/// the solution, `analyze-ts` that of the frontend root (each records nothing — dropping its earlier
+/// record — outside one), and `status` prints what was recorded, flagged when HEAD has moved since.
 /// </summary>
 public sealed class GraphProvenanceCliTests : IDisposable
 {
@@ -97,6 +97,55 @@ public sealed class GraphProvenanceCliTests : IDisposable
 
         var status = RunCli("status", "--db", db);
         Assert.DoesNotContain("Backend commit:", status.Stdout, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AnalyzeTs_OutsideAnyRepository_DropsTheFrontendRecord_AndKeepsTheBackends()
+    {
+        // analyze-ts writes the meta table in place rather than rebuilding it, so the frontend record
+        // an earlier run left must be removed explicitly when this run has none.
+        string frontendRoot = Path.Combine(_root, "web");
+        Directory.CreateDirectory(frontendRoot);
+        File.WriteAllText(Path.Combine(frontendRoot, "tsconfig.json"), "{}");
+        if (GraphProvenanceTests.IsInsideGitWorkTree(frontendRoot))
+        {
+            return; // this machine's temp directory sits inside a repository
+        }
+
+        string db = Path.Combine(_root, "graph.db");
+        var earlier = new Dictionary<string, string>(StringComparer.Ordinal);
+        var backend = new GitProvenance(TestPaths.RepoRoot, FakeSha, "main", Dirty: false);
+        GraphProvenance.Write(earlier, ProvenanceSide.Backend, backend);
+        GraphProvenance.Write(earlier, ProvenanceSide.Frontend, new GitProvenance(TestPaths.RepoRoot, FakeSha, "develop", Dirty: true));
+        var analyzed = new CodeGraph(); // status reports an empty graph as an error
+        analyzed.AddNode(SymbolNode.Create(NodeKind.Class, "Order", "Shop.Order", "Order.cs"));
+        await using (var seed = new SqliteGraphStore(db))
+        {
+            await seed.SaveAsync(analyzed, [], earlier);
+        }
+
+        using var extractor = FakeSlnmapTs.WritingRawArtifact("""
+            {
+              "schemaVersion": 2,
+              "producer": "slnmap-ts",
+              "producerVersion": "0.3.1",
+              "project": { "root": ".", "tsconfig": "tsconfig.json" },
+              "stats": { "resolvedCount": 0, "unresolvedCount": 0, "coveragePercent": 100, "byCategory": {} },
+              "callSites": []
+            }
+            """);
+        var (exit, stdout, stderr) = AnalyzeTsCommandTests.RunCli(["analyze-ts", frontendRoot, "--db", db], extractor.PathPrependedEnvironment());
+
+        Assert.True(exit == 0, $"analyze-ts failed: {stdout}\n{stderr}");
+        var meta = await ReadMetaAsync(db);
+        Assert.Null(GraphProvenance.Read(meta, ProvenanceSide.Frontend));
+        Assert.DoesNotContain(meta.Keys, static k => k.StartsWith("frontend_git_", StringComparison.Ordinal));
+        Assert.Equal(backend, GraphProvenance.Read(meta, ProvenanceSide.Backend)); // analyze's record is not analyze-ts's to drop
+
+        var status = RunCli("status", "--db", db);
+        Assert.Equal(0, status.ExitCode);
+        Assert.Contains("Backend commit:", status.Stdout, StringComparison.Ordinal);
+        Assert.DoesNotContain("Frontend commit:", status.Stdout, StringComparison.Ordinal);
     }
 
     [Fact]

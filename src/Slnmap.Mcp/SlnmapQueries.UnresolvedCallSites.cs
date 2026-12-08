@@ -31,8 +31,6 @@ public sealed partial class SlnmapQueries
         "string-concatenation",
     ];
 
-    private static readonly string[] FrontendCallSiteParameters = ["verb", "prefix", "unresolved", "reason", "offset"];
-
     /// <summary>One UnresolvedCallSite node, read back from the identity TsArtifactFacts.BuildNodes
     /// gave it: fqn <c>"{VERB} {reason} {file}:{line}:{column}"</c>, name <c>"{reason}: {detail}"</c>.</summary>
     private readonly record struct UnresolvedSite(string Verb, string Reason, string Location, string File, int Line, int Column, string Detail);
@@ -70,9 +68,9 @@ public sealed partial class SlnmapQueries
     }
 
     /// <summary>
-    /// The call sites `analyze-ts` found but could not resolve to a URL (S-014: every one is
-    /// stored with its exact reason, but no tool listed them). The header always carries the
-    /// count per reason across ALL of them, so a filtered page still shows the whole picture;
+    /// The call sites `analyze-ts` found but could not resolve to a URL (every one is stored
+    /// with its exact reason, but no tool listed them until this one). The header always carries
+    /// the count per reason across ALL of them, so a filtered page still shows the whole picture;
     /// the list is grouped by reason (largest first), ordered by file and position within a
     /// group, and paged.
     /// </summary>
@@ -87,7 +85,7 @@ public sealed partial class SlnmapQueries
         {
             return ToolFailure.InvalidParameter(
                 "prefix",
-                FrontendCallSiteParameters,
+                ToolParameters.Of(nameof(SlnmapTools.ListFrontendCallSites)),
                 "prefix filters by a call site's resolved route, and an unresolved call site has none — drop prefix, or narrow with reason or verb.");
         }
 
@@ -105,7 +103,7 @@ public sealed partial class SlnmapQueries
             {
                 return ToolFailure.InvalidParameter(
                     "reason",
-                    FrontendCallSiteParameters,
+                    ToolParameters.Of(nameof(SlnmapTools.ListFrontendCallSites)),
                     $"Unknown reason '{reason}'. Valid reasons: {string.Join(", ", KnownUnresolvedReasons)}.");
             }
         }

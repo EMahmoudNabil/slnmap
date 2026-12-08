@@ -49,7 +49,7 @@ public sealed class McpErrorBehaviorTests : IClassFixture<AnalyzedFixtureGraphSt
     }
 
     /// <summary>
-    /// S-018: get_dependencies' bad-direction failure still listed ["fqn","direction","depth"]
+    /// get_dependencies' bad-direction failure still listed ["fqn","direction","depth"]
     /// after the tool gained offset — a list written by hand next to the guard, not read from the
     /// schema the client was shown.
     /// </summary>
