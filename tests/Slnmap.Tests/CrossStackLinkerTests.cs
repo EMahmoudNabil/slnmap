@@ -47,15 +47,16 @@ public sealed class CrossStackLinkerTests
     public void Precedence_LiteralCallSite_ConstrainedParamSibling_LiteralStillWins()
     {
         // Mirrors real production data: /RecurringOrders/stats/summary (literal) vs
-        // /RecurringOrders/{month:int}/{year:int} (2 constrained holes) -- constraints don't
-        // change the outcome; a hole is a hole for this scoped rule.
+        // /RecurringOrders/{month:int}/{year:int} (2 constrained holes). Route constraints apply:
+        // ':int' can never bind "stats", so the constrained sibling is not a candidate at all --
+        // the literal is the only match (Unique), no precedence needed.
         var literalEndpoint = Endpoint("GET", "/api/RecurringOrders/stats/summary");
         var constrainedParamEndpoint = Endpoint("GET", "/api/RecurringOrders/{month:int}/{year:int}");
         var callSite = CallSite("GET", "/RecurringOrders/stats/summary");
 
         var result = LinkSingle(callSite, literalEndpoint, constrainedParamEndpoint);
 
-        Assert.Equal(CallSiteLinkOutcome.PrecedenceResolved, result.Outcome);
+        Assert.Equal(CallSiteLinkOutcome.Unique, result.Outcome);
         Assert.Equal([literalEndpoint], result.Endpoints);
     }
 

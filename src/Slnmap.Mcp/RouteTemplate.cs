@@ -6,8 +6,9 @@ namespace Slnmap.Mcp;
 /// Query-time route-template normalization and matching — never node identity (endpoints store the
 /// template as authored; see the endpoint-nodes design §2.2). The rules are the framework's own
 /// semantics, salvaged from the old prototype's PathSkeleton golden suite: ASP.NET matches routes
-/// case-insensitively, and a <c>{param}</c> or <c>{param:constraint}</c> hole binds any single
-/// concrete segment.
+/// case-insensitively, and a <c>{param}</c> or <c>{param:constraint}</c> hole binds a single
+/// concrete segment — one its inline constraints accept, when the caller passes the template's
+/// <see cref="RouteConstraints"/> (<c>{orderId:int}</c> never binds <c>status-options</c>).
 /// </summary>
 internal static partial class RouteTemplate
 {
@@ -91,6 +92,8 @@ internal static partial class RouteTemplate
     /// <c>{x}</c>, duplicate slashes collapsed, leading/trailing slashes trimmed. The root route
     /// normalizes to "". (Constraints with braces of their own, e.g. <c>{id:regex(^\d{3}$)}</c>,
     /// are not supported — no such constraint has appeared in the field; only <c>:int</c> has.)
+    /// The skeleton drops every constraint; <see cref="RouteConstraints.Parse"/> reads them from
+    /// the same template, aligned with this skeleton's segments (<see cref="WholeSegmentParameters"/>).
     /// </summary>
     public static string Normalize(string route)
     {
@@ -99,6 +102,61 @@ internal static partial class RouteTemplate
             return string.Empty;
         }
 
+        route = StripToPath(route).ToLowerInvariant();
+        route = RouteParameter().Replace(route, "{x}");
+        route = MultipleSlashes().Replace(route, "/");
+        return route.Trim('/');
+    }
+
+    /// <summary>
+    /// The text (case kept, braces removed) of every parameter that is a WHOLE segment of
+    /// <paramref name="template"/> — <c>orderId:int</c> for <c>/api/orders/{orderId:int}</c> —
+    /// keyed by that segment's index in <see cref="Normalize"/>'s skeleton. Same stripping, same
+    /// parameter boundaries and same slash collapsing as Normalize, so an index here is an index
+    /// there. A segment that mixes a parameter with literal text (<c>{fileId}.pdf</c>) is left
+    /// out: the skeleton compares it as a literal, so no concrete value ever binds to it. Case is
+    /// kept because a regex constraint's meaning depends on it (<c>\D</c> is not <c>\d</c>).
+    /// </summary>
+    internal static IReadOnlyDictionary<int, string> WholeSegmentParameters(string template)
+    {
+        var wholeSegment = new Dictionary<int, string>();
+        if (string.IsNullOrWhiteSpace(template))
+        {
+            return wholeSegment;
+        }
+
+        // Each parameter becomes one sentinel character (never part of a real template), so a
+        // segment that IS the sentinel is a whole-segment parameter, and counting sentinels keeps
+        // the parameter list in step across mixed segments such as "{a}-{b}".
+        const char Sentinel = '\u0001';
+        var texts = new List<string>();
+        string path = RouteParameter().Replace(StripToPath(template), match =>
+        {
+            texts.Add(match.Value[1..^1]);
+            return Sentinel.ToString();
+        });
+        string[] segments = MultipleSlashes().Replace(path, "/").Trim('/').Split('/');
+
+        int next = 0;
+        for (int i = 0; i < segments.Length; i++)
+        {
+            if (segments[i].Length == 1 && segments[i][0] == Sentinel)
+            {
+                wholeSegment[i] = texts[next];
+            }
+
+            next += segments[i].AsSpan().Count(Sentinel);
+        }
+
+        return wholeSegment;
+    }
+
+    /// <summary>
+    /// <see cref="Normalize"/>'s first steps: a cleanly separable <c>scheme://host</c> dropped,
+    /// then the query string and the hash fragment.
+    /// </summary>
+    private static string StripToPath(string route)
+    {
         if (TrySplitAbsoluteUrl(route, out _, out string pathOnly) == AbsoluteUrlSplitResult.Clean)
         {
             route = pathOnly;
@@ -116,10 +174,7 @@ internal static partial class RouteTemplate
             route = route[..hash];
         }
 
-        route = route.ToLowerInvariant();
-        route = RouteParameter().Replace(route, "{x}");
-        route = MultipleSlashes().Replace(route, "/");
-        return route.Trim('/');
+        return route;
     }
 
     /// <summary>
@@ -145,7 +200,19 @@ internal static partial class RouteTemplate
     /// completely unrelated literal-anchored routes (e.g. `/Sellers/{*}/profile` and
     /// `/Sellers/fraud-summary/{analysisId}`) coincidentally skeleton-match — rejected here.
     /// </summary>
-    public static bool Matches(string normalizedTemplate, string normalizedQuery)
+    public static bool Matches(string normalizedTemplate, string normalizedQuery) =>
+        Matches(normalizedTemplate, normalizedQuery, constraints: null);
+
+    /// <summary>
+    /// <see cref="Matches(string, string)"/>, plus route constraints: where the template's hole
+    /// absorbs one of the query's literal segments, that literal must also satisfy the inline
+    /// constraints <paramref name="constraints"/> holds for that segment (the template's own
+    /// <see cref="RouteConstraints.Parse"/>) — <c>{orderId:int}</c> never binds
+    /// <c>status-options</c>, so ASP.NET would never route that path there. A hole in the query,
+    /// an unknown or custom constraint, and a null <paramref name="constraints"/> all keep the
+    /// skeleton-only answer.
+    /// </summary>
+    public static bool Matches(string normalizedTemplate, string normalizedQuery, RouteConstraints? constraints)
     {
         if (normalizedTemplate == normalizedQuery)
         {
@@ -183,6 +250,12 @@ internal static partial class RouteTemplate
 
             if (templateIsHole)
             {
+                // The query's literal here is the value ASP.NET would bind to this parameter.
+                if (constraints is not null && !constraints.Accepts(i, querySegments[i]))
+                {
+                    return false;
+                }
+
                 templateHoleAbsorbedQueryLiteral = true;
             }
 
@@ -203,13 +276,16 @@ internal static partial class RouteTemplate
     /// slugifier) produces from a C# identifier, which never contains either character. Literal
     /// segments are never tolerated: the transformer does not touch them, so a hyphen there is a
     /// real difference. Callers must only use this when such a convention is registered, and must
-    /// mark any match made through it.
+    /// mark any match made through it. <paramref name="constraints"/> applies exactly as in
+    /// <see cref="Matches(string, string, RouteConstraints?)"/> (token segments are literals, never
+    /// parameters, so the two never meet at one index).
     /// </summary>
-    public static bool MatchesWithTokenTolerance(string normalizedTemplate, string normalizedQuery, IReadOnlySet<int> tokenSegments)
+    public static bool MatchesWithTokenTolerance(
+        string normalizedTemplate, string normalizedQuery, IReadOnlySet<int> tokenSegments, RouteConstraints? constraints = null)
     {
         if (tokenSegments.Count == 0)
         {
-            return Matches(normalizedTemplate, normalizedQuery);
+            return Matches(normalizedTemplate, normalizedQuery, constraints);
         }
 
         if (!SameSegmentCount(normalizedTemplate, normalizedQuery))
@@ -235,7 +311,7 @@ internal static partial class RouteTemplate
             querySegments[i] = StripSeparators(querySegments[i]);
         }
 
-        return Matches(string.Join('/', templateSegments), string.Join('/', querySegments));
+        return Matches(string.Join('/', templateSegments), string.Join('/', querySegments), constraints);
     }
 
     private static bool SameSegmentCount(string a, string b) =>
