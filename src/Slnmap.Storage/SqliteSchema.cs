@@ -13,13 +13,28 @@ internal static class SqliteSchema
     /// never migrated in place — <c>analyze</c> rebuilds it — but read paths must still tolerate
     /// one (a running server pointed at a not-yet-rebuilt graph).
     /// <para>
-    /// v3: <c>edges.file</c> / <c>edges.span_start</c> — where the edge's first reference is
-    /// written, so usage tools print the reference's line instead of the containing member's.
-    /// <c>file</c> is NULL when it equals the source node's file (nearly always), so the cost is
-    /// the offset alone. Plus <c>external_bases</c>: a type's direct base class and interfaces
-    /// that live outside the solution, by FQN, sharing <c>external_targets</c> with
-    /// <c>external_calls</c>. A v2 database is rebuilt by <c>analyze</c> like a v1 one, and read
-    /// paths tolerate it: no locations (tools fall back to the member's line), no external bases.
+    /// v3, three additions in one version:
+    /// </para>
+    /// <list type="bullet">
+    /// <item><description>
+    /// <c>edges.file</c> / <c>edges.span_start</c> — where the edge's first reference is written, so
+    /// usage tools print the reference's line instead of the containing member's. <c>file</c> is
+    /// NULL when it equals the source node's file (nearly always), so the cost is the offset alone.
+    /// </description></item>
+    /// <item><description>
+    /// <c>external_bases</c> — a type's direct base class and interfaces that live outside the
+    /// solution, by FQN, sharing <c>external_targets</c> with <c>external_calls</c>.
+    /// </description></item>
+    /// <item><description>
+    /// <c>mapping_pairs</c> — object-mapper calls (Mapster, AutoMapper) pairing a source type with
+    /// a destination type, so impact_analysis/find_usages can list the destination members a mapper
+    /// fills by name.
+    /// </description></item>
+    /// </list>
+    /// <para>
+    /// A v2 database is rebuilt by <c>analyze</c> like a v1 one (the version differs), and read
+    /// paths tolerate it: no edge locations (tools fall back to the member's line), no external
+    /// bases, no mapping pairs (the mapping section says the graph predates them).
     /// </para>
     /// </remarks>
     public const int Version = 3;
@@ -119,6 +134,19 @@ internal static class SqliteSchema
         );
 
         CREATE INDEX IF NOT EXISTS idx_attribute_usages_fqn ON attribute_usages(attribute_fqn);
+
+        CREATE TABLE IF NOT EXISTS mapping_pairs (
+            source_fqn          TEXT NOT NULL,
+            destination_fqn     TEXT NOT NULL,
+            kind                TEXT NOT NULL,
+            caller_id           TEXT NULL,
+            file                TEXT NOT NULL,
+            span_start          INTEGER NOT NULL,
+            destination_members TEXT NOT NULL,
+            configured_members  TEXT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_mapping_pairs_source ON mapping_pairs(source_fqn);
 
         CREATE TABLE IF NOT EXISTS disclosures (
             kind       TEXT NOT NULL,

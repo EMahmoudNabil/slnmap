@@ -16,7 +16,7 @@ namespace Slnmap.Storage;
 /// (<see cref="ReplaceEdgesAsync"/>, <see cref="ReplaceNodesAsync"/>) update the live file in one
 /// transaction instead of rebuilding it: WAL gives every reader the old or the new state, never a mix.
 /// </remarks>
-public sealed class SqliteGraphStore : IGraphStore
+public sealed partial class SqliteGraphStore : IGraphStore
 {
     private readonly string _databasePath;
 
@@ -907,6 +907,8 @@ public sealed class SqliteGraphStore : IGraphStore
         CodeGraph graph,
         CancellationToken cancellationToken)
     {
+        await InsertMappingPairsAsync(connection, transaction, graph, cancellationToken).ConfigureAwait(false);
+
         // External targets are stored once each and referenced by id: the same framework method
         // is called from hundreds of places, and its FQN/namespace/assembly strings dominated the
         // per-call row size (reports/v0140-gate7a-external-calls-budget.md).
@@ -1070,6 +1072,8 @@ public sealed class SqliteGraphStore : IGraphStore
     /// <summary>Loads the fact tables into <paramref name="graph"/>; each one absent from a v1 database is skipped.</summary>
     private static async Task LoadFactsAsync(SqliteConnection connection, CodeGraph graph, CancellationToken cancellationToken)
     {
+        await LoadMappingPairsAsync(connection, graph, cancellationToken).ConfigureAwait(false);
+
         if (await HasTableAsync(connection, "external_targets", cancellationToken).ConfigureAwait(false))
         {
             await using var command = connection.CreateCommand();
