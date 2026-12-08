@@ -224,12 +224,26 @@ var tsconfigOption = new Option<string?>("--tsconfig")
     Description = "Path to the tsconfig.json to use (defaults to <frontend-root>/tsconfig.json).",
 };
 
+var excludeOption = new Option<string[]>("--exclude")
+{
+    Description = "A glob, relative to <frontend-root>, of files to leave out of the walk (e.g. \"**/__tests__/**\" " +
+        "or \"e2e\"); their call sites stay out of the graph. Repeatable. Quote it so your shell doesn't expand it.",
+};
+
+var excludeTestsOption = new Option<bool>("--exclude-tests")
+{
+    Description = "Leave common test code out of the walk: " + string.Join(", ", TsArtifactFacts.TestFileGlobs) +
+        ". Off by default — test code that calls the API is a real consumer of an endpoint.",
+};
+
 var analyzeTsCommand = new Command(
     "analyze-ts",
     "Analyze a frontend project's HTTP call sites (via slnmap-ts) and merge them into the code graph.")
 {
     frontendRootArgument,
     tsconfigOption,
+    excludeOption,
+    excludeTestsOption,
     dbOption,
     verboseOption,
 };
@@ -240,6 +254,9 @@ analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
     bool verbose = parseResult.GetValue(verboseOption);
     string tsconfig = Path.GetFullPath(
         parseResult.GetValue(tsconfigOption) ?? Path.Combine(frontendRoot, "tsconfig.json"));
+    bool excludeTests = parseResult.GetValue(excludeTestsOption);
+    var userExcludeGlobs = TsArtifactFacts.ExcludeGlobs(parseResult.GetValue(excludeOption), excludeTests: false);
+    var excludeGlobs = TsArtifactFacts.ExcludeGlobs(userExcludeGlobs, excludeTests);
 
     // Step 1: validate the root + tsconfig presence — corrective, no stack traces
     // (ts-extractor-investigation.md §Q1.1 step 1; CliErrorHandlingTests.cs conventions).
@@ -279,12 +296,21 @@ analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
     {
         // Step 3: extraction. Absolute paths throughout (§7.4's lesson — never rely on a shared
         // CWD between this process and the spawned one).
-        var (exitCode, stdout, stderr) = await RunSlnmapTsExtractAsync(frontendRoot, tsconfig, tempArtifact, cancellationToken)
+        var (exitCode, stdout, stderr) = await RunSlnmapTsExtractAsync(frontendRoot, tsconfig, tempArtifact, excludeGlobs, cancellationToken)
             .ConfigureAwait(false);
         if (exitCode != 0)
         {
             Console.Error.WriteLine(Palette.Err.Error("slnmap-ts extraction failed."));
             Console.Error.WriteLine(string.IsNullOrWhiteSpace(stderr) ? stdout : stderr);
+            if (excludeGlobs.Count > 0 && $"{stderr}\n{stdout}".Contains("unknown option '--exclude'", StringComparison.Ordinal))
+            {
+                // Only reachable when the user asked for exclusion: with no globs, no --exclude is
+                // ever passed, so an older extractor keeps working unchanged.
+                Console.Error.WriteLine(Palette.Err.Label(
+                    "This slnmap-ts predates --exclude. Update it — a slnmap-ts on PATH is used first, otherwise npx runs the pinned " +
+                    $"slnmap-ts@{PinnedSlnmapTsVersion()} — or run analyze-ts without --exclude/--exclude-tests."));
+            }
+
             if (verbose)
             {
                 Console.Error.WriteLine();
@@ -340,6 +366,27 @@ analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
             [MetaKeys.FrontendLastAnalyzed] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
             [MetaKeys.FrontendUnresolvedCallSites] = (artifact.Stats?.UnresolvedCount ?? 0).ToString(CultureInfo.InvariantCulture),
         };
+
+        // Each run states its own exclusions: a run without --exclude clears the last run's, so
+        // the frontend listings never claim files were left out of a graph that has them all.
+        if (excludeGlobs.Count > 0)
+        {
+            mergedMeta[MetaKeys.FrontendExcludePatterns] = string.Join('\n', excludeGlobs);
+            if (artifact.Exclusions is { } reported)
+            {
+                mergedMeta[MetaKeys.FrontendExcludedFiles] = reported.ExcludedFileCount.ToString(CultureInfo.InvariantCulture);
+            }
+            else
+            {
+                mergedMeta.Remove(MetaKeys.FrontendExcludedFiles);
+            }
+        }
+        else
+        {
+            mergedMeta.Remove(MetaKeys.FrontendExcludePatterns);
+            mergedMeta.Remove(MetaKeys.FrontendExcludedFiles);
+        }
+
         var fileRecords = existingFiles.Select(pair => new FileRecord(pair.Key, pair.Value)).ToList();
 
         await store.SaveAsync(mergedGraph, fileRecords, mergedMeta, cancellationToken).ConfigureAwait(false);
@@ -361,6 +408,40 @@ analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
             foreach (var (category, count) in byCategory.OrderByDescending(pair => pair.Value))
             {
                 Console.WriteLine(pal.Label($"    {category}: ") + pal.Number(count.ToString(CultureInfo.InvariantCulture)));
+            }
+        }
+
+        if (excludeGlobs.Count > 0)
+        {
+            string source = (excludeTests, userExcludeGlobs.Count) switch
+            {
+                (true, 0) => "--exclude-tests",
+                (true, int n) => $"--exclude-tests + {n} --exclude glob(s)",
+                (false, int n) => $"{n} --exclude glob(s)",
+            };
+            Console.WriteLine(artifact.Exclusions is { } exclusions
+                ? pal.Label("Excluded:  ")
+                    + pal.Number(exclusions.ExcludedFileCount.ToString(CultureInfo.InvariantCulture))
+                    + pal.Label($" file(s) not walked ({source})")
+                : pal.Label($"Excluded:  unknown — this slnmap-ts did not report how many files {source} matched"));
+
+            if (verbose)
+            {
+                foreach (string glob in excludeGlobs)
+                {
+                    Console.WriteLine(pal.Label($"    {glob}"));
+                }
+            }
+
+            // A user glob that matched nothing is usually a typo or a path relative to the wrong
+            // root; say so. The built-in --exclude-tests globs are not reported — most projects
+            // use only one or two of those conventions.
+            foreach (string unmatched in artifact.Exclusions?.UnmatchedPatterns ?? [])
+            {
+                if (userExcludeGlobs.Contains(unmatched, StringComparer.Ordinal))
+                {
+                    Console.WriteLine(pal.Label($"Note: --exclude '{unmatched}' matched no files under {frontendRoot}."));
+                }
             }
         }
 
@@ -1400,9 +1481,15 @@ static async Task<bool> IsNodeAvailableAsync(CancellationToken cancellationToken
 /// <see cref="Process.Start(ProcessStartInfo)"/> — see that method's own remarks for why.
 /// </summary>
 static async Task<(int ExitCode, string Stdout, string Stderr)> RunSlnmapTsExtractAsync(
-    string frontendRoot, string tsconfig, string outPath, CancellationToken cancellationToken)
+    string frontendRoot, string tsconfig, string outPath, IReadOnlyList<string> excludeGlobs, CancellationToken cancellationToken)
 {
-    string[] extractArgs = ["extract", frontendRoot, "--tsconfig", tsconfig, "--out", outPath];
+    // One `--exclude <glob>` pair per glob, and none at all when nothing is excluded — an
+    // extractor that predates the option rejects it as unknown, so it is never sent unasked.
+    string[] extractArgs =
+    [
+        "extract", frontendRoot, "--tsconfig", tsconfig, "--out", outPath,
+        .. excludeGlobs.SelectMany(static glob => new[] { "--exclude", glob }),
+    ];
 
     if (ResolveOnPath("slnmap-ts") is { } directPath)
     {

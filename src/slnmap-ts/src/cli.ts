@@ -4,7 +4,7 @@ import path from 'node:path';
 import { extract, TsConfigError } from './index.js';
 
 function printUsage(): void {
-  console.error('Usage: slnmap-ts extract <project-root> --tsconfig <path> --out <file>.json');
+  console.error('Usage: slnmap-ts extract <project-root> --tsconfig <path> --out <file>.json [--exclude <glob>]...');
 }
 
 function main(argv: string[]): void {
@@ -16,6 +16,7 @@ function main(argv: string[]): void {
 
   let tsconfigPath: string | undefined;
   let outPath: string | undefined;
+  const exclude: string[] = [];
   const positionals: string[] = [];
 
   for (let i = 0; i < rest.length; i++) {
@@ -24,6 +25,14 @@ function main(argv: string[]): void {
       tsconfigPath = rest[++i];
     } else if (arg === '--out') {
       outPath = rest[++i];
+    } else if (arg === '--exclude') {
+      const glob = rest[++i];
+      if (glob === undefined || glob.trim().length === 0) {
+        console.error('slnmap-ts: --exclude needs a glob, e.g. --exclude "**/__tests__/**".');
+        printUsage();
+        process.exit(1);
+      }
+      exclude.push(glob);
     } else if (!arg.startsWith('-')) {
       positionals.push(arg);
     } else {
@@ -46,14 +55,19 @@ function main(argv: string[]): void {
   }
 
   try {
-    const artifact = extract({ projectRoot, tsconfigPath });
+    const artifact = extract({ projectRoot, tsconfigPath, exclude });
     const resolvedOut = path.resolve(outPath);
     fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
     fs.writeFileSync(resolvedOut, `${JSON.stringify(artifact, null, 2)}\n`, 'utf8');
+    const excluded =
+      artifact.exclusions.patterns.length > 0 ? `, ${artifact.exclusions.excludedFileCount} file(s) excluded` : '';
     console.error(
       `slnmap-ts: ${artifact.stats.resolvedCount} resolved, ${artifact.stats.unresolvedCount} unresolved ` +
-        `(${artifact.stats.coveragePercent}% coverage) -> ${resolvedOut}`,
+        `(${artifact.stats.coveragePercent}% coverage)${excluded} -> ${resolvedOut}`,
     );
+    for (const pattern of artifact.exclusions.unmatchedPatterns) {
+      console.error(`slnmap-ts: note: --exclude '${pattern}' matched no files.`);
+    }
   } catch (error) {
     if (error instanceof TsConfigError) {
       console.error(`slnmap-ts: ${error.message}`);
