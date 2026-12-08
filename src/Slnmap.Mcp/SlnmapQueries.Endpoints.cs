@@ -79,8 +79,9 @@ public sealed partial class SlnmapQueries
     /// Finds endpoints whose route template matches <paramref name="route"/> — exact, or by the
     /// framework's own matching semantics (case-insensitive; a {param} hole binds a concrete
     /// segment, in either direction — but only a segment the parameter's inline route
-    /// constraints accept, so "status-options" never binds {orderId:int}). Optionally narrowed by
-    /// verb. A miss names the same-shaped endpoints a constraint ruled out.
+    /// constraints accept, so "status-options" never binds {orderId:int}; an optional {id?}
+    /// segment may be absent, and a catch-all {*path} binds the rest of the path). Optionally
+    /// narrowed by verb. A miss names the same-shaped endpoints a constraint ruled out.
     /// </summary>
     public async Task<string> FindEndpointAsync(string route, string? verb, CancellationToken cancellationToken = default)
     {
@@ -391,7 +392,7 @@ public sealed partial class SlnmapQueries
     /// <summary>Closest templates by shared trailing segment, so a near-miss query gets pointed somewhere real.</summary>
     private static List<SymbolNode> NearMisses(IReadOnlyList<SymbolNode> endpoints, string normalizedQuery)
     {
-        string lastSegment = normalizedQuery.Split('/').LastOrDefault(s => s.Length > 0 && s != "{x}") ?? string.Empty;
+        string lastSegment = normalizedQuery.Split('/').LastOrDefault(s => s.Length > 0 && !RouteTemplate.IsHole(s)) ?? string.Empty;
         if (lastSegment.Length == 0)
         {
             return [];

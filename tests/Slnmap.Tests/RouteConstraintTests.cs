@@ -78,6 +78,9 @@ public sealed class RouteConstraintTests : IAsyncLifetime
     // A default does not loosen the constraint on a supplied segment.
     [InlineData("/api/orders/{orderId:int=5}", "/api/orders/latest", false)]
     [InlineData("/api/orders/{orderId:int=5}", "/api/orders/7", true)]
+    // Nor does '?': an optional parameter's constraint applies when its segment is present.
+    [InlineData("/api/orders/{orderId:int?}", "/api/orders/status-options", false)]
+    [InlineData("/api/orders/{orderId:int?}", "/api/orders/42", true)]
     // The constraint is applied at the right segment, past collapsed slashes and mixed segments.
     [InlineData("/api/sellers/{sellerId}/orders/{orderId:int}", "/api/sellers/acme/orders/latest", false)]
     [InlineData("/api/sellers/{sellerId}/orders/{orderId:int}", "/api/sellers/acme/orders/7", true)]
@@ -98,13 +101,12 @@ public sealed class RouteConstraintTests : IAsyncLifetime
     [InlineData("/api/orders/{sku:length(1,2,3)}", "/api/orders/status-options")]
     [InlineData("/api/orders/{code:regex(()}", "/api/orders/status-options")]
     [InlineData("/api/orders/{orderId:int(5)}", "/api/orders/status-options")]
-    // Catch-all, a plain default, and optional parameters keep their current behaviour.
+    // A catch-all's constraints are never checked (its value spans segments); a plain default or
+    // optional parameter has none to check.
     [InlineData("/api/orders/{*rest}", "/api/orders/status-options")]
     [InlineData("/api/orders/{**rest:int}", "/api/orders/status-options")]
     [InlineData("/api/orders/{orderId=5}", "/api/orders/status-options")]
     [InlineData("/api/orders/{orderId?}", "/api/orders/status-options")]
-    [InlineData("/api/orders/{orderId:int?}", "/api/orders/status-options")]
-    [InlineData("/api/orders/{orderId:int?}", "/api/orders/42")]
     // A placeholder in the query is not a value: never checked.
     [InlineData("/api/orders/{orderId:int}", "/api/orders/{orderId}")]
     [InlineData("/api/orders/{orderId:int}", "/api/orders/{*}")]

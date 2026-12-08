@@ -19,7 +19,9 @@ namespace Slnmap.Mcp;
 /// <item>an unknown or custom constraint, or a known one whose arguments don't parse, accepts
 /// every value (all of a parameter's constraints must accept, as in ASP.NET, so a known one
 /// beside an unknown one still applies);</item>
-/// <item>a catch-all (<c>{*rest}</c>) or optional (<c>{id?}</c>) parameter is never checked;</item>
+/// <item>a catch-all (<c>{*rest}</c>) parameter is never checked — its value spans segments; an
+/// optional one (<c>{id:int?}</c>) is checked only when its segment is present (an absent one
+/// binds nothing);</item>
 /// <item>a value that is not a plain literal — a placeholder (<c>{id}</c>, <c>:id</c>, an
 /// unresolved <c>*</c>), a segment with a hole inside it (<c>v{x}</c>), a percent-encoded
 /// value — is never checked.</item>
@@ -87,48 +89,75 @@ internal sealed class RouteConstraints
 
     /// <summary>
     /// The inline constraints of one parameter's text (braces removed), split the way ASP.NET's
-    /// own parameter parser splits them — <c>name(:constraint)*(=default)?</c> — where a
+    /// own parameter parser splits them — <c>name(:constraint)*(=default)?</c>, then an optional
+    /// <c>?</c> marker — where a
     /// constraint's parenthesized argument ends at the <c>)</c> followed by the end, <c>:</c> or
-    /// <c>=</c>, so a regex may itself contain <c>:</c> or <c>)</c>. Empty for a catch-all or an
-    /// optional parameter, and for text the framework would refuse anyway (an unclosed argument).
+    /// <c>=</c>, so a regex may itself contain <c>:</c> or <c>)</c>. An optional parameter's
+    /// constraints are returned too (<c>{id:int?}</c> → <c>int</c>: they apply when its segment is
+    /// present). Empty for a catch-all, and for text the framework would refuse anyway (an
+    /// unclosed argument).
     /// </summary>
-    internal static IReadOnlyList<string> InlineConstraints(string parameter)
+    internal static IReadOnlyList<string> InlineConstraints(string parameter) => ParseParameter(parameter).Constraints;
+
+    /// <summary>
+    /// How many path segments a parameter (its text, braces removed) binds, read the way ASP.NET
+    /// Core's RouteParameterParser reads it: <c>*</c> or <c>**</c> before a name makes a catch-all
+    /// (the rest of the path, zero or more segments); a trailing <c>?</c> (<c>{id?}</c>,
+    /// <c>{id:int?}</c>) or a default value (<c>{page=1}</c>) makes it optional (its segment may
+    /// be absent); anything else binds exactly one segment. A <c>*</c> with no name after it —
+    /// the TS extractor's anonymous hole <c>{*}</c> — is a plain one-segment hole, never a catch-all.
+    /// </summary>
+    internal static RouteParameterKind KindOf(string parameter) => ParseParameter(parameter).Kind;
+
+    private static (RouteParameterKind Kind, IReadOnlyList<string> Constraints) ParseParameter(string parameter)
     {
-        if (parameter.Length == 0 || parameter[0] == '*' || parameter[^1] == '?')
+        if (parameter.Length == 0)
         {
-            return [];
+            return (RouteParameterKind.Standard, []);
         }
 
+        if (parameter[0] == '*')
+        {
+            int name = parameter.StartsWith("**", StringComparison.Ordinal) ? 2 : 1;
+            bool named = name < parameter.Length && parameter[name] is not (':' or '=' or '?' or '*');
+            return (named ? RouteParameterKind.CatchAll : RouteParameterKind.Standard, []);
+        }
+
+        bool optional = parameter[^1] == '?';
+        string text = optional ? parameter[..^1] : parameter;
+
         int i = 0;
-        while (i < parameter.Length && parameter[i] is not (':' or '='))
+        while (i < text.Length && text[i] is not (':' or '='))
         {
             i++;
         }
 
         var constraints = new List<string>();
-        while (i < parameter.Length && parameter[i] == ':')
+        while (i < text.Length && text[i] == ':')
         {
             int start = ++i;
-            while (i < parameter.Length && parameter[i] is not (':' or '=' or '('))
+            while (i < text.Length && text[i] is not (':' or '=' or '('))
             {
                 i++;
             }
 
-            if (i < parameter.Length && parameter[i] == '(')
+            if (i < text.Length && text[i] == '(')
             {
-                int close = ArgumentEnd(parameter, i);
+                int close = ArgumentEnd(text, i);
                 if (close < 0)
                 {
-                    return [];
+                    return (optional ? RouteParameterKind.Optional : RouteParameterKind.Standard, []);
                 }
 
                 i = close + 1;
             }
 
-            constraints.Add(parameter[start..i]);
+            constraints.Add(text[start..i]);
         }
 
-        return constraints;
+        // What follows the constraints is the default value; a parameter with one may be left out.
+        bool hasDefault = i < text.Length && text[i] == '=';
+        return (optional || hasDefault ? RouteParameterKind.Optional : RouteParameterKind.Standard, constraints);
     }
 
     private static int ArgumentEnd(string parameter, int open)
@@ -249,4 +278,17 @@ internal sealed class RouteConstraints
             }
         };
     }
+}
+
+/// <summary>How many path segments a route parameter binds — see <see cref="RouteConstraints.KindOf"/>.</summary>
+internal enum RouteParameterKind
+{
+    /// <summary>Exactly one segment (<c>{id}</c>, <c>{id:int}</c>).</summary>
+    Standard,
+
+    /// <summary>One segment, or none when it is left out (<c>{id?}</c>, <c>{id:int?}</c>, <c>{page=1}</c>).</summary>
+    Optional,
+
+    /// <summary>The rest of the path — zero or more segments (<c>{*path}</c>, <c>{**path}</c>).</summary>
+    CatchAll,
 }
