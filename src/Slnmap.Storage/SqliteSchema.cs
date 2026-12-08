@@ -12,8 +12,17 @@ internal static class SqliteSchema
     /// (<c>external_calls</c>, <c>di_registrations</c>, <c>attribute_usages</c>, <c>disclosures</c>). A v1 database is
     /// never migrated in place — <c>analyze</c> rebuilds it — but read paths must still tolerate
     /// one (a running server pointed at a not-yet-rebuilt graph).
+    /// <para>
+    /// v3: <c>edges.file</c> / <c>edges.span_start</c> — where the edge's first reference is
+    /// written, so usage tools print the reference's line instead of the containing member's.
+    /// <c>file</c> is NULL when it equals the source node's file (nearly always), so the cost is
+    /// the offset alone. Plus <c>external_bases</c>: a type's direct base class and interfaces
+    /// that live outside the solution, by FQN, sharing <c>external_targets</c> with
+    /// <c>external_calls</c>. A v2 database is rebuilt by <c>analyze</c> like a v1 one, and read
+    /// paths tolerate it: no locations (tools fall back to the member's line), no external bases.
+    /// </para>
     /// </remarks>
-    public const int Version = 2;
+    public const int Version = 3;
 
     /// <summary>
     /// Schema per the E3 plan. <c>nodes.kind</c> / <c>edges.kind</c> store the enum member
@@ -36,9 +45,11 @@ internal static class SqliteSchema
         CREATE INDEX IF NOT EXISTS idx_nodes_name ON nodes(name);
 
         CREATE TABLE IF NOT EXISTS edges (
-            source_id TEXT NOT NULL,
-            target_id TEXT NOT NULL,
-            kind      TEXT NOT NULL,
+            source_id  TEXT NOT NULL,
+            target_id  TEXT NOT NULL,
+            kind       TEXT NOT NULL,
+            file       TEXT NULL,
+            span_start INTEGER NULL,
             PRIMARY KEY (source_id, target_id, kind)
         ) WITHOUT ROWID;
 
@@ -74,6 +85,17 @@ internal static class SqliteSchema
         );
 
         CREATE INDEX IF NOT EXISTS idx_external_calls_target ON external_calls(target_id);
+
+        CREATE TABLE IF NOT EXISTS external_bases (
+            type_id    TEXT NOT NULL,
+            target_id  INTEGER NOT NULL,
+            kind       TEXT NOT NULL,
+            file       TEXT NOT NULL,
+            span_start INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_external_bases_type ON external_bases(type_id);
+        CREATE INDEX IF NOT EXISTS idx_external_bases_target ON external_bases(target_id);
 
         CREATE TABLE IF NOT EXISTS di_registrations (
             service_fqn       TEXT NOT NULL,

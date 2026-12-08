@@ -22,7 +22,14 @@ public sealed partial class SlnmapQueries
         var matches = await _store.GetNodesByFqnAsync(fqn, cancellationToken).ConfigureAwait(false);
         if (matches.Count == 0)
         {
-            return await NotFoundAsync(fqn, cancellationToken).ConfigureAwait(false);
+            // Not a symbol of the solution: it may be a package or framework type that source
+            // types name in their base list (schema v3).
+            var externalUses = string.IsNullOrWhiteSpace(fqn)
+                ? []
+                : await _store.FindExternalBaseUsesAsync(fqn, cancellationToken).ConfigureAwait(false);
+            return externalUses.Count > 0
+                ? await ExternalImplementationsAsync(externalUses, cancellationToken).ConfigureAwait(false)
+                : await NotFoundAsync(fqn, cancellationToken).ConfigureAwait(false);
         }
 
         var results = new Dictionary<string, SymbolNode>(StringComparer.Ordinal);
@@ -65,6 +72,37 @@ public sealed partial class SlnmapQueries
             builder.AppendLine($"note: {matches.Count} symbols share this FQN ({string.Join(", ", matches.Select(m => m.Kind))}); results cover all.");
         }
 
+        return builder.ToString().TrimEnd();
+    }
+
+    /// <summary>
+    /// The types that name an external type in their base list (<paramref name="uses"/>), plus —
+    /// transitively — the source types deriving from those, rendered like a first-party answer. The
+    /// external type is never a node, so only its direct users are recorded: a type that reaches it
+    /// through ANOTHER external type (a framework base class implementing it) is out of sight.
+    /// </summary>
+    private async Task<string> ExternalImplementationsAsync(IReadOnlyList<ExternalBase> uses, CancellationToken cancellationToken)
+    {
+        var results = new Dictionary<string, SymbolNode>(StringComparer.Ordinal);
+        foreach (var direct in await _store.GetNodesByIdsAsync(uses.Select(static u => u.TypeId), cancellationToken).ConfigureAwait(false))
+        {
+            results[direct.Id] = direct;
+            foreach (var derived in await ClosureAsync(
+                direct.Id, [RelationshipKind.Implements, RelationshipKind.Inherits], cancellationToken).ConfigureAwait(false))
+            {
+                results[derived.Id] = derived;
+            }
+        }
+
+        var names = uses.Select(static u => u.BaseFqn).Distinct(StringComparer.Ordinal).OrderBy(static n => n, StringComparer.Ordinal).ToList();
+        string label = names.Count == 1 ? names[0] : $"{names.Count} external types ({string.Join(", ", names)})";
+        bool capped = results.Count > ImplementationsCap;
+        var builder = new StringBuilder();
+        builder.AppendLine(capped
+            ? $"{ImplementationsCap}+ implementation(s) of [external] {label} (direct + derived, showing first {ImplementationsCap} — refine):"
+            : $"{results.Count} implementation(s) of [external] {label} (direct + derived):");
+        builder.AppendLine("[external] = declared outside the solution; listed are the source types that name it in their base list, and the types deriving from those.");
+        await AppendProjectGroupedAsync(builder, results.Values.ToList(), ImplementationsCap, cancellationToken).ConfigureAwait(false);
         return builder.ToString().TrimEnd();
     }
 

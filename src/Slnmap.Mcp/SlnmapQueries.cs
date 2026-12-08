@@ -518,6 +518,13 @@ public sealed partial class SlnmapQueries
         var userIds = new HashSet<string>(StringComparer.Ordinal);
         var directUsers = new HashSet<string>(StringComparer.Ordinal);
         var viaImplementation = new Dictionary<string, SortedSet<string>>(StringComparer.Ordinal);
+
+        // Schema v3: where each user first refers to the target — the line printed, instead of
+        // the line the containing member starts on. A direct usage's location wins over one
+        // reached only through an implementation (matches are walked first, so directUsers is
+        // complete by then); an edge without one (older graph, synthesized edge) leaves the
+        // member's own line as before.
+        var firstReference = new Dictionary<string, EdgeLocation>(StringComparer.Ordinal);
         foreach (var target in matches.Concat(implementations))
         {
             bool isImplementation = !matches.Contains(target);
@@ -526,6 +533,13 @@ public sealed partial class SlnmapQueries
                 foreach (var edge in await _store.GetEdgesAsync(target.Id, EdgeDirection.Incoming, kind, cancellationToken).ConfigureAwait(false))
                 {
                     userIds.Add(edge.SourceId);
+                    if (edge.Location is { } location
+                        && (!isImplementation || !directUsers.Contains(edge.SourceId))
+                        && (!firstReference.TryGetValue(edge.SourceId, out var earlier) || location.CompareTo(earlier) < 0))
+                    {
+                        firstReference[edge.SourceId] = location;
+                    }
+
                     if (!isImplementation)
                     {
                         directUsers.Add(edge.SourceId);
@@ -586,9 +600,11 @@ public sealed partial class SlnmapQueries
 
         foreach (var user in page)
         {
-            string location = user.FilePath is { } file
-                ? $"{file}:{lineResolver.LineOf(file, user.Span?.Start ?? 0)}"
-                : "(no source location)";
+            string location = firstReference.TryGetValue(user.Id, out var reference)
+                ? $"{reference.FilePath}:{lineResolver.LineOf(reference.FilePath, reference.SpanStart)}"
+                : user.FilePath is { } file
+                    ? $"{file}:{lineResolver.LineOf(file, user.Span?.Start ?? 0)}"
+                    : "(no source location)";
             string via = !directUsers.Contains(user.Id) && viaImplementation.TryGetValue(user.Id, out var through)
                 ? $" via {string.Join(", ", through)}"
                 : string.Empty;
