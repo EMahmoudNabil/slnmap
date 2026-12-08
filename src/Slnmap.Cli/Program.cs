@@ -6,6 +6,7 @@ using System.Reflection;
 using Slnmap.Analysis;
 using Slnmap.Core.Analysis;
 using Slnmap.Core.Graph;
+using Slnmap.Core.Provenance;
 using Slnmap.Core.Storage;
 using Slnmap.Mcp;
 using Slnmap.Storage;
@@ -139,6 +140,12 @@ analyzeCommand.SetAction(async (parseResult, cancellationToken) =>
         [MetaKeys.ControllersRouteAttributesUnresolved] = snapshot.Stats.ControllersRouteAttributesUnresolved.ToString(CultureInfo.InvariantCulture),
     };
     SetRoutePrefixMeta(meta, routePrefix);
+
+    // Issue S-011: the commit, branch and dirty state this graph was built from, so a stale graph
+    // can say so. No git, no repository or a failing git records nothing (and drops what an
+    // earlier run recorded) — never a failed analysis.
+    await GraphProvenance.RecordAsync(meta, ProvenanceSide.Backend, new GitCommandReader(), Path.GetDirectoryName(solution) ?? solution, cancellationToken)
+        .ConfigureAwait(false);
     await store.SaveAsync(snapshot.Graph, snapshot.Files, meta, cancellationToken).ConfigureAwait(false);
     stopwatch.Stop();
 
@@ -340,6 +347,11 @@ analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
             [MetaKeys.FrontendLastAnalyzed] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
             [MetaKeys.FrontendUnresolvedCallSites] = (artifact.Stats?.UnresolvedCount ?? 0).ToString(CultureInfo.InvariantCulture),
         };
+
+        // Issue S-011: the frontend's own repository state — it may be a different repository
+        // than the solution's. Recorded best-effort, exactly like analyze's.
+        await GraphProvenance.RecordAsync(mergedMeta, ProvenanceSide.Frontend, new GitCommandReader(), frontendRoot, cancellationToken)
+            .ConfigureAwait(false);
         var fileRecords = existingFiles.Select(pair => new FileRecord(pair.Key, pair.Value)).ToList();
 
         await store.SaveAsync(mergedGraph, fileRecords, mergedMeta, cancellationToken).ConfigureAwait(false);
@@ -816,6 +828,18 @@ statusCommand.SetAction(async (parseResult, cancellationToken) =>
     if (meta.TryGetValue(MetaKeys.LastAnalyzed, out var lastAnalyzed))
     {
         Console.WriteLine(pal.Label("Last analyzed: ") + CliFormat.FriendlyTimestamp(lastAnalyzed));
+    }
+
+    // Issue S-011: which commit each producer ran on, flagged when the repository has moved since.
+    var git = new GitCommandReader();
+    if (await DescribeProvenanceAsync(GraphProvenance.Read(meta, ProvenanceSide.Backend), git, "analyze", pal, cancellationToken).ConfigureAwait(false) is { } backendCommit)
+    {
+        Console.WriteLine(pal.Label("Backend commit: ") + backendCommit);
+    }
+
+    if (await DescribeProvenanceAsync(GraphProvenance.Read(meta, ProvenanceSide.Frontend), git, "analyze-ts", pal, cancellationToken).ConfigureAwait(false) is { } frontendCommit)
+    {
+        Console.WriteLine(pal.Label("Frontend commit: ") + frontendCommit);
     }
 
     if (meta.TryGetValue(MetaKeys.RoutePrefix, out var routePrefix))
@@ -1535,6 +1559,25 @@ static string? BuildLinkerStalenessNote(IReadOnlyDictionary<string, string> exis
     existingMeta.ContainsKey(MetaKeys.LinkerLastRun)
         ? "Note: cross-stack links were computed before this analysis — run 'slnmap link' to refresh them."
         : null;
+
+/// <summary>
+/// The `status` value for one producer's recorded git provenance (issue S-011) —
+/// "&lt;sha12&gt; on &lt;branch&gt; (dirty)" — with a warning appended when the repository's HEAD
+/// is on another commit now. Null when nothing was recorded; when HEAD can't be read now, the
+/// recorded value is shown alone.
+/// </summary>
+static async Task<string?> DescribeProvenanceAsync(GitProvenance? recorded, IGitReader git, string producer, Palette pal, CancellationToken cancellationToken)
+{
+    if (recorded is null)
+    {
+        return null;
+    }
+
+    var head = await git.ReadAsync(recorded.RepoRoot, includeDirty: false, cancellationToken).ConfigureAwait(false);
+    return head is null || head.SameCommitAs(recorded)
+        ? recorded.Describe()
+        : recorded.Describe() + pal.Warn($" — HEAD is now {head.Describe()}; results may be stale, re-run 'slnmap {producer}'");
+}
 
 /// <summary>
 /// Progress display on stderr that warnings can safely interleave with. Interactive terminals get
