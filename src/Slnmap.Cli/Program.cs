@@ -315,9 +315,10 @@ analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
             return 1;
         }
 
-        // Step 5: ingest — kind-scoped prune-and-replace (§Q1.2), reusing LoadGraphAsync/
-        // SaveAsync unmodified; every existing meta/file row is preserved explicitly (SaveAsync
-        // is a full rebuild — anything not passed back in is lost).
+        // Step 5: ingest — kind-scoped prune-and-replace (§Q1.2), applied in place: only the
+        // frontend nodes, the edges of the ones that disappear, and this verb's meta keys are
+        // written, in one transaction. The rest of the graph is neither loaded nor rewritten
+        // (TsArtifactFacts.MergeIntoGraph is the in-memory statement of the same rule).
         await using var store = new SqliteGraphStore(db);
         await store.InitializeAsync(cancellationToken).ConfigureAwait(false);
         var existingMeta = await store.GetMetaAsync(cancellationToken).ConfigureAwait(false);
@@ -327,22 +328,16 @@ analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
             return 1;
         }
 
-        var existingGraph = await store.LoadGraphAsync(cancellationToken).ConfigureAwait(false);
-        var existingFiles = await store.GetFileHashesAsync(cancellationToken).ConfigureAwait(false);
-
         var newNodes = TsArtifactFacts.BuildNodes(artifact, frontendRoot);
-        var mergedGraph = TsArtifactFacts.MergeIntoGraph(existingGraph, newNodes);
-
         string? orderingNote = BuildOrderingNote(existingMeta);
 
-        var mergedMeta = new Dictionary<string, string>(existingMeta, StringComparer.Ordinal)
+        var metaUpdates = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             [MetaKeys.FrontendLastAnalyzed] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
             [MetaKeys.FrontendUnresolvedCallSites] = (artifact.Stats?.UnresolvedCount ?? 0).ToString(CultureInfo.InvariantCulture),
         };
-        var fileRecords = existingFiles.Select(pair => new FileRecord(pair.Key, pair.Value)).ToList();
 
-        await store.SaveAsync(mergedGraph, fileRecords, mergedMeta, cancellationToken).ConfigureAwait(false);
+        await store.ReplaceNodesAsync(TsArtifactFacts.NodeKinds, newNodes, metaUpdates, cancellationToken).ConfigureAwait(false);
 
         // Step 6: summary, in the existing style.
         var pal = Palette.Out;
@@ -415,6 +410,9 @@ linkCommand.SetAction(async (parseResult, cancellationToken) =>
         return 1;
     }
 
+    // Elapsed covers the whole command — reading the graph and writing the edges included, not
+    // just the in-memory linking (which is the smallest part on a large graph).
+    var stopwatch = Stopwatch.StartNew();
     await store.InitializeAsync(cancellationToken).ConfigureAwait(false);
     var existingMeta = await store.GetMetaAsync(cancellationToken).ConfigureAwait(false);
     if (OlderSchemaMessage(existingMeta, "link") is { } olderSchema)
@@ -423,52 +421,47 @@ linkCommand.SetAction(async (parseResult, cancellationToken) =>
         return 1;
     }
 
-    var graph = await store.LoadGraphAsync(cancellationToken).ConfigureAwait(false);
-    var existingFiles = await store.GetFileHashesAsync(cancellationToken).ConfigureAwait(false);
-
-    int endpointCount = graph.Nodes.Count(static n => n.Kind == NodeKind.Endpoint);
-    if (endpointCount == 0)
+    // The linker needs only the Endpoint and FrontendCallSite nodes and two disclosure kinds — the
+    // same minimal read the live MCP tools make (ComputeLiveLinkResultsAsync), not the whole graph.
+    var endpoints = await store.GetNodesByKindAsync(NodeKind.Endpoint, cancellationToken).ConfigureAwait(false);
+    if (endpoints.Count == 0)
     {
         Console.Error.WriteLine(Palette.Err.Error("The graph has no Endpoint nodes."));
         Console.Error.WriteLine(Palette.Err.Label("Run 'slnmap analyze <solution>' first."));
         return 1;
     }
 
-    int callSiteCount = graph.Nodes.Count(static n => n.Kind == NodeKind.FrontendCallSite);
-    if (callSiteCount == 0)
+    var callSites = await store.GetNodesByKindAsync(NodeKind.FrontendCallSite, cancellationToken).ConfigureAwait(false);
+    if (callSites.Count == 0)
     {
         Console.Error.WriteLine(Palette.Err.Error("The graph has no FrontendCallSite nodes."));
         Console.Error.WriteLine(Palette.Err.Label("Run 'slnmap analyze-ts <frontend-root>' first."));
         return 1;
     }
 
-    var stopwatch = Stopwatch.StartNew();
-
-    // Full recompute (investigation §Q3/§Q6): drop every existing CallsEndpoint edge — however
-    // it got there — and rebuild from the current node sets. Cheap at real scale (a few hundred
-    // thousand in-memory string comparisons), so there is no reason to attempt incremental edge
-    // maintenance and inherit its staleness bug surface for a cost this small.
-    var relinked = new CodeGraph();
-    foreach (var node in graph.Nodes)
+    var linkInput = new CodeGraph();
+    foreach (var node in endpoints.Concat(callSites))
     {
-        relinked.AddNode(node);
+        linkInput.AddNode(node);
     }
-
-    foreach (var edge in graph.Edges.Where(static e => e.Kind != RelationshipKind.CallsEndpoint))
-    {
-        relinked.AddEdge(edge);
-    }
-
-    relinked.CopyFactsFrom(graph);
 
     // v0.14.0 (B4): token tolerance is on only when a RouteTokenTransformerConvention is registered.
-    var tokenTolerance = CrossStackLinker.BuildTokenTolerance(graph.Disclosures, graph.Disclosures);
-    var results = CrossStackLinker.Link(relinked, basePath, tokenTolerance);
-    foreach (var edge in CrossStackLinker.ToEdges(results))
-    {
-        relinked.AddEdge(edge);
-    }
+    var tokenTolerance = CrossStackLinker.BuildTokenTolerance(
+        await store.GetDisclosuresAsync(DisclosureKinds.RouteConvention, cancellationToken).ConfigureAwait(false),
+        await store.GetDisclosuresAsync(DisclosureKinds.TokenSegments, cancellationToken).ConfigureAwait(false));
+    var results = CrossStackLinker.Link(linkInput, basePath, tokenTolerance);
 
+    // Full recompute (investigation §Q3/§Q6): every existing CallsEndpoint edge — however it got
+    // there — is replaced by the set computed from the current node sets. Cheap at real scale (a
+    // few hundred thousand in-memory string comparisons), so there is no reason to attempt
+    // incremental edge maintenance and inherit its staleness bug surface. The store applies it in
+    // place in one transaction; the rest of the graph is neither read nor rewritten.
+    var meta = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        [MetaKeys.LinkerLastRun] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
+        [MetaKeys.LinkerBasePathPrefix] = basePath,
+    };
+    await store.ReplaceEdgesAsync(RelationshipKind.CallsEndpoint, CrossStackLinker.ToEdges(results), meta, cancellationToken).ConfigureAwait(false);
     stopwatch.Stop();
 
     var byOutcome = results.ToLookup(r => r.Outcome);
@@ -492,14 +485,6 @@ linkCommand.SetAction(async (parseResult, cancellationToken) =>
     int viaTokenTolerance = results.Count(static r => r.ViaTokenTransformerTolerance);
     // v0.15.0: linked by the remainder after an unresolved leading hole — also inferred.
     int viaDynamicBase = results.Count(static r => r.ViaDynamicBase);
-
-    var meta = new Dictionary<string, string>(existingMeta, StringComparer.Ordinal)
-    {
-        [MetaKeys.LinkerLastRun] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
-        [MetaKeys.LinkerBasePathPrefix] = basePath,
-    };
-    var fileRecords = existingFiles.Select(static pair => new FileRecord(pair.Key, pair.Value)).ToList();
-    await store.SaveAsync(relinked, fileRecords, meta, cancellationToken).ConfigureAwait(false);
 
     var pal = Palette.Out;
     string prefixAmbiguousSuffix = prefixAmbiguous > 0

@@ -50,6 +50,9 @@ public static class TsArtifactFacts
     public const int SupportedSchemaVersion = 2;
     private const string ExpectedProducer = "slnmap-ts";
 
+    /// <summary>The node kinds frontend ingestion owns: each run replaces all of them (§Q1.2).</summary>
+    public static IReadOnlyList<NodeKind> NodeKinds { get; } = [NodeKind.FrontendCallSite, NodeKind.UnresolvedCallSite];
+
     /// <summary>
     /// Parses and fully validates the artifact — every call site is checked before any node is
     /// built from any of them, so a malformed artifact is always a clean failure, never a
@@ -203,13 +206,18 @@ public static class TsArtifactFacts
     /// FIRST, then edges are kept only when both endpoints are still present, mirroring
     /// <c>SolutionAnalysisEngine.PruneDanglingEdges</c>'s already-shipped, kind-agnostic
     /// existence check for the exact same reason.
+    ///
+    /// The in-memory reference for this rule. The `analyze-ts` verb applies it to the stored graph
+    /// in place (<c>IGraphStore.ReplaceNodesAsync</c> with <see cref="NodeKinds"/>) instead of
+    /// loading and rewriting the whole database. It checks only the edges of the nodes it removes;
+    /// a graph `analyze` saved has no other dangling edge (PruneDanglingEdges), so the result is the same.
     /// </summary>
     public static CodeGraph MergeIntoGraph(CodeGraph existing, IReadOnlyList<SymbolNode> newNodes)
     {
         var merged = new CodeGraph();
         foreach (var node in existing.Nodes)
         {
-            if (node.Kind is NodeKind.FrontendCallSite or NodeKind.UnresolvedCallSite)
+            if (NodeKinds.Contains(node.Kind))
             {
                 continue;
             }
