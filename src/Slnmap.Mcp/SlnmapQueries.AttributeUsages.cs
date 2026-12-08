@@ -27,7 +27,7 @@ public sealed partial class SlnmapQueries
         {
             return ToolFailure.MissingParameter(
                 "attribute",
-                ["attribute"],
+                ToolParameters.Of(nameof(SlnmapTools.GetAttributeUsages)),
                 "Provide an attribute in 'attribute' — a short name or a fully qualified name, e.g. {\"attribute\": \"Authorize\"}.");
         }
 

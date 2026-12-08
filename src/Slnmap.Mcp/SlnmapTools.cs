@@ -20,8 +20,10 @@ public static class SlnmapTools
 
     [McpServerTool(Name = "find_symbol")]
     [Description(
-        "Search the code graph for symbols by name or fully qualified name (FQN). Returns up to 20 " +
-        "matches, each with its kind, FQN and file. An FQN alone does not reveal whether a member is " +
+        "Search the code graph for symbols by name or fully qualified name (FQN). Each match comes " +
+        "with its kind, FQN and file, shortest FQN first; the output states the exact total. Results " +
+        "come 20 per call (50 with a kind filter); when more exist the output says which offset " +
+        "fetches the next page. An FQN alone does not reveal whether a member is " +
         "an explicit interface implementation (those collapse to the Type.Member(params) form), so " +
         "when several symbols share an FQN all are returned — disambiguate by kind. " +
         "Example: {\"query\": \"IShape\", \"kind\": \"Interface\"}")]
@@ -29,8 +31,9 @@ public static class SlnmapTools
         IGraphStore store,
         [Description("Text matched against symbol name and FQN (case-insensitive substring).")] string query,
         [Description("Optional kind filter: Namespace, Class, Interface, Struct, Record, Enum, EnumMember, Delegate, Method, Constructor, Property, Field, Event, Endpoint.")] string? kind = null,
+        [Description("Zero-based position to start listing from; the previous page's output names it. Default 0.")] int offset = 0,
         CancellationToken cancellationToken = default)
-        => new SlnmapQueries(store).FindSymbolAsync(query, kind, cancellationToken);
+        => new SlnmapQueries(store).FindSymbolAsync(query, kind, offset, cancellationToken);
 
     [McpServerTool(Name = "get_dependencies")]
     [Description(
@@ -78,7 +81,8 @@ public static class SlnmapTools
     [McpServerTool(Name = "find_usages")]
     [Description(
         "Find where a symbol is used (called or referenced). Returns the containing member, file and " +
-        "line for each usage, up to 50. Pass a fully qualified name. An FQN does not reveal " +
+        "line for each usage, 50 per call; when more exist the output says which offset fetches the " +
+        "next page. Pass a fully qualified name. An FQN does not reveal " +
         "explicit-interface-ness; if several symbols share the FQN, usages of all are reported. " +
         "By default only direct usages count; set includeImplementations to also count usages of " +
         "the types that implement/derive from the symbol, or of the matching member on each of them " +
@@ -88,8 +92,9 @@ public static class SlnmapTools
         IGraphStore store,
         [Description("Fully qualified name of the symbol.")] string fqn,
         [Description("Also count usages of the symbol's implementations/overrides. Default false.")] bool includeImplementations = false,
+        [Description("Zero-based position to start listing from; the previous page's output names it. Default 0.")] int offset = 0,
         CancellationToken cancellationToken = default)
-        => new SlnmapQueries(store).FindUsagesAsync(fqn, includeImplementations, cancellationToken);
+        => new SlnmapQueries(store).FindUsagesAsync(fqn, includeImplementations, offset, cancellationToken);
 
     [McpServerTool(Name = "find_implementations")]
     [Description(

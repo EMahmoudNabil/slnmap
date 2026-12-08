@@ -163,7 +163,7 @@ public sealed partial class SlnmapQueries
             {
                 return ToolFailure.InvalidParameter(
                     "category",
-                    ["category"],
+                    ToolParameters.Of(nameof(SlnmapTools.FindOrphanCalls)),
                     $"Unknown category '{category}'. Valid categories: {string.Join(", ", OrphanCategories.Select(c => c.Key))}.");
             }
 

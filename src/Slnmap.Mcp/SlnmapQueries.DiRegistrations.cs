@@ -42,7 +42,7 @@ public sealed partial class SlnmapQueries
             {
                 return ToolFailure.InvalidParameter(
                     "project",
-                    ["project", "type"],
+                    ToolParameters.Of(nameof(SlnmapTools.GetDiRegistrations)),
                     $"Unknown project '{project}'. Use 'all' or one of: {string.Join(", ", projects.OrderBy(p => p, StringComparer.Ordinal))}.");
             }
         }

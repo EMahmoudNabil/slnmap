@@ -62,10 +62,57 @@ public sealed class McpFailureShapeTests
     private static (string Name, string Description, JsonElement InputSchema) Tool(string name) =>
         Tools.Single(t => t.Name == name);
 
+    /// <summary>The parameter names a tool advertises, read straight from its real schema.</summary>
+    internal static IReadOnlyList<string> AdvertisedParameters(string toolName) => SchemaPropertyNames(Tool(toolName).InputSchema);
+
     [Fact]
     public void AllToolsAreUnderTest()
     {
         Assert.Equal(19, Tools.Count); // 15 + find_unused_symbols, get_attribute_usages, get_di_registrations, find_callers_of_external (v0.14.0)
+    }
+
+    // ---- valid_parameters has one source: the advertised schema ---------------------------------
+
+    /// <summary>
+    /// The list the in-handler value guards put in valid_parameters equals each tool's advertised
+    /// parameters, for every tool — so adding a parameter (as offset was added to get_dependencies)
+    /// can never leave a failure payload listing an older set.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(ToolNames))]
+    public void ValueGuardParameterList_EqualsTheAdvertisedSchema(string toolName)
+    {
+        var method = typeof(SlnmapTools).GetMethods(BindingFlags.Public | BindingFlags.Static)
+            .Single(m => m.GetCustomAttribute<McpServerToolAttribute>()?.Name == toolName);
+
+        Assert.Equal(AdvertisedParameters(toolName), ToolParameters.Of(method.Name));
+    }
+
+    /// <summary>
+    /// Guards the source of truth itself: a failure payload's valid_parameters is read from a schema
+    /// (ToolParameters.Of, or the validator's schema-derived validNames), never written out by hand.
+    /// </summary>
+    [Fact]
+    public void NoFailurePayload_HandWritesItsValidParameters()
+    {
+        var call = new Regex(@"ToolFailure\.(?:InvalidParameter|MissingParameter)\(\s*[^,]+,\s*(?<list>[^,]+),", RegexOptions.Singleline);
+        var offenders = new List<string>();
+        int calls = 0;
+        foreach (string file in Directory.EnumerateFiles(Path.Combine(TestPaths.RepoRoot, "src", "Slnmap.Mcp"), "*.cs"))
+        {
+            foreach (Match match in call.Matches(File.ReadAllText(file)))
+            {
+                calls++;
+                string list = match.Groups["list"].Value.Trim();
+                if (!list.StartsWith("ToolParameters.Of(nameof(SlnmapTools.", StringComparison.Ordinal) && list != "validNames")
+                {
+                    offenders.Add($"{Path.GetFileName(file)}: {list}");
+                }
+            }
+        }
+
+        Assert.True(calls >= 15, $"the scan found only {calls} failure call(s) — the pattern no longer matches the code");
+        Assert.True(offenders.Count == 0, "hand-written valid_parameters: " + string.Join("; ", offenders));
     }
 
     // ---- case (a): wrong parameter name ---------------------------------------------------------
@@ -221,16 +268,21 @@ public sealed class McpFailureShapeTests
 
     private static void AssertValidParametersMatchSchema(JsonElement payload, JsonElement schema)
     {
-        var expected = new List<string>();
+        var actual = payload.GetProperty("valid_parameters").EnumerateArray().Select(e => e.GetString()!).ToList();
+        Assert.Equal(SchemaPropertyNames(schema), actual);
+    }
+
+    private static List<string> SchemaPropertyNames(JsonElement schema)
+    {
+        var names = new List<string>();
         if (schema.TryGetProperty("properties", out var properties))
         {
             foreach (var property in properties.EnumerateObject())
             {
-                expected.Add(property.Name);
+                names.Add(property.Name);
             }
         }
 
-        var actual = payload.GetProperty("valid_parameters").EnumerateArray().Select(e => e.GetString()!).ToList();
-        Assert.Equal(expected, actual);
+        return names;
     }
 }

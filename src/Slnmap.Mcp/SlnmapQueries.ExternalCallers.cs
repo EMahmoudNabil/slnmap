@@ -27,7 +27,7 @@ public sealed partial class SlnmapQueries
         {
             return ToolFailure.MissingParameter(
                 "target",
-                ["target", "project"],
+                ToolParameters.Of(nameof(SlnmapTools.FindCallersOfExternal)),
                 "Provide a namespace prefix or assembly name in 'target', e.g. {\"target\": \"Microsoft.EntityFrameworkCore\"}.");
         }
 
@@ -49,7 +49,7 @@ public sealed partial class SlnmapQueries
             {
                 return ToolFailure.InvalidParameter(
                     "project",
-                    ["target", "project"],
+                    ToolParameters.Of(nameof(SlnmapTools.FindCallersOfExternal)),
                     $"Unknown project '{project}'. Use 'all' or one of: {string.Join(", ", projectNodes.Select(p => p.Name).OrderBy(n => n, StringComparer.Ordinal))}.");
             }
         }

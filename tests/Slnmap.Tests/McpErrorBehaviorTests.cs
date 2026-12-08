@@ -48,6 +48,70 @@ public sealed class McpErrorBehaviorTests : IClassFixture<AnalyzedFixtureGraphSt
         Assert.Equal("route", routePayload.GetProperty("missing_parameter").GetString());
     }
 
+    /// <summary>
+    /// S-018: get_dependencies' bad-direction failure still listed ["fqn","direction","depth"]
+    /// after the tool gained offset — a list written by hand next to the guard, not read from the
+    /// schema the client was shown.
+    /// </summary>
+    [Fact]
+    public async Task GetDependencies_InvalidDirection_ListsOffsetAmongTheValidParameters()
+    {
+        string failure = await _queries.GetDependenciesAsync("Fixture.Lib.Circle", "sideways", 1);
+
+        var payload = McpFailureShapeTests.AssertFailureShape(failure, ToolFailure.CodeInvalidParameter, ToolFailure.HintFixCall);
+        Assert.Equal(["fqn", "direction", "depth", "offset"], ValidParameters(payload));
+    }
+
+    /// <summary>Every in-handler value guard of every tool, each with an argument it rejects.</summary>
+    public static TheoryData<string, string> ValueGuards() => new()
+    {
+        { "find_symbol", "empty query" },
+        { "find_symbol", "unknown kind" },
+        { "get_dependencies", "unknown direction" },
+        { "get_type_hierarchy", "unknown direction" },
+        { "list_endpoints", "unknown verb" },
+        { "find_endpoint", "empty route" },
+        { "find_endpoint", "unknown verb" },
+        { "find_orphan_calls", "unknown category" },
+        { "find_unused_symbols", "unknown kind" },
+        { "find_unused_symbols", "unknown project" },
+        { "get_di_registrations", "unknown project" },
+        { "find_callers_of_external", "empty target" },
+        { "find_callers_of_external", "unknown project" },
+        { "get_attribute_usages", "empty attribute" },
+    };
+
+    [Theory]
+    [MemberData(nameof(ValueGuards))]
+    public async Task EveryValueGuard_ListsExactlyItsToolsAdvertisedParameters(string tool, string rejected)
+    {
+        string failure = await ((tool, rejected) switch
+        {
+            ("find_symbol", "empty query") => _queries.FindSymbolAsync("  ", null),
+            ("find_symbol", _) => _queries.FindSymbolAsync("Shape", "Widget"),
+            ("get_dependencies", _) => _queries.GetDependenciesAsync("Fixture.Lib.Circle", "sideways", 1),
+            ("get_type_hierarchy", _) => _queries.GetTypeHierarchyAsync("Fixture.Lib.ShapeBase", "diagonal", 3),
+            ("list_endpoints", _) => _queries.ListEndpointsAsync("FETCH", null),
+            ("find_endpoint", "empty route") => _queries.FindEndpointAsync("  ", null),
+            ("find_endpoint", _) => _queries.FindEndpointAsync("/api/sellers", "FETCH"),
+            ("find_orphan_calls", _) => _queries.FindOrphanCallsAsync("lost"),
+            ("find_unused_symbols", "unknown kind") => _queries.FindUnusedSymbolsAsync("all", "Widget"),
+            ("find_unused_symbols", _) => _queries.FindUnusedSymbolsAsync("NoSuchProject", null),
+            ("get_di_registrations", _) => _queries.GetDiRegistrationsAsync("NoSuchProject", null),
+            ("find_callers_of_external", "empty target") => _queries.FindCallersOfExternalAsync("  ", "all"),
+            ("find_callers_of_external", _) => _queries.FindCallersOfExternalAsync("System.Linq", "NoSuchProject"),
+            ("get_attribute_usages", _) => _queries.GetAttributeUsagesAsync("  "),
+            _ => throw new InvalidOperationException($"no dispatch for {tool} / {rejected}"),
+        });
+
+        Assert.True(ToolFailure.IsFailurePayload(failure), $"{tool} ({rejected}) did not fail: {failure}");
+        var payload = JsonDocument.Parse(failure).RootElement;
+        Assert.Equal(McpFailureShapeTests.AdvertisedParameters(tool), ValidParameters(payload));
+    }
+
+    private static string[] ValidParameters(JsonElement payload) =>
+        payload.GetProperty("valid_parameters").EnumerateArray().Select(static p => p.GetString()!).ToArray();
+
     [Fact]
     public async Task NotFound_StaysAProseAnswer_NeverTheFailureShape()
     {
