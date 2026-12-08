@@ -44,7 +44,7 @@ public sealed class SqliteGraphStoreTests : IDisposable
         Assert.Equal(0, stats.EdgeCount);
 
         var meta = await store.GetMetaAsync();
-        Assert.Equal("3", meta[MetaKeys.SchemaVersion]); // schema v3: edge locations + external bases
+        Assert.Equal("3", meta[MetaKeys.SchemaVersion]); // schema v3: edge locations, external bases, mapping pairs
     }
 
     [Fact]
@@ -85,7 +85,7 @@ public sealed class SqliteGraphStoreTests : IDisposable
 
         var readMeta = await store.GetMetaAsync();
         Assert.Equal("X.sln", readMeta[MetaKeys.SolutionPath]);
-        Assert.Equal("3", readMeta[MetaKeys.SchemaVersion]); // schema v3: edge locations + external bases
+        Assert.Equal("3", readMeta[MetaKeys.SchemaVersion]); // schema v3: edge locations, external bases, mapping pairs
     }
 
     [Fact]
@@ -656,6 +656,9 @@ public sealed class SqliteGraphStoreTests : IDisposable
 
         graph.AddEdge(new RelationshipEdge(place.Id, save.Id, RelationshipKind.Calls) { Location = new EdgeLocation("Orders.cs", 40) });
         graph.AddEdge(referenced);
+        graph.AddExternalBase(new ExternalBase(place.Id, "Acme.Pipeline.IStep", "Acme.Pipeline", "Acme.Pipeline", ExternalBaseKinds.Interface, "Orders.cs", 5));
+        graph.AddMappingPair(new MappingPair(
+            "Shop.Order", "Shop.OrderSummaryDto", MappingPairKinds.MapsterNewConfig, place.Id, "Orders.cs", 60, "Id,ContactEmail", null));
 
         await using var store = NewStore();
         await store.SaveAsync(graph, [], NoMeta);
@@ -678,7 +681,9 @@ public sealed class SqliteGraphStoreTests : IDisposable
         expected.AddEdge(new RelationshipEdge(place.Id, save.Id, RelationshipKind.Calls) { Location = new EdgeLocation("OrdersPart.cs", 12) });
         expected.AddEdge(new RelationshipEdge(audit.Id, save.Id, RelationshipKind.Calls) { Location = new EdgeLocation("Orders.cs", 250) });
         expected.AddEdge(referenced);
-        Assert.True(expected.EdgesEqual(await store.LoadGraphAsync()));
+        var loaded = await store.LoadGraphAsync();
+        Assert.True(expected.EdgesEqual(loaded));
+        Assert.True(graph.FactsEqual(loaded)); // facts are not an edge replacement's to touch
         Assert.Equal(1, await ExecutePragmaAsync($"SELECT COUNT(*) FROM edges WHERE kind = 'Calls' AND source_id = '{audit.Id}' AND file IS NULL AND span_start = 250;"));
         Assert.Equal(1, await ExecutePragmaAsync($"SELECT COUNT(*) FROM edges WHERE kind = 'Calls' AND source_id = '{place.Id}' AND file = 'OrdersPart.cs' AND span_start = 12;"));
 
@@ -692,24 +697,30 @@ public sealed class SqliteGraphStoreTests : IDisposable
     }
 
     [Fact]
-    public async Task ReplaceNodes_KeepsEdgeLocationsAndExternalBases_EvenWhenAKeptNodesFileMoves()
+    public async Task ReplaceNodes_KeepsEdgeLocationsAndFacts_EvenWhenAKeptNodesFileMoves()
     {
         // A stored edge's file is NULL when it is the source node's own, so a kept node that moves
         // to another file must not take its edges' locations along: the in-memory merge keeps them
-        // where they were. Facts such as external bases are not the replaced kinds' and stay.
+        // where they were. File-owned facts (external bases, mapping pairs) are not the replaced
+        // kinds' and stay, exactly as MergeIntoGraph carries them — also when a node is removed.
+        var order = SymbolNode.Create(NodeKind.Class, "Order", "Shop.Order", "Order.cs", new SourceSpan(0, 100));
         var handler = SymbolNode.Create(NodeKind.Class, "OrdersHandler", "Shop.OrdersHandler", "OrdersHandler.cs", new SourceSpan(0, 100));
         var save = SymbolNode.Create(NodeKind.Method, "Save", "Shop.Repo.Save()", "Repo.cs", new SourceSpan(0, 50));
         var site = CallSite("/orders", 1);
+        var gone = CallSite("/customers", 2);
         var existing = new CodeGraph();
-        foreach (var node in new[] { handler, save, site })
+        foreach (var node in new[] { order, handler, save, site, gone })
         {
             existing.AddNode(node);
         }
 
         existing.AddEdge(new RelationshipEdge(handler.Id, save.Id, RelationshipKind.Calls) { Location = new EdgeLocation("OrdersHandler.cs", 42) });
         existing.AddEdge(new RelationshipEdge(site.Id, save.Id, RelationshipKind.References) { Location = new EdgeLocation("/abs/src/orders.ts", 3) });
+        existing.AddEdge(new RelationshipEdge(gone.Id, save.Id, RelationshipKind.References) { Location = new EdgeLocation("/abs/src/orders.ts", 9) });
         existing.AddExternalBase(new ExternalBase(
-            handler.Id, "Vendor.Pipeline.IStep<TIn, TOut>", "Vendor.Pipeline", "Vendor.Pipeline", ExternalBaseKinds.Interface, "OrdersHandler.cs", 20));
+            handler.Id, "Acme.Pipeline.IStep<TIn, TOut>", "Acme.Pipeline", "Acme.Pipeline", ExternalBaseKinds.Interface, "OrdersHandler.cs", 20));
+        existing.AddMappingPair(new MappingPair(
+            "Shop.Order", "Shop.OrderSummaryDto", MappingPairKinds.MapsterNewConfig, save.Id, "Mappings.cs", 31, "Id,ContactEmail", null));
         SymbolNode[] newNodes = [site with { FilePath = "/moved/src/orders.ts" }];
 
         await using var store = NewStore();
@@ -721,8 +732,11 @@ public sealed class SqliteGraphStoreTests : IDisposable
         Assert.True(expected.Nodes.ToHashSet().SetEquals(loaded.Nodes));
         Assert.True(expected.EdgesEqual(loaded));
         Assert.True(expected.FactsEqual(loaded));
+        Assert.Equal(expected.FactCount, loaded.FactCount);
+        Assert.False(loaded.ContainsNode(gone.Id));
         Assert.Equal(new EdgeLocation("/abs/src/orders.ts", 3), loaded.Edges.Single(e => e.SourceId == site.Id).Location);
         Assert.Single(await store.GetExternalBasesAsync(handler.Id));
+        Assert.Single(await store.GetMappingPairsFromTypeAsync(order.Id));
     }
 
     private sealed class FailingMeta : IReadOnlyDictionary<string, string>
