@@ -201,9 +201,11 @@ public sealed class RouteConstraintTests : IAsyncLifetime
     [Fact]
     public async Task FindEndpoint_PlaceholderQuery_KeepsMatchingEverySameShapedRoute()
     {
+        // The parameter routes are the matches; the literal sibling is still listed, apart.
         string result = await new SlnmapQueries(_store).FindEndpointAsync("/api/orders/{id}", null);
 
-        Assert.Contains("4 endpoint(s) match '/api/orders/{id}'", result, StringComparison.Ordinal);
+        Assert.Contains("3 endpoint(s) match '/api/orders/{id}' (+1 literal route(s) listed separately)", result, StringComparison.Ordinal);
+        Assert.Contains("GET /api/orders/status-options", result, StringComparison.Ordinal);
     }
 
     [Fact]
