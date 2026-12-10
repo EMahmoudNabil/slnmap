@@ -948,14 +948,15 @@ public sealed partial class SqliteGraphStore : IGraphStore
         {
             command.Transaction = transaction;
             command.CommandText = """
-                INSERT INTO external_bases (type_id, target_id, kind, file, span_start)
-                VALUES ($type, $target, $kind, $file, $start);
+                INSERT INTO external_bases (type_id, target_id, kind, file, span_start, constructed_fqn)
+                VALUES ($type, $target, $kind, $file, $start, $constructed);
                 """;
             var type = command.Parameters.Add("$type", SqliteType.Text);
             var target = command.Parameters.Add("$target", SqliteType.Integer);
             var kind = command.Parameters.Add("$kind", SqliteType.Text);
             var file = command.Parameters.Add("$file", SqliteType.Text);
             var start = command.Parameters.Add("$start", SqliteType.Integer);
+            var constructed = command.Parameters.Add("$constructed", SqliteType.Text);
             await command.PrepareAsync(cancellationToken).ConfigureAwait(false);
 
             foreach (var externalBase in graph.ExternalBases)
@@ -965,6 +966,7 @@ public sealed partial class SqliteGraphStore : IGraphStore
                 kind.Value = externalBase.Kind;
                 file.Value = externalBase.FilePath;
                 start.Value = externalBase.SpanStart;
+                constructed.Value = (object?)externalBase.ConstructedFqn ?? DBNull.Value;
                 await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
         }
@@ -1134,7 +1136,7 @@ public sealed partial class SqliteGraphStore : IGraphStore
             graph.AddDisclosure(disclosure);
         }
 
-        foreach (var externalBase in await ReadExternalBasesAsync(connection, whereSql: null, static _ => { }, cancellationToken).ConfigureAwait(false))
+        foreach (var externalBase in await ReadExternalBasesAsync(connection, where: null, static _ => { }, cancellationToken).ConfigureAwait(false))
         {
             graph.AddExternalBase(externalBase);
         }
@@ -1146,7 +1148,7 @@ public sealed partial class SqliteGraphStore : IGraphStore
         await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
         return await ReadExternalBasesAsync(
             connection,
-            "b.type_id = $type",
+            static _ => "b.type_id = $type",
             parameters => parameters.AddWithValue("$type", typeId),
             cancellationToken).ConfigureAwait(false);
     }
@@ -1158,13 +1160,15 @@ public sealed partial class SqliteGraphStore : IGraphStore
         await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
 
         // external_bases is small (one row per external base-list entry), so this scans it and
-        // looks each target up by key; the generic-name form only applies to an input without '<'.
+        // looks each target up by key; the generic-name form only applies to an input without '<'
+        // and only to the definition. A constructed form finds just the types that use it.
         return await ReadExternalBasesAsync(
             connection,
-            """
-            REPLACE(t.fqn, ' ', '') = $compact
-            OR ($bare = 1 AND instr(t.fqn, '<') > 0 AND substr(t.fqn, 1, instr(t.fqn, '<') - 1) = $compact)
-            """,
+            static constructed => $"""
+                REPLACE(t.fqn, ' ', '') = $compact
+                OR REPLACE({constructed}, ' ', '') = $compact
+                OR ($bare = 1 AND instr(t.fqn, '<') > 0 AND substr(t.fqn, 1, instr(t.fqn, '<') - 1) = $compact)
+                """,
             parameters =>
             {
                 parameters.AddWithValue("$compact", compact);
@@ -1173,9 +1177,14 @@ public sealed partial class SqliteGraphStore : IGraphStore
             cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Reads external bases matching <paramref name="where"/>, which is handed the SQL expression of
+    /// the constructed form: the <c>constructed_fqn</c> column, or NULL in a schema v3 file written
+    /// before that column existed (it reads as "same as the definition").
+    /// </summary>
     private static async Task<IReadOnlyList<ExternalBase>> ReadExternalBasesAsync(
         SqliteConnection connection,
-        string? whereSql,
+        Func<string, string>? where,
         Action<SqliteParameterCollection> bind,
         CancellationToken cancellationToken)
     {
@@ -1185,11 +1194,14 @@ public sealed partial class SqliteGraphStore : IGraphStore
             return results;
         }
 
+        string constructed = await HasColumnAsync(connection, "external_bases", "constructed_fqn", cancellationToken).ConfigureAwait(false)
+            ? "b.constructed_fqn"
+            : "NULL";
         await using var command = connection.CreateCommand();
         command.CommandText = $"""
-            SELECT b.type_id, t.fqn, t.namespace, t.assembly, b.kind, b.file, b.span_start
+            SELECT b.type_id, t.fqn, t.namespace, t.assembly, b.kind, b.file, b.span_start, {constructed}
             FROM external_bases b JOIN external_targets t ON t.id = b.target_id
-            {(whereSql is null ? string.Empty : "WHERE " + whereSql)}
+            {(where is null ? string.Empty : "WHERE " + where(constructed))}
             ORDER BY b.file, b.span_start;
             """;
         bind(command.Parameters);
@@ -1203,7 +1215,10 @@ public sealed partial class SqliteGraphStore : IGraphStore
                 reader.IsDBNull(3) ? null : reader.GetString(3),
                 reader.GetString(4),
                 reader.GetString(5),
-                reader.GetInt32(6)));
+                reader.GetInt32(6))
+            {
+                ConstructedFqn = reader.IsDBNull(7) ? null : reader.GetString(7),
+            });
         }
 
         return results;

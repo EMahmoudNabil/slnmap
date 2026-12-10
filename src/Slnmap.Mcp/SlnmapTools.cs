@@ -107,7 +107,9 @@ public static class SlnmapTools
         "that implement or override an interface member or virtual/abstract member. Transitive over " +
         "Implements + Inherits, grouped by project with file:line. Pass a fully qualified name; an " +
         "interface or base class from a package or the framework works too (e.g. " +
-        "\"System.IDisposable\"), listing the types that name it in their base list. Use " +
+        "\"System.IDisposable\", \"System.IComparable<T>\" or just \"System.IComparable\" for every " +
+        "construction, \"System.IComparable<Demo.Order>\" for one), listing the types that name it in " +
+        "their base list. Use " +
         "this for \"who are the concrete types/overrides\"; for the full blast radius of a change use " +
         "impact_analysis; for the inheritance shape as a tree use get_type_hierarchy; for which one the " +
         "DI container is actually wired with use get_di_registrations. " +
@@ -123,7 +125,8 @@ public static class SlnmapTools
         "Show the base and/or derived type tree for a type as an indented text tree, transitive over " +
         "Inherits + Implements, depth-capped. direction: 'up' = base types/interfaces, 'down' = " +
         "derived types/implementers, 'both'. A base type or interface from outside the solution (a " +
-        "package or the framework) is shown as an [external] line; its own bases are not known. " +
+        "package or the framework) is shown as an [external] line, as the type uses it (e.g. " +
+        "System.IComparable<Demo.Order>); its own bases are not known. " +
         "Pass a fully qualified name. For just the concrete " +
         "implementer list use find_implementations; for a mixed one-hop dependency list use " +
         "get_dependencies. Example: {\"fqn\": \"Fixture.Lib.ShapeBase\", \"direction\": \"down\"}")]

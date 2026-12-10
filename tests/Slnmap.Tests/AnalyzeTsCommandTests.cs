@@ -78,6 +78,48 @@ public sealed class AnalyzeTsCommandTests
     }
 
     [Fact]
+    public void ASuccessfulRun_PrintsElapsedForTheWholeCommand_BeforeSaved()
+    {
+        string artifact = """
+            {
+              "schemaVersion": 2,
+              "producer": "slnmap-ts",
+              "producerVersion": "0.3.1",
+              "project": { "root": ".", "tsconfig": "tsconfig.json" },
+              "stats": { "resolvedCount": 0, "unresolvedCount": 0, "coveragePercent": 100, "byCategory": {} },
+              "callSites": []
+            }
+            """;
+        using var fakeExtractor = FakeSlnmapTs.WritingRawArtifact(artifact);
+        string fixtureDir = Path.Combine(TestPaths.RepoRoot, "tests", "fixtures-ts", "frontend-fixture");
+        string db = TempDbPath();
+        try
+        {
+            var (exit, stdout, stderr) = RunCli(["analyze-ts", fixtureDir, "--db", db], environment: fakeExtractor.PathPrependedEnvironment());
+
+            Assert.True(exit == 0, $"{stdout}\n{stderr}");
+            var lines = stdout.Split('\n').Select(static l => l.TrimEnd('\r')).ToList();
+            int elapsed = lines.FindIndex(static l => System.Text.RegularExpressions.Regex.IsMatch(l, @"^Elapsed:   \d+\.\ds$"));
+            int saved = lines.FindIndex(static l => l.StartsWith("Saved:     ", StringComparison.Ordinal));
+            Assert.True(elapsed >= 0 && saved == elapsed + 1, stdout);
+        }
+        finally
+        {
+            foreach (string file in new[] { db, db + "-wal", db + "-shm" })
+            {
+                try
+                {
+                    File.Delete(file);
+                }
+                catch (IOException)
+                {
+                    // Best-effort cleanup of a temp file.
+                }
+            }
+        }
+    }
+
+    [Fact]
     public void SchemaVersion1Artifact_RejectedWithTheCorrectiveMessage()
     {
         string v1Artifact = """

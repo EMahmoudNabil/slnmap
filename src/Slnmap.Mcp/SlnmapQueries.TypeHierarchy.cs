@@ -110,7 +110,9 @@ public sealed partial class SlnmapQueries
     /// <summary>
     /// Appends the external base class and interfaces <paramref name="nodeId"/>'s base list names
     /// (schema v3) as leaf lines at <paramref name="indent"/>: base class first, then interfaces,
-    /// each by FQN. A partial type naming the same base in two parts shows it once.
+    /// each as the type uses it (<c>IComparable&lt;Order&gt;</c>, not the definition
+    /// <c>IComparable&lt;T&gt;</c>). A partial type naming the same base in two parts shows it
+    /// once; two constructions of one generic are two lines.
     /// </summary>
     private async Task<int> AppendExternalBasesAsync(
         StringBuilder builder,
@@ -121,9 +123,9 @@ public sealed partial class SlnmapQueries
         CancellationToken cancellationToken)
     {
         var externals = (await _store.GetExternalBasesAsync(nodeId, cancellationToken).ConfigureAwait(false))
-            .DistinctBy(static b => b.BaseFqn, StringComparer.Ordinal)
+            .DistinctBy(static b => b.DisplayFqn, StringComparer.Ordinal)
             .OrderBy(static b => b.Kind == ExternalBaseKinds.BaseClass ? 0 : 1)
-            .ThenBy(static b => b.BaseFqn, StringComparer.Ordinal);
+            .ThenBy(static b => b.DisplayFqn, StringComparer.Ordinal);
         foreach (var external in externals)
         {
             if (emitted >= HierarchyNodeCap)
@@ -140,7 +142,7 @@ public sealed partial class SlnmapQueries
             {
                 legend.External = true;
                 string from = external.BaseAssembly is { } assembly ? $" — from {assembly}" : string.Empty;
-                builder.AppendLine($"{indent}[external] {external.BaseFqn}{from}");
+                builder.AppendLine($"{indent}[external] {external.DisplayFqn}{from}");
             }
 
             emitted++;

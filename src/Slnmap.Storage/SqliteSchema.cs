@@ -23,7 +23,10 @@ internal static class SqliteSchema
     /// </description></item>
     /// <item><description>
     /// <c>external_bases</c> — a type's direct base class and interfaces that live outside the
-    /// solution, by FQN, sharing <c>external_targets</c> with <c>external_calls</c>.
+    /// solution: the definition's FQN through <c>external_targets</c> (shared with
+    /// <c>external_calls</c>; the lookup key) and, in <c>constructed_fqn</c>, the form the type
+    /// actually uses (<c>IComparable&lt;Order&gt;</c>, shown by get_type_hierarchy) — NULL when it
+    /// reads the same as the definition.
     /// </description></item>
     /// <item><description>
     /// <c>mapping_pairs</c> — object-mapper calls (Mapster, AutoMapper) pairing a source type with
@@ -102,11 +105,12 @@ internal static class SqliteSchema
         CREATE INDEX IF NOT EXISTS idx_external_calls_target ON external_calls(target_id);
 
         CREATE TABLE IF NOT EXISTS external_bases (
-            type_id    TEXT NOT NULL,
-            target_id  INTEGER NOT NULL,
-            kind       TEXT NOT NULL,
-            file       TEXT NOT NULL,
-            span_start INTEGER NOT NULL
+            type_id         TEXT NOT NULL,
+            target_id       INTEGER NOT NULL,
+            kind            TEXT NOT NULL,
+            file            TEXT NOT NULL,
+            span_start      INTEGER NOT NULL,
+            constructed_fqn TEXT NULL
         );
 
         CREATE INDEX IF NOT EXISTS idx_external_bases_type ON external_bases(type_id);

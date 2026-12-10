@@ -165,9 +165,11 @@ public partial interface IGraphStore : IAsyncDisposable
 
     /// <summary>
     /// Every source type that names the external type <paramref name="fqn"/> in its base list
-    /// (schema v3). Matches the stored FQN exactly, ignoring spaces, or — when
-    /// <paramref name="fqn"/> has no type-parameter list — by the name before it, so
-    /// <c>Vendor.IStep</c> finds <c>Vendor.IStep&lt;TIn, TOut&gt;</c>. Empty before schema v3.
+    /// (schema v3). Matches, ignoring spaces, the definition's FQN (<see cref="ExternalBase.BaseFqn"/>)
+    /// or the constructed form a type uses (<see cref="ExternalBase.ConstructedFqn"/>, which then
+    /// finds only the types using that construction), or — when <paramref name="fqn"/> has no
+    /// type-parameter list — the definition by the name before it, so <c>Acme.IStep</c> finds
+    /// <c>Acme.IStep&lt;TIn, TOut&gt;</c>. Empty before schema v3.
     /// </summary>
     Task<IReadOnlyList<ExternalBase>> FindExternalBaseUsesAsync(string fqn, CancellationToken cancellationToken = default);
 
