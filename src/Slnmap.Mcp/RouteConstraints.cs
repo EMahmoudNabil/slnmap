@@ -19,7 +19,9 @@ namespace Slnmap.Mcp;
 /// <item>an unknown or custom constraint, or a known one whose arguments don't parse, accepts
 /// every value (all of a parameter's constraints must accept, as in ASP.NET, so a known one
 /// beside an unknown one still applies);</item>
-/// <item>a catch-all (<c>{*rest}</c>) or optional (<c>{id?}</c>) parameter is never checked;</item>
+/// <item>a catch-all (<c>{*rest}</c>) parameter is never checked — its value spans segments; an
+/// optional one (<c>{id:int?}</c>) is checked only when its segment is present (an absent one
+/// binds nothing);</item>
 /// <item>a value that is not a plain literal — a placeholder (<c>{id}</c>, <c>:id</c>, an
 /// unresolved <c>*</c>), a segment with a hole inside it (<c>v{x}</c>), a percent-encoded
 /// value — is never checked.</item>
@@ -35,33 +37,87 @@ internal sealed class RouteConstraints
 
     private readonly Dictionary<int, Func<string, bool>[]> _bySegment;
 
-    private RouteConstraints(Dictionary<int, Func<string, bool>[]> bySegment) => _bySegment = bySegment;
+    /// <summary>Segments whose parameter declares constraints that are ALL known and checkable — see <see cref="IsVerifiedConstrained"/>.</summary>
+    private readonly HashSet<int> _fullyChecked;
+
+    private readonly Dictionary<int, ComplexSegment> _complex;
+
+    private RouteConstraints(Dictionary<int, Func<string, bool>[]> bySegment, HashSet<int> fullyChecked, Dictionary<int, ComplexSegment> complex)
+    {
+        _bySegment = bySegment;
+        _fullyChecked = fullyChecked;
+        _complex = complex;
+    }
 
     /// <summary>
     /// The checkable constraints of <paramref name="template"/> (an endpoint's route template as
-    /// authored), keyed by <see cref="RouteTemplate.Normalize"/> segment index — or null when it
-    /// declares none, the common case (a template without a <c>:</c> is answered without parsing).
+    /// authored), keyed by <see cref="RouteTemplate.Normalize"/> segment index, and its complex
+    /// segments (<c>{name}.{ext}</c>, <c>v{version}</c> — see <see cref="ComplexSegmentAccepts"/>)
+    /// — or null when it has neither, the common case (a template without a <c>{</c> is answered
+    /// without parsing).
     /// </summary>
     public static RouteConstraints? Parse(string? template)
     {
-        if (string.IsNullOrEmpty(template) || !template.Contains(':', StringComparison.Ordinal))
+        if (string.IsNullOrEmpty(template) || !template.Contains('{', StringComparison.Ordinal))
         {
             return null;
         }
 
-        Dictionary<int, Func<string, bool>[]>? bySegment = null;
-        foreach (var (index, parameter) in RouteTemplate.WholeSegmentParameters(template))
+        var bySegment = new Dictionary<int, Func<string, bool>[]>();
+        var fullyChecked = new HashSet<int>();
+        if (template.Contains(':', StringComparison.Ordinal))
         {
-            var checks = InlineConstraints(parameter).Select(Create).OfType<Func<string, bool>>().ToArray();
-            if (checks.Length > 0)
+            foreach (var (index, parameter) in RouteTemplate.WholeSegmentParameters(template))
             {
-                bySegment ??= new Dictionary<int, Func<string, bool>[]>();
-                bySegment[index] = checks;
+                var constraints = InlineConstraints(parameter);
+                var checks = constraints.Select(Create).ToArray();
+                var known = checks.OfType<Func<string, bool>>().ToArray();
+                if (known.Length > 0)
+                {
+                    bySegment[index] = known;
+                    if (constraints.Select((c, i) => checks[i] is not null || IsRequired(c)).All(k => k))
+                    {
+                        fullyChecked.Add(index);
+                    }
+                }
             }
         }
 
-        return bySegment is null ? null : new RouteConstraints(bySegment);
+        var complex = new Dictionary<int, ComplexSegment>();
+        foreach (var (index, parts) in RouteTemplate.ComplexSegments(template))
+        {
+            complex[index] = new ComplexSegment(parts);
+        }
+
+        return bySegment.Count == 0 && complex.Count == 0 ? null : new RouteConstraints(bySegment, fullyChecked, complex);
     }
+
+    /// <summary>
+    /// Whether the concrete <paramref name="value"/> binds the complex segment (literal text mixed
+    /// with parameters) at skeleton index <paramref name="segmentIndex"/> the way ASP.NET Core
+    /// matches one — right to left, each literal at its last occurrence, every parameter non-empty
+    /// and accepted by its known inline constraints; a last optional parameter after a <c>.</c>
+    /// may be absent (<c>{name}.{ext?}</c> binds <c>readme</c> and <c>readme.pdf</c>). False when
+    /// there is no complex segment there, when the value is not a plain literal (a placeholder
+    /// such as <c>{x}.pdf</c>), and for a segment the framework would refuse or this does not
+    /// model (two adjacent parameters, a catch-all, a default value, an optional parameter not
+    /// last or not after a <c>.</c>) — those keep the skeleton-only answer: they match only an
+    /// identical segment or a hole.
+    /// </summary>
+    public bool ComplexSegmentAccepts(int segmentIndex, string value) =>
+        _complex.TryGetValue(segmentIndex, out var segment) && IsPlainLiteral(value) && segment.Accepts(value);
+
+    /// <summary>
+    /// For route precedence (ASP.NET ranks a constrained parameter above an unconstrained one):
+    /// whether the parameter at <paramref name="segmentIndex"/> declares inline constraints that
+    /// were all checked against <paramref name="value"/> — every one of them known (an unknown or
+    /// custom one might reject the value at runtime, so it is never ranked on), and the value a
+    /// plain literal.
+    /// </summary>
+    public bool IsVerifiedConstrained(int segmentIndex, string value) =>
+        _fullyChecked.Contains(segmentIndex) && IsPlainLiteral(value) && Accepts(segmentIndex, value);
+
+    private static bool IsRequired(string constraint) => constraint.Equals("required", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Whether the concrete <paramref name="value"/> can bind the parameter at skeleton segment
@@ -87,48 +143,75 @@ internal sealed class RouteConstraints
 
     /// <summary>
     /// The inline constraints of one parameter's text (braces removed), split the way ASP.NET's
-    /// own parameter parser splits them — <c>name(:constraint)*(=default)?</c> — where a
+    /// own parameter parser splits them — <c>name(:constraint)*(=default)?</c>, then an optional
+    /// <c>?</c> marker — where a
     /// constraint's parenthesized argument ends at the <c>)</c> followed by the end, <c>:</c> or
-    /// <c>=</c>, so a regex may itself contain <c>:</c> or <c>)</c>. Empty for a catch-all or an
-    /// optional parameter, and for text the framework would refuse anyway (an unclosed argument).
+    /// <c>=</c>, so a regex may itself contain <c>:</c> or <c>)</c>. An optional parameter's
+    /// constraints are returned too (<c>{id:int?}</c> → <c>int</c>: they apply when its segment is
+    /// present). Empty for a catch-all, and for text the framework would refuse anyway (an
+    /// unclosed argument).
     /// </summary>
-    internal static IReadOnlyList<string> InlineConstraints(string parameter)
+    internal static IReadOnlyList<string> InlineConstraints(string parameter) => ParseParameter(parameter).Constraints;
+
+    /// <summary>
+    /// How many path segments a parameter (its text, braces removed) binds, read the way ASP.NET
+    /// Core's RouteParameterParser reads it: <c>*</c> or <c>**</c> before a name makes a catch-all
+    /// (the rest of the path, zero or more segments); a trailing <c>?</c> (<c>{id?}</c>,
+    /// <c>{id:int?}</c>) or a default value (<c>{page=1}</c>) makes it optional (its segment may
+    /// be absent); anything else binds exactly one segment. A <c>*</c> with no name after it —
+    /// the TS extractor's anonymous hole <c>{*}</c> — is a plain one-segment hole, never a catch-all.
+    /// </summary>
+    internal static RouteParameterKind KindOf(string parameter) => ParseParameter(parameter).Kind;
+
+    private static (RouteParameterKind Kind, IReadOnlyList<string> Constraints) ParseParameter(string parameter)
     {
-        if (parameter.Length == 0 || parameter[0] == '*' || parameter[^1] == '?')
+        if (parameter.Length == 0)
         {
-            return [];
+            return (RouteParameterKind.Standard, []);
         }
 
+        if (parameter[0] == '*')
+        {
+            int name = parameter.StartsWith("**", StringComparison.Ordinal) ? 2 : 1;
+            bool named = name < parameter.Length && parameter[name] is not (':' or '=' or '?' or '*');
+            return (named ? RouteParameterKind.CatchAll : RouteParameterKind.Standard, []);
+        }
+
+        bool optional = parameter[^1] == '?';
+        string text = optional ? parameter[..^1] : parameter;
+
         int i = 0;
-        while (i < parameter.Length && parameter[i] is not (':' or '='))
+        while (i < text.Length && text[i] is not (':' or '='))
         {
             i++;
         }
 
         var constraints = new List<string>();
-        while (i < parameter.Length && parameter[i] == ':')
+        while (i < text.Length && text[i] == ':')
         {
             int start = ++i;
-            while (i < parameter.Length && parameter[i] is not (':' or '=' or '('))
+            while (i < text.Length && text[i] is not (':' or '=' or '('))
             {
                 i++;
             }
 
-            if (i < parameter.Length && parameter[i] == '(')
+            if (i < text.Length && text[i] == '(')
             {
-                int close = ArgumentEnd(parameter, i);
+                int close = ArgumentEnd(text, i);
                 if (close < 0)
                 {
-                    return [];
+                    return (optional ? RouteParameterKind.Optional : RouteParameterKind.Standard, []);
                 }
 
                 i = close + 1;
             }
 
-            constraints.Add(parameter[start..i]);
+            constraints.Add(text[start..i]);
         }
 
-        return constraints;
+        // What follows the constraints is the default value; a parameter with one may be left out.
+        bool hasDefault = i < text.Length && text[i] == '=';
+        return (optional || hasDefault ? RouteParameterKind.Optional : RouteParameterKind.Standard, constraints);
     }
 
     private static int ArgumentEnd(string parameter, int open)
@@ -249,4 +332,135 @@ internal sealed class RouteConstraints
             }
         };
     }
+
+    /// <summary>
+    /// One complex segment, matched as ASP.NET Core's RoutePatternMatcher matches it
+    /// (MatchComplexSegment): parts are consumed right to left, each literal found at its LAST
+    /// occurrence left of what is already consumed (case-insensitively), a parameter takes the
+    /// non-empty text between two literals, the rightmost literal must end the value and the
+    /// leftmost must start it. A last optional parameter after a <c>.</c> is tried present, then
+    /// absent (when the value doesn't end with the <c>.</c>).
+    /// </summary>
+    private sealed class ComplexSegment
+    {
+        private readonly (string Text, bool IsParameter, Func<string, bool>[] Checks)[] _parts;
+        private readonly bool _optionalLast;
+        private readonly bool _modelled;
+
+        public ComplexSegment(IReadOnlyList<(string Text, bool IsParameter)> parts)
+        {
+            _parts = parts
+                .Select(p => (p.Text, p.IsParameter, p.IsParameter
+                    ? InlineConstraints(p.Text).Select(Create).OfType<Func<string, bool>>().ToArray()
+                    : []))
+                .ToArray();
+            _modelled = true;
+            for (int i = 0; i < _parts.Length; i++)
+            {
+                if (!_parts[i].IsParameter)
+                {
+                    continue;
+                }
+
+                string parameter = _parts[i].Text;
+                var kind = KindOf(parameter);
+                bool adjacent = i > 0 && _parts[i - 1].IsParameter;
+                bool optional = kind == RouteParameterKind.Optional;
+                bool validOptional = optional
+                    && parameter.EndsWith('?')
+                    && i == _parts.Length - 1
+                    && i > 0
+                    && _parts[i - 1] is { IsParameter: false, Text: "." };
+                if (adjacent || kind == RouteParameterKind.CatchAll || parameter.StartsWith('*') || (optional && !validOptional))
+                {
+                    _modelled = false;
+                }
+
+                _optionalLast |= validOptional;
+            }
+        }
+
+        public bool Accepts(string value)
+        {
+            if (!_modelled)
+            {
+                return false;
+            }
+
+            int last = _parts.Length - 1;
+            if (!_optionalLast)
+            {
+                return AcceptsFrom(value, last);
+            }
+
+            // The optional parameter present; else absent — unless the value ends with its '.'.
+            return AcceptsFrom(value, last) || (!value.EndsWith('.') && AcceptsFrom(value, last - 2));
+        }
+
+        private bool AcceptsFrom(string value, int lastPart)
+        {
+            int end = value.Length;
+            int pending = -1;
+            for (int k = lastPart; k >= 0; k--)
+            {
+                var part = _parts[k];
+                int newEnd = end;
+                if (part.IsParameter)
+                {
+                    pending = k;
+                }
+                else
+                {
+                    // A pending parameter needs at least one character right of this literal.
+                    int searchLength = pending >= 0 ? end - 1 : end;
+                    if (searchLength <= 0)
+                    {
+                        return false;
+                    }
+
+                    int found = value.AsSpan(0, searchLength).LastIndexOf(part.Text, StringComparison.OrdinalIgnoreCase);
+                    if (found < 0 || (k == _parts.Length - 1 && found + part.Text.Length != value.Length))
+                    {
+                        return false;
+                    }
+
+                    newEnd = found;
+                }
+
+                if (pending >= 0 && (!part.IsParameter || k == 0))
+                {
+                    int start = part.IsParameter ? 0 : newEnd + part.Text.Length;
+                    if (end - start <= 0)
+                    {
+                        return false;
+                    }
+
+                    string bound = value[start..end];
+                    if (_parts[pending].Checks.Any(check => !check(bound)))
+                    {
+                        return false;
+                    }
+
+                    pending = -1;
+                }
+
+                end = newEnd;
+            }
+
+            return end == 0 || _parts[0].IsParameter;
+        }
+    }
+}
+
+/// <summary>How many path segments a route parameter binds — see <see cref="RouteConstraints.KindOf"/>.</summary>
+internal enum RouteParameterKind
+{
+    /// <summary>Exactly one segment (<c>{id}</c>, <c>{id:int}</c>).</summary>
+    Standard,
+
+    /// <summary>One segment, or none when it is left out (<c>{id?}</c>, <c>{id:int?}</c>, <c>{page=1}</c>).</summary>
+    Optional,
+
+    /// <summary>The rest of the path — zero or more segments (<c>{*path}</c>, <c>{**path}</c>).</summary>
+    CatchAll,
 }
