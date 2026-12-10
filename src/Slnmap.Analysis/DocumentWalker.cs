@@ -222,14 +222,22 @@ internal sealed partial class DocumentWalker
                 continue;
             }
 
+            // The definition is the lookup key (find_implementations by IComparable<T> finds every
+            // user); the constructed form is what this type actually derives from (IComparable<Order>),
+            // which is what a hierarchy should show. Kept only when it reads differently.
+            string definitionFqn = definition.ToDisplayString(SymbolFacts.FqnFormat);
+            string constructedFqn = type.ToDisplayString(SymbolFacts.FqnFormat);
             _externalBases.Add(new ExternalBase(
                 node.Id,
-                definition.ToDisplayString(SymbolFacts.FqnFormat),
+                definitionFqn,
                 definition.ContainingNamespace is { IsGlobalNamespace: false } ns ? ns.ToDisplayString() : string.Empty,
                 definition.ContainingAssembly?.Name,
                 type.TypeKind == TypeKind.Interface ? ExternalBaseKinds.Interface : ExternalBaseKinds.BaseClass,
                 file,
-                entry.SpanStart));
+                entry.SpanStart)
+            {
+                ConstructedFqn = string.Equals(constructedFqn, definitionFqn, StringComparison.Ordinal) ? null : constructedFqn,
+            });
         }
     }
 

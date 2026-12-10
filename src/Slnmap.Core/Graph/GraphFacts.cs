@@ -78,7 +78,7 @@ public sealed record AttributeUsage(
 /// each of its parts writes. Only the direct base is known: the external type's own bases are not.
 /// </summary>
 /// <param name="TypeId">Node id of the source type whose base list names the external type.</param>
-/// <param name="BaseFqn">The external type's FQN as declared (its original definition, e.g. <c>Vendor.Pipeline.IStep&lt;TIn, TOut&gt;</c>), or <c>"unresolved:{name as written}"</c> when it does not bind.</param>
+/// <param name="BaseFqn">The external type's FQN as declared (its original definition, e.g. <c>Acme.Pipeline.IStep&lt;TIn, TOut&gt;</c>) — the lookup key, shared by every constructed use of the type — or <c>"unresolved:{name as written}"</c> when it does not bind.</param>
 /// <param name="BaseNamespace">Namespace of the external type ("" for the global namespace or an unresolved type).</param>
 /// <param name="BaseAssembly">Name of the assembly the external type is defined in; null when unresolved.</param>
 /// <param name="Kind">One of <see cref="ExternalBaseKinds"/>.</param>
@@ -90,7 +90,20 @@ public sealed record ExternalBase(
     string? BaseAssembly,
     string Kind,
     string FilePath,
-    int SpanStart) : IFileOwnedFact;
+    int SpanStart) : IFileOwnedFact
+{
+    /// <summary>
+    /// The base as this type's base list uses it — the constructed generic, e.g.
+    /// <c>System.IComparable&lt;Demo.Order&gt;</c> where <see cref="BaseFqn"/> is
+    /// <c>System.IComparable&lt;T&gt;</c>. Null when it reads the same as <see cref="BaseFqn"/> (a
+    /// non-generic base, one written with the definition's own type-parameter names, or an
+    /// unresolved entry).
+    /// </summary>
+    public string? ConstructedFqn { get; init; }
+
+    /// <summary>What a tool shows for this base: <see cref="ConstructedFqn"/> when there is one, else <see cref="BaseFqn"/>.</summary>
+    public string DisplayFqn => ConstructedFqn ?? BaseFqn;
+}
 
 /// <summary>The recognized <see cref="ExternalBase.Kind"/> values.</summary>
 public static class ExternalBaseKinds

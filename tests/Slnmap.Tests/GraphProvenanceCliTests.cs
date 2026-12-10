@@ -42,6 +42,10 @@ public sealed class GraphProvenanceCliTests : IDisposable
         var (exit, stdout, stderr) = RunCli("analyze", TestPaths.FixtureSolution, "--db", db);
         Assert.True(exit == 0, $"analyze failed: {stdout}\n{stderr}");
 
+        // The summary also states how much memory the run needed — the format only; the figure is
+        // this machine's (CliFormat.PeakMemory is tested on fixed numbers).
+        Assert.Matches(@"(?m)^Memory:    \d+(\.\d)? (GB|MB|KB) (peak|at the end)", stdout);
+
         var meta = await ReadMetaAsync(db);
         var recorded = GraphProvenance.Read(meta, ProvenanceSide.Backend);
         if (expected is null)

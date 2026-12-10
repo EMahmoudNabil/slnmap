@@ -212,6 +212,14 @@ analyzeCommand.SetAction(async (parseResult, cancellationToken) =>
     Console.WriteLine(pal.Label("Files:     ") + pal.Number(snapshot.Files.Count.ToString(CultureInfo.InvariantCulture)) + pal.Label(" hashed"));
     Console.WriteLine(pal.Label("Warnings:  ") + warningsValue);
     Console.WriteLine(pal.Label("Elapsed:   ") + pal.Success($"{stopwatch.Elapsed.TotalSeconds.ToString("F1", CultureInfo.InvariantCulture)}s"));
+
+    // How much free RAM a full analysis of this solution needs: the process's peak working set.
+    var (peakMemory, currentMemory) = ProcessMemory();
+    if (CliFormat.PeakMemory(peakMemory, currentMemory) is { } memory)
+    {
+        Console.WriteLine(pal.Label("Memory:    ") + pal.Number(memory));
+    }
+
     Console.WriteLine(pal.Label("Saved:     ") + pal.Label(store.DatabasePath));
     if (BuildLinkerStalenessNote(existingMeta) is { } linkerNote)
     {
@@ -256,6 +264,9 @@ var analyzeTsCommand = new Command(
 };
 analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
 {
+    // Elapsed covers the whole command — the extraction (often most of it) and the storage — as
+    // link's does.
+    var stopwatch = Stopwatch.StartNew();
     string frontendRoot = Path.GetFullPath(parseResult.GetRequiredValue(frontendRootArgument));
     string db = parseResult.GetRequiredValue(dbOption);
     bool verbose = parseResult.GetValue(verboseOption);
@@ -396,6 +407,7 @@ analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
             .ToList();
 
         await store.ReplaceNodesAsync(TsArtifactFacts.NodeKinds, newNodes, metaUpdates, metaRemovals, cancellationToken).ConfigureAwait(false);
+        stopwatch.Stop();
 
         // Step 6: summary, in the existing style.
         var pal = Palette.Out;
@@ -461,6 +473,7 @@ analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
             Console.WriteLine(pal.Label(linkerNote));
         }
 
+        Console.WriteLine(pal.Label("Elapsed:   ") + pal.Success($"{stopwatch.Elapsed.TotalSeconds.ToString("F1", CultureInfo.InvariantCulture)}s"));
         Console.WriteLine(pal.Label("Saved:     ") + pal.Label(store.DatabasePath));
         return 0;
     }
@@ -1403,6 +1416,28 @@ static IReadOnlyDictionary<string, string> BuildMeta(string solution, AnalysisSn
     };
     SetRoutePrefixMeta(meta, routePrefix);
     return meta;
+}
+
+/// <summary>
+/// This process's peak and current working set in bytes. A figure the OS does not report (or a
+/// read that fails) is 0 — <see cref="CliFormat.PeakMemory"/> then falls back or leaves the line out.
+/// </summary>
+static (long Peak, long Current) ProcessMemory()
+{
+    using var self = Process.GetCurrentProcess();
+    return (Read(() => self.PeakWorkingSet64), Read(() => self.WorkingSet64));
+
+    static long Read(Func<long> value)
+    {
+        try
+        {
+            return value();
+        }
+        catch (Exception e) when (e is NotSupportedException or InvalidOperationException) // PlatformNotSupportedException included
+        {
+            return 0;
+        }
+    }
 }
 
 /// <summary>

@@ -28,7 +28,7 @@ public sealed partial class SlnmapQueries
                 ? []
                 : await _store.FindExternalBaseUsesAsync(fqn, cancellationToken).ConfigureAwait(false);
             return externalUses.Count > 0
-                ? await ExternalImplementationsAsync(externalUses, cancellationToken).ConfigureAwait(false)
+                ? await ExternalImplementationsAsync(fqn, externalUses, cancellationToken).ConfigureAwait(false)
                 : await NotFoundAsync(fqn, cancellationToken).ConfigureAwait(false);
         }
 
@@ -79,10 +79,13 @@ public sealed partial class SlnmapQueries
     /// The types that name an external type in their base list (<paramref name="uses"/>), plus —
     /// transitively — the source types deriving from those, rendered like a first-party answer. The
     /// external type is never a node, so only its direct users are recorded: a type that reaches it
-    /// through ANOTHER external type (a framework base class implementing it) is out of sight.
+    /// through ANOTHER external type (a framework base class implementing it) is out of sight. The
+    /// header names the definition (<c>IComparable&lt;T&gt;</c>), or the constructed form when that
+    /// is what <paramref name="fqn"/> asked for (<c>IComparable&lt;Order&gt;</c>).
     /// </summary>
-    private async Task<string> ExternalImplementationsAsync(IReadOnlyList<ExternalBase> uses, CancellationToken cancellationToken)
+    private async Task<string> ExternalImplementationsAsync(string fqn, IReadOnlyList<ExternalBase> uses, CancellationToken cancellationToken)
     {
+        string asked = fqn.Replace(" ", string.Empty, StringComparison.Ordinal);
         var results = new Dictionary<string, SymbolNode>(StringComparer.Ordinal);
         foreach (var direct in await _store.GetNodesByIdsAsync(uses.Select(static u => u.TypeId), cancellationToken).ConfigureAwait(false))
         {
@@ -94,7 +97,14 @@ public sealed partial class SlnmapQueries
             }
         }
 
-        var names = uses.Select(static u => u.BaseFqn).Distinct(StringComparer.Ordinal).OrderBy(static n => n, StringComparer.Ordinal).ToList();
+        var names = uses
+            .Select(u => u.ConstructedFqn is { } constructed
+                && string.Equals(constructed.Replace(" ", string.Empty, StringComparison.Ordinal), asked, StringComparison.Ordinal)
+                    ? constructed
+                    : u.BaseFqn)
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(static n => n, StringComparer.Ordinal)
+            .ToList();
         string label = names.Count == 1 ? names[0] : $"{names.Count} external types ({string.Join(", ", names)})";
         bool capped = results.Count > ImplementationsCap;
         var builder = new StringBuilder();

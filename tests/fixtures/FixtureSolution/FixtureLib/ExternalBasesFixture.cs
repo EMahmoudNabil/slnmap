@@ -27,3 +27,12 @@ public abstract class OrderExceptionBase : Exception, IFormattable
 public sealed class OrderRejectedException : OrderExceptionBase
 {
 }
+
+/// <summary>
+/// A framework generic constructed over a concrete type: shown as the type uses it,
+/// IComparable&lt;OrderNumber&gt;, and still found by the definition IComparable&lt;T&gt;.
+/// </summary>
+public sealed class OrderNumber : IComparable<OrderNumber>
+{
+    public int CompareTo(OrderNumber? other) => 0;
+}

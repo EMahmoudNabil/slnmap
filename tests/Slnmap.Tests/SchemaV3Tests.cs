@@ -177,15 +177,52 @@ public sealed class SchemaV3Tests : IDisposable
         var graph = new CodeGraph();
         graph.AddNode(type);
         graph.AddNode(other);
-        graph.AddExternalBase(new ExternalBase(type.Id, "Vendor.Pipeline.IStep<TIn, TOut>", "Vendor.Pipeline", "Vendor", ExternalBaseKinds.Interface, "Step.cs", 5));
-        graph.AddExternalBase(new ExternalBase(other.Id, "Vendor.Pipeline.IStepper", "Vendor.Pipeline", "Vendor", ExternalBaseKinds.Interface, "Other.cs", 5));
+        graph.AddExternalBase(new ExternalBase(type.Id, "Acme.Pipeline.IStep<TIn, TOut>", "Acme.Pipeline", "Acme", ExternalBaseKinds.Interface, "Step.cs", 5));
+        graph.AddExternalBase(new ExternalBase(other.Id, "Acme.Pipeline.IStepper", "Acme.Pipeline", "Acme", ExternalBaseKinds.Interface, "Other.cs", 5));
         await using var test = await TestGraph.CreateAsync(graph);
 
-        Assert.Equal(type.Id, Assert.Single(await test.Store.FindExternalBaseUsesAsync("Vendor.Pipeline.IStep<TIn, TOut>")).TypeId);
-        Assert.Equal(type.Id, Assert.Single(await test.Store.FindExternalBaseUsesAsync("Vendor.Pipeline.IStep<TIn,TOut>")).TypeId);
-        Assert.Equal(type.Id, Assert.Single(await test.Store.FindExternalBaseUsesAsync("Vendor.Pipeline.IStep")).TypeId);
-        Assert.Empty(await test.Store.FindExternalBaseUsesAsync("Vendor.Pipeline.IStep<T>"));
-        Assert.Empty(await test.Store.FindExternalBaseUsesAsync("Vendor.Pipeline"));
+        Assert.Equal(type.Id, Assert.Single(await test.Store.FindExternalBaseUsesAsync("Acme.Pipeline.IStep<TIn, TOut>")).TypeId);
+        Assert.Equal(type.Id, Assert.Single(await test.Store.FindExternalBaseUsesAsync("Acme.Pipeline.IStep<TIn,TOut>")).TypeId);
+        Assert.Equal(type.Id, Assert.Single(await test.Store.FindExternalBaseUsesAsync("Acme.Pipeline.IStep")).TypeId);
+        Assert.Empty(await test.Store.FindExternalBaseUsesAsync("Acme.Pipeline.IStep<T>"));
+        Assert.Empty(await test.Store.FindExternalBaseUsesAsync("Acme.Pipeline"));
+    }
+
+    [Fact]
+    public async Task ExternalBases_KeepTheConstructedFormForDisplay_AndTheDefinitionForLookup()
+    {
+        // Two types implementing the same generic interface over different arguments: one
+        // definition (the lookup key, one external_targets row), two constructed forms.
+        var order = SymbolNode.Create(NodeKind.Class, "Order", "Demo.Order", "Order.cs", new SourceSpan(0, 10));
+        var invoice = SymbolNode.Create(NodeKind.Class, "Invoice", "Demo.Invoice", "Invoice.cs", new SourceSpan(0, 10));
+        var orderBase = new ExternalBase(order.Id, "System.IComparable<T>", "System", "System.Runtime", ExternalBaseKinds.Interface, "Order.cs", 5)
+        {
+            ConstructedFqn = "System.IComparable<Demo.Order>",
+        };
+        var invoiceBase = new ExternalBase(invoice.Id, "System.IComparable<T>", "System", "System.Runtime", ExternalBaseKinds.Interface, "Invoice.cs", 5)
+        {
+            ConstructedFqn = "System.IComparable<Demo.Invoice>",
+        };
+        var graph = new CodeGraph();
+        graph.AddNode(order);
+        graph.AddNode(invoice);
+        graph.AddExternalBase(orderBase);
+        graph.AddExternalBase(invoiceBase);
+        await using var test = await TestGraph.CreateAsync(graph);
+
+        Assert.True((await test.Store.LoadGraphAsync()).FactsEqual(graph));
+        Assert.Equal("System.IComparable<Demo.Order>", Assert.Single(await test.Store.GetExternalBasesAsync(order.Id)).DisplayFqn);
+
+        // By the definition, or its bare name: both types. By a constructed form: only its user.
+        Assert.Equal(2, (await test.Store.FindExternalBaseUsesAsync("System.IComparable<T>")).Count);
+        Assert.Equal(2, (await test.Store.FindExternalBaseUsesAsync("System.IComparable")).Count);
+        Assert.Equal(order.Id, Assert.Single(await test.Store.FindExternalBaseUsesAsync("System.IComparable< Demo.Order >")).TypeId);
+
+        await using var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = test.Store.DatabasePath, Pooling = false }.ToString());
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT COUNT(*) FROM external_targets WHERE fqn = 'System.IComparable<T>';";
+        Assert.Equal(1L, (long)(await command.ExecuteScalarAsync())!);
     }
 
     [Fact]

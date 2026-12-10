@@ -103,10 +103,31 @@ public sealed class ExternalBaseQueryTests : IClassFixture<AnalyzedFixtureGraphS
     {
         string result = await _queries.GetTypeHierarchyAsync(Behavior, "up", 5);
 
-        Assert.Contains("\n  [external] System.IProgress<T> — from ", result, StringComparison.Ordinal);
+        // As the type uses it — over its own TRequest — not the definition IProgress<T>.
+        Assert.Contains("\n  [external] System.IProgress<TRequest> — from ", result, StringComparison.Ordinal);
+        Assert.DoesNotContain("IProgress<T>", result, StringComparison.Ordinal);
         Assert.Contains("[external] = declared outside the solution", result, StringComparison.Ordinal);
         Assert.DoesNotContain("(no base types or interfaces)", result, StringComparison.Ordinal);
         Assert.DoesNotContain("(no first-party base types", result, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Up_AConstructedFrameworkGeneric_IsShownAsUsed_AndFoundByDefinitionBareNameOrConstruction()
+    {
+        const string Constructed = "System.IComparable<Fixture.Lib.ExternalBases.OrderNumber>";
+        string hierarchy = await _queries.GetTypeHierarchyAsync("Fixture.Lib.ExternalBases.OrderNumber", "up", 5);
+        Assert.Contains($"\n  [external] {Constructed} — from ", hierarchy, StringComparison.Ordinal);
+        Assert.DoesNotContain("IComparable<T>", hierarchy, StringComparison.Ordinal);
+
+        string byDefinition = await _queries.FindImplementationsAsync("System.IComparable<T>");
+        string byBareName = await _queries.FindImplementationsAsync("System.IComparable");
+        string byConstruction = await _queries.FindImplementationsAsync(Constructed);
+
+        Assert.Contains("implementation(s) of [external] System.IComparable<T>", byDefinition, StringComparison.Ordinal);
+        Assert.Contains("[Class] Fixture.Lib.ExternalBases.OrderNumber —", byDefinition, StringComparison.Ordinal);
+        Assert.Equal(byDefinition, byBareName);
+        Assert.StartsWith($"1 implementation(s) of [external] {Constructed} (direct + derived):", byConstruction, StringComparison.Ordinal);
+        Assert.Contains("[Class] Fixture.Lib.ExternalBases.OrderNumber —", byConstruction, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -169,9 +190,9 @@ public sealed class ExternalBaseQueryTests : IClassFixture<AnalyzedFixtureGraphS
     [Fact]
     public async Task FindImplementations_OfAnUnknownName_StillSaysNotFound()
     {
-        string result = await _queries.FindImplementationsAsync("Vendor.Nowhere.IMissing");
+        string result = await _queries.FindImplementationsAsync("Acme.Nowhere.IMissing");
 
-        Assert.StartsWith("No symbol with FQN 'Vendor.Nowhere.IMissing'", result, StringComparison.Ordinal);
+        Assert.StartsWith("No symbol with FQN 'Acme.Nowhere.IMissing'", result, StringComparison.Ordinal);
     }
 }
 
@@ -203,6 +224,24 @@ public sealed class EdgeLocationAndExternalBaseAnalysisTests : IClassFixture<Ana
         var rejected = GraphAssert.Node(Graph, NodeKind.Class, "Fixture.Lib.ExternalBases.OrderRejectedException");
         Assert.DoesNotContain(Graph.ExternalBases, b => b.TypeId == rejected.Id);
         GraphAssert.Edge(Graph, rejected, exceptionBase, RelationshipKind.Inherits);
+    }
+
+    [Fact]
+    public void ExternalBases_KeepTheDefinitionAsTheKey_AndTheConstructedFormOnlyWhenItDiffers()
+    {
+        var behavior = GraphAssert.Node(Graph, NodeKind.Class, "Fixture.Lib.ExternalBases.OrderValidationBehavior<TRequest, TResponse>");
+        var progress = Assert.Single(Graph.ExternalBases, b => b.TypeId == behavior.Id);
+        Assert.Equal("System.IProgress<T>", progress.BaseFqn);
+        Assert.Equal("System.IProgress<TRequest>", progress.ConstructedFqn);
+
+        var number = GraphAssert.Node(Graph, NodeKind.Class, "Fixture.Lib.ExternalBases.OrderNumber");
+        var comparable = Assert.Single(Graph.ExternalBases, b => b.TypeId == number.Id);
+        Assert.Equal("System.IComparable<T>", comparable.BaseFqn);
+        Assert.Equal("System.IComparable<Fixture.Lib.ExternalBases.OrderNumber>", comparable.DisplayFqn);
+
+        // A non-generic base reads the same either way, so nothing extra is stored.
+        var exceptionBase = GraphAssert.Node(Graph, NodeKind.Class, "Fixture.Lib.ExternalBases.OrderExceptionBase");
+        Assert.All(Graph.ExternalBases.Where(b => b.TypeId == exceptionBase.Id), static b => Assert.Null(b.ConstructedFqn));
     }
 
     [Fact]
