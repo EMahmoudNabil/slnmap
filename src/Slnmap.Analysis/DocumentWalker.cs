@@ -174,18 +174,43 @@ internal sealed partial class DocumentWalker
 
         AddContainment(symbol, node);
 
+        // Inherits/Implements edges carry the base-list entry that writes them, so find_usages can
+        // print the line; a partial part that does not write the base adds the edge without one.
+        var written = WrittenBases(declaration, symbol);
+
         // SpecialType filters out object, ValueType, Enum, and Delegate base classes.
         if (symbol.BaseType is { SpecialType: SpecialType.None } baseType)
         {
-            AddTypeEdge(node, baseType, RelationshipKind.Inherits);
+            AddTypeEdge(node, baseType, RelationshipKind.Inherits, written);
         }
 
         foreach (var contract in symbol.Interfaces)
         {
-            AddTypeEdge(node, contract, RelationshipKind.Implements);
+            AddTypeEdge(node, contract, RelationshipKind.Implements, written);
         }
 
-        RecordExternalBases(declaration, symbol, node);
+        RecordExternalBases(symbol, node, written);
+    }
+
+    /// <summary>
+    /// This declaration's own base-list entries with the type each binds to (null when it does not
+    /// bind), in source order. Empty for an enum (its base list is the underlying integral type) and
+    /// for a declaration without a base list.
+    /// </summary>
+    private List<(BaseTypeSyntax Entry, INamedTypeSymbol? Type)> WrittenBases(SyntaxNode declaration, INamedTypeSymbol symbol)
+    {
+        var written = new List<(BaseTypeSyntax, INamedTypeSymbol?)>();
+        if (symbol.TypeKind == TypeKind.Enum || declaration is not BaseTypeDeclarationSyntax { BaseList: { } baseList })
+        {
+            return written;
+        }
+
+        foreach (var entry in baseList.Types)
+        {
+            written.Add((entry, _model.GetTypeInfo(entry.Type, _cancellationToken).Type as INamedTypeSymbol));
+        }
+
+        return written;
     }
 
     /// <summary>
@@ -196,16 +221,15 @@ internal sealed partial class DocumentWalker
     /// place it is written. An entry that does not bind is recorded as "unresolved:{as written}"
     /// rather than dropped; whether it is a class or an interface is then not claimed.
     /// </summary>
-    private void RecordExternalBases(SyntaxNode declaration, INamedTypeSymbol symbol, SymbolNode node)
+    private void RecordExternalBases(INamedTypeSymbol symbol, SymbolNode node, List<(BaseTypeSyntax Entry, INamedTypeSymbol? Type)> written)
     {
-        if (symbol.TypeKind == TypeKind.Enum || declaration is not BaseTypeDeclarationSyntax { BaseList: { } baseList })
+        if (symbol.TypeKind == TypeKind.Enum)
         {
             return;
         }
 
-        foreach (var entry in baseList.Types)
+        foreach (var (entry, type) in written)
         {
-            var type = _model.GetTypeInfo(entry.Type, _cancellationToken).Type as INamedTypeSymbol;
             string file = entry.SyntaxTree.FilePath;
             if (type is null || type.TypeKind == TypeKind.Error)
             {
@@ -241,12 +265,24 @@ internal sealed partial class DocumentWalker
         }
     }
 
-    private void AddTypeEdge(SymbolNode source, INamedTypeSymbol target, RelationshipKind kind)
+    private void AddTypeEdge(SymbolNode source, INamedTypeSymbol target, RelationshipKind kind, List<(BaseTypeSyntax Entry, INamedTypeSymbol? Type)> written)
     {
-        if (GetOrCreateNode(target) is { } targetNode)
+        if (GetOrCreateNode(target) is not { } targetNode)
         {
-            _edges.Add(new RelationshipEdge(source.Id, targetNode.Id, kind));
+            return;
         }
+
+        EdgeLocation? location = null;
+        foreach (var (entry, type) in written)
+        {
+            if (SymbolEqualityComparer.Default.Equals(type, target))
+            {
+                location = At(entry.Type);
+                break;
+            }
+        }
+
+        _edges.Add(new RelationshipEdge(source.Id, targetNode.Id, kind) { Location = location });
     }
 
     private void AddContainment(INamedTypeSymbol symbol, SymbolNode node)
@@ -601,13 +637,18 @@ internal sealed partial class DocumentWalker
 
         if (GetEnclosingMemberNode(creation) is { } source)
         {
-            _edges.Add(new RelationshipEdge(source.Id, target.Id, RelationshipKind.References) { Location = At(creation) });
+            // A target-typed new() does not write the type's name (schema v4).
+            _edges.Add(new RelationshipEdge(source.Id, target.Id, RelationshipKind.References)
+            {
+                Location = At(creation),
+                IsImplicit = creation is ImplicitObjectCreationExpressionSyntax,
+            });
         }
     }
 
     private void HandleNameReference(SimpleNameSyntax name)
     {
-        if (IsNonExpressionContext(name) || IsInvocationTarget(name))
+        if (IsNonExpressionContext(name) || IsInvocationTarget(name) || IsBaseListEntryType(name))
         {
             return;
         }
@@ -631,11 +672,32 @@ internal sealed partial class DocumentWalker
             return;
         }
 
+        // A field's (or field-style event's) declared type is a dependency OF THAT FIELD, as a
+        // property's type is of the property. GetEnclosingSymbol puts the type syntax of
+        // `private readonly OrderValidator _validator;` on the containing type, so the field had
+        // no edge to its type and nothing that reads the field could be traced back to it (a test
+        // using a validator assigned in the test-class constructor was invisible to
+        // find_tests_for_symbol). One declaration can declare several fields: each gets the edge.
+        if (FieldsDeclaredWithType(name) is { Count: > 0 } fields)
+        {
+            foreach (var field in fields.Where(f => f.Id != target.Id))
+            {
+                _edges.Add(new RelationshipEdge(field.Id, target.Id, RelationshipKind.References) { Location = At(name) });
+            }
+
+            return;
+        }
+
         if (GetEnclosingMemberNode(name) is { } source)
         {
             if (source.Id != target.Id)
             {
-                _edges.Add(new RelationshipEdge(source.Id, target.Id, RelationshipKind.References) { Location = At(name) });
+                // `var` binds to the inferred type but does not write its name (schema v4).
+                _edges.Add(new RelationshipEdge(source.Id, target.Id, RelationshipKind.References)
+                {
+                    Location = At(name),
+                    IsImplicit = name is IdentifierNameSyntax { IsVar: true } && symbol is INamedTypeSymbol { Name: not "var" },
+                });
             }
 
             return;
@@ -651,6 +713,44 @@ internal sealed partial class DocumentWalker
         {
             _edges.Add(new RelationshipEdge(_projectNodeId, target.Id, RelationshipKind.References) { Location = At(name) });
         }
+    }
+
+    /// <summary>
+    /// The field (or field-style event) nodes whose declared type <paramref name="name"/> is part
+    /// of — <c>OrderValidator</c> in <c>private OrderValidator _a, _b;</c>, or a type argument of
+    /// it — or an empty list when <paramref name="name"/> is anywhere else (an initializer, an
+    /// attribute, a member body). Purely syntactic until a match.
+    /// </summary>
+    private List<SymbolNode> FieldsDeclaredWithType(SimpleNameSyntax name)
+    {
+        for (SyntaxNode? ancestor = name.Parent; ancestor is not null; ancestor = ancestor.Parent)
+        {
+            if (ancestor is VariableDeclarationSyntax { Parent: BaseFieldDeclarationSyntax } declaration)
+            {
+                if (!declaration.Type.Span.Contains(name.Span))
+                {
+                    return [];
+                }
+
+                var fields = new List<SymbolNode>(declaration.Variables.Count);
+                foreach (var declarator in declaration.Variables)
+                {
+                    if (GetOrCreateNode(_model.GetDeclaredSymbol(declarator, _cancellationToken)) is { } field)
+                    {
+                        fields.Add(field);
+                    }
+                }
+
+                return fields;
+            }
+
+            if (ancestor is StatementSyntax or MemberDeclarationSyntax or AttributeListSyntax)
+            {
+                return [];
+            }
+        }
+
+        return [];
     }
 
     private static bool IsInsideAssemblyLevelAttribute(SyntaxNode name)
@@ -707,6 +807,23 @@ internal sealed partial class DocumentWalker
         };
     }
 
+    /// <summary>
+    /// The type a base-list entry names — <c>IRequestHandler</c> in
+    /// <c>: IRequestHandler&lt;PlaceOrderCommand, PlaceOrderResultDto&gt;</c> — is the declaring
+    /// type's Inherits/Implements edge, which carries the entry's location; it is not also a
+    /// References edge. The names nested inside it (its type arguments) are.
+    /// </summary>
+    private static bool IsBaseListEntryType(SimpleNameSyntax name)
+    {
+        SyntaxNode type = name;
+        while (type.Parent is QualifiedNameSyntax qualified && qualified.Right == type)
+        {
+            type = qualified;
+        }
+
+        return type.Parent is BaseTypeSyntax { Parent: BaseListSyntax } entry && entry.Type == type;
+    }
+
     private static bool IsInvocationTarget(SimpleNameSyntax name)
     {
         SyntaxNode expression = name;
@@ -741,6 +858,13 @@ internal sealed partial class DocumentWalker
     /// </remarks>
     private SymbolNode? GetEnclosingMemberNode(SyntaxNode syntax)
     {
+        if (DeclarationWhoseHeaderContains(syntax) is { } header)
+        {
+            return _model.GetDeclaredSymbol(header, _cancellationToken) is { } declaredType
+                ? GetOrCreateNode(declaredType)
+                : null;
+        }
+
         for (var ancestor = syntax.Parent; ancestor is not null; ancestor = ancestor.Parent)
         {
             if (ancestor is not (BaseMethodDeclarationSyntax or BasePropertyDeclarationSyntax))
@@ -808,6 +932,39 @@ internal sealed partial class DocumentWalker
     }
 
     /// <summary>
+    /// The type or delegate declaration whose HEADER holds <paramref name="syntax"/>: its base list,
+    /// a primary constructor's parameter list, its type-parameter constraints, or anywhere in a
+    /// delegate's signature. A reference written there belongs to that type, but
+    /// <see cref="SemanticModel.GetEnclosingSymbol"/> resolves such a position to what CONTAINS the
+    /// type — its namespace (the reference was dropped) or, for a nested type, the outer type (it
+    /// was pinned on the wrong one). Null anywhere else, including the arguments a primary
+    /// constructor passes to its base (<c>: OrderBase(clock)</c>): those are expressions, and keep
+    /// the semantic answer.
+    /// </summary>
+    private static SyntaxNode? DeclarationWhoseHeaderContains(SyntaxNode syntax)
+    {
+        for (var ancestor = syntax.Parent; ancestor is not null; ancestor = ancestor.Parent)
+        {
+            switch (ancestor)
+            {
+                case ArgumentListSyntax { Parent: PrimaryConstructorBaseTypeSyntax }:
+                    return null;
+                case DelegateDeclarationSyntax:
+                    return ancestor;
+                case TypeDeclarationSyntax type:
+                    bool inHeader = type.BaseList?.Span.Contains(syntax.Span) == true
+                        || type.ParameterList?.Span.Contains(syntax.Span) == true
+                        || type.ConstraintClauses.Any(clause => clause.Span.Contains(syntax.Span));
+                    return inHeader ? ancestor : null;
+                case MemberDeclarationSyntax:
+                    return null;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
     /// Returns the node for a symbol (creating and recording it on first sight), or null when
     /// the symbol is not source-declared or unmodeled. Member nodes also get a Contains edge
     /// from their containing type, so on-demand targets (e.g. constructors) stay connected.
@@ -866,11 +1023,35 @@ internal sealed partial class DocumentWalker
             return;
         }
 
+        // MapMethods: a method outside the modeled verb set is one route ASP.NET registers but the
+        // graph does not model — counted with a reason, as controllers' [HttpHead] is.
+        foreach (string outOfSet in extraction.OutOfSetVerbs)
+        {
+            string reason = $"'{outOfSet}' is outside the modeled verb set ({string.Join('/', EndpointFacts.ModeledVerbs)}) — {extraction.Template}";
+            Disclose(DisclosureKinds.UnresolvedEndpoint, reason, invocation);
+            _warnings.Add($"Unresolved endpoint registration at {Location(invocation)}: {reason} (counted, not guessed).");
+        }
+
+        // One node per verb (a MapMethods registration can carry several), all at this call site.
+        ExpressionSyntax? handlerExpression = extraction.HandlerExpression;
+        IMethodSymbol? handler = handlerExpression is not null
+            && ResolveSymbol(handlerExpression) is IMethodSymbol resolved
+            && resolved.MethodKind is not (MethodKind.AnonymousFunction or MethodKind.LocalFunction)
+                ? resolved
+                : null;
+        foreach (string verb in extraction.Verbs)
+        {
+            AddEndpointNode(invocation, verb, extraction.Template, handler);
+        }
+    }
+
+    private void AddEndpointNode(InvocationExpressionSyntax invocation, string verb, string template, IMethodSymbol? handler)
+    {
         var location = invocation.GetLocation();
         var node = SymbolNode.Create(
             NodeKind.Endpoint,
-            name: extraction.Template,
-            fqn: $"{extraction.Verb} {extraction.Template}",
+            name: template,
+            fqn: $"{verb} {template}",
             filePath: location.SourceTree?.FilePath,
             span: new SourceSpan(location.SourceSpan.Start, location.SourceSpan.End));
         _nodes.Add(node);
@@ -882,10 +1063,7 @@ internal sealed partial class DocumentWalker
             _edges.Add(new RelationshipEdge(registrar.Id, node.Id, RelationshipKind.Contains));
         }
 
-        if (extraction.HandlerExpression is { } handlerExpression
-            && ResolveSymbol(handlerExpression) is IMethodSymbol handler
-            && handler.MethodKind is not (MethodKind.AnonymousFunction or MethodKind.LocalFunction)
-            && GetOrCreateNode(handler) is { } handlerNode)
+        if (handler is not null && GetOrCreateNode(handler) is { } handlerNode)
         {
             _edges.Add(new RelationshipEdge(node.Id, handlerNode.Id, RelationshipKind.HandledBy));
         }

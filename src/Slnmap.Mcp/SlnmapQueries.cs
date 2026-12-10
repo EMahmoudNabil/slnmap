@@ -27,7 +27,12 @@ public sealed partial class SlnmapQueries
     private const int ProjectDependencyCap = 40;
 
     // HandledBy: an endpoint "uses" its handler, so find_usages(handler) surfaces its endpoints.
-    private static readonly RelationshipKind[] UsageKinds = [RelationshipKind.Calls, RelationshipKind.References, RelationshipKind.HandledBy, RelationshipKind.CallsEndpoint];
+    // Inherits/Implements: a type naming the symbol in its base list uses it there (tagged as such).
+    private static readonly RelationshipKind[] UsageKinds =
+    [
+        RelationshipKind.Calls, RelationshipKind.References, RelationshipKind.HandledBy, RelationshipKind.CallsEndpoint,
+        RelationshipKind.Inherits, RelationshipKind.Implements,
+    ];
 
     private readonly IGraphStore _store;
 
@@ -525,8 +530,12 @@ public sealed partial class SlnmapQueries
         // the line the containing member starts on. A direct usage's location wins over one
         // reached only through an implementation (matches are walked first, so directUsers is
         // complete by then); an edge without one (older graph, synthesized edge) leaves the
-        // member's own line as before.
-        var firstReference = new Dictionary<string, EdgeLocation>(StringComparer.Ordinal);
+        // member's own line as before. Schema v4: a reference that writes the name wins over one
+        // that does not (var, new()), and a user none of whose references writes it is marked.
+        var firstReference = new Dictionary<string, RelationshipEdge>(StringComparer.Ordinal);
+
+        // A type that derives from or implements the symbol directly: the row says so.
+        var baseOf = new Dictionary<string, RelationshipKind>(StringComparer.Ordinal);
         foreach (var target in matches.Concat(implementations))
         {
             bool isImplementation = !matches.Contains(target);
@@ -535,11 +544,16 @@ public sealed partial class SlnmapQueries
                 foreach (var edge in await _store.GetEdgesAsync(target.Id, EdgeDirection.Incoming, kind, cancellationToken).ConfigureAwait(false))
                 {
                     userIds.Add(edge.SourceId);
-                    if (edge.Location is { } location
-                        && (!isImplementation || !directUsers.Contains(edge.SourceId))
-                        && (!firstReference.TryGetValue(edge.SourceId, out var earlier) || location.CompareTo(earlier) < 0))
+                    if (!isImplementation && kind is RelationshipKind.Inherits or RelationshipKind.Implements)
                     {
-                        firstReference[edge.SourceId] = location;
+                        baseOf[edge.SourceId] = kind;
+                    }
+
+                    if (!isImplementation || !directUsers.Contains(edge.SourceId))
+                    {
+                        firstReference[edge.SourceId] = firstReference.TryGetValue(edge.SourceId, out var kept)
+                            ? RelationshipEdge.Merge(kept, edge)
+                            : edge;
                     }
 
                     if (!isImplementation)
@@ -601,23 +615,36 @@ public sealed partial class SlnmapQueries
             builder.AppendLine($"  offset {offset} is past the end: {ordered.Count} usage(s) in total; the last page starts at offset {lastPageStart}.");
         }
 
+        bool anyImplicit = false;
         foreach (var user in page)
         {
-            string location = firstReference.TryGetValue(user.Id, out var reference)
+            firstReference.TryGetValue(user.Id, out var first);
+            string location = first?.Location is { } reference
                 ? $"{reference.FilePath}:{lineResolver.LineOf(reference.FilePath, reference.SpanStart)}"
                 : user.FilePath is { } file
                     ? $"{file}:{lineResolver.LineOf(file, user.Span?.Start ?? 0)}"
                     : "(no source location)";
+            string implicitTag = first is { IsImplicit: true } ? " [implicit]" : string.Empty;
+            anyImplicit |= first is { IsImplicit: true };
             string via = !directUsers.Contains(user.Id) && viaImplementation.TryGetValue(user.Id, out var through)
                 ? $" via {string.Join(", ", through)}"
                 : string.Empty;
-            builder.AppendLine($"  [{user.Kind}] {user.Fqn} — {location}{via}");
+            string baseTag = baseOf.TryGetValue(user.Id, out var baseKind)
+                ? baseKind == RelationshipKind.Inherits ? " [inherits]" : " [implements]"
+                : string.Empty;
+            builder.AppendLine($"  [{user.Kind}] {user.Fqn} — {location}{implicitTag}{baseTag}{via}");
         }
 
         int remaining = ordered.Count - offset - page.Count;
         if (page.Count > 0 && remaining > 0)
         {
             builder.AppendLine($"  ...{remaining} more; pass offset={offset + page.Count} for the next page.");
+        }
+
+        // The legend follows the list and its paging footer, and only on a page that shows the tag.
+        if (anyImplicit)
+        {
+            builder.AppendLine("[implicit] = the member never writes the name (var, or a target-typed new()); the line is where it reaches the type.");
         }
 
         // The inferred section is about the symbol, not about one page of its usages: it comes once,

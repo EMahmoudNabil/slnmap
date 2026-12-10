@@ -39,8 +39,16 @@ internal static class SqliteSchema
     /// paths tolerate it: no edge locations (tools fall back to the member's line), no external
     /// bases, no mapping pairs (the mapping section says the graph predates them).
     /// </para>
+    /// <para>
+    /// v4: <c>edges.is_implicit</c> — 1 when no reference behind the edge writes the target's name
+    /// (<c>var</c>, a target-typed <c>new()</c>), so find_usages can mark the row; NULL otherwise,
+    /// so it costs nothing on the common edge. The same graph also gains the references written
+    /// in type headers (base lists, primary-constructor parameters, constraints) and base-list
+    /// locations on Inherits/Implements edges; a v3 graph has none of it, so the version forces
+    /// the rebuild. Read paths tolerate a v3 database: no edge is implicit.
+    /// </para>
     /// </remarks>
-    public const int Version = 3;
+    public const int Version = 4;
 
     /// <summary>
     /// Schema per the E3 plan. <c>nodes.kind</c> / <c>edges.kind</c> store the enum member
@@ -68,6 +76,7 @@ internal static class SqliteSchema
             kind       TEXT NOT NULL,
             file       TEXT NULL,
             span_start INTEGER NULL,
+            is_implicit INTEGER NULL,
             PRIMARY KEY (source_id, target_id, kind)
         ) WITHOUT ROWID;
 

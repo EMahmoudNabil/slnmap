@@ -9,6 +9,7 @@ public sealed partial class SlnmapQueries
 {
     private const int EndpointListCap = 100;
     private const int EndpointFindCap = 25;
+    private const int LiteralSiblingCap = 10;
     private static readonly string[] KnownVerbs = ["GET", "POST", "PUT", "DELETE", "PATCH"];
 
     /// <summary>
@@ -16,13 +17,20 @@ public sealed partial class SlnmapQueries
     /// optionally filtered by HTTP verb and/or route prefix. Appends the analysis's
     /// unresolved-registration count when non-zero, so coverage is never overstated.
     /// </summary>
-    public async Task<string> ListEndpointsAsync(string? verb, string? prefix, CancellationToken cancellationToken = default)
+    /// <param name="offset">
+    /// Where in the full (filtered) list this page starts — the same paging as find_usages:
+    /// <see cref="EndpointListCap"/> per call, the header carries the exact total and the output
+    /// names the offset of the next page. The list is ordered by template, then verb (unique per
+    /// endpoint), so pages never overlap or skip.
+    /// </param>
+    public async Task<string> ListEndpointsAsync(string? verb, string? prefix, int offset = 0, CancellationToken cancellationToken = default)
     {
         if (await NotAnalyzedAsync(cancellationToken).ConfigureAwait(false) is { } notReady)
         {
             return notReady;
         }
 
+        offset = Math.Max(offset, 0);
         string? verbFilter = null;
         if (!string.IsNullOrWhiteSpace(verb))
         {
@@ -63,12 +71,25 @@ public sealed partial class SlnmapQueries
                 + "The prefix is compared against the composed route template (e.g. '/api/sellers'); call list_endpoints without filters to see everything.";
         }
 
+        var page = filtered.Skip(offset).Take(EndpointListCap).ToList();
+        bool paged = offset > 0 || filtered.Count > EndpointListCap;
+        string pageNote = paged && page.Count > 0
+            ? $" (showing {offset + 1}-{offset + page.Count} of {filtered.Count})"
+            : string.Empty;
+
         var builder = new StringBuilder();
-        builder.AppendLine($"{filtered.Count} endpoint(s){filterNote}:");
-        await AppendEndpointLinesAsync(builder, filtered.Take(EndpointListCap).ToList(), cancellationToken).ConfigureAwait(false);
-        if (filtered.Count > EndpointListCap)
+        builder.AppendLine($"{filtered.Count} endpoint(s){filterNote}{pageNote}:");
+        if (page.Count == 0)
         {
-            builder.AppendLine($"  ...and {filtered.Count - EndpointListCap} more — filter by prefix or verb.");
+            int lastPageStart = (filtered.Count - 1) / EndpointListCap * EndpointListCap;
+            builder.AppendLine($"  offset {offset} is past the end: {filtered.Count} endpoint(s) in total; the last page starts at offset {lastPageStart}.");
+        }
+
+        await AppendEndpointLinesAsync(builder, page, cancellationToken).ConfigureAwait(false);
+        int remaining = filtered.Count - offset - page.Count;
+        if (page.Count > 0 && remaining > 0)
+        {
+            builder.AppendLine($"  ...{remaining} more; pass offset={offset + page.Count} for the next page, or filter by prefix or verb.");
         }
 
         await AppendUnresolvedNoteAsync(builder, cancellationToken).ConfigureAwait(false);
@@ -82,6 +103,13 @@ public sealed partial class SlnmapQueries
     /// constraints accept, so "status-options" never binds {orderId:int}; an optional {id?}
     /// segment may be absent, and a catch-all {*path} binds the rest of the path). Optionally
     /// narrowed by verb. A miss names the same-shaped endpoints a constraint ruled out.
+    /// A template query's holes follow the same rules in the other direction: a constrained hole
+    /// (<c>{assignmentId:int}</c>) binds only a literal its constraints accept (never
+    /// <c>user-options</c>). An unconstrained hole (<c>{p}</c>) does bind a literal — the routes
+    /// overlap — but when some match has a parameter wherever the query has a hole, the matches
+    /// whose literal segment fills a query hole are listed apart, labelled as literal sibling
+    /// routes: the template names the parameter route, and ASP.NET's precedence sends the literal
+    /// path to the literal route. With no such parameter match, the literal routes are the matches.
     /// </summary>
     public async Task<string> FindEndpointAsync(string route, string? verb, CancellationToken cancellationToken = default)
     {
@@ -118,9 +146,11 @@ public sealed partial class SlnmapQueries
         }
 
         string normalizedQuery = RouteTemplate.Normalize(route);
+        // A template query's own constraints: its {id:int} hole binds only a literal it accepts.
+        var queryConstraints = RouteConstraints.Parse(route);
         var matches = endpoints
             .Where(e => verbFilter is null || VerbOf(e).Equals(verbFilter, StringComparison.Ordinal))
-            .Where(e => RouteTemplate.Matches(RouteTemplate.Normalize(e.Name), normalizedQuery, RouteConstraints.Parse(e.Name)))
+            .Where(e => RouteTemplate.Matches(RouteTemplate.Normalize(e.Name), normalizedQuery, RouteConstraints.Parse(e.Name), queryConstraints))
             .OrderBy(e => e.Fqn, StringComparer.Ordinal)
             .ToList();
 
@@ -138,7 +168,7 @@ public sealed partial class SlnmapQueries
                     .Where(e => verbFilter is null || VerbOf(e).Equals(verbFilter, StringComparison.Ordinal))
                     .Where(e => tokenTolerance.TryGetValue(e.Id, out var segments)
                         && RouteTemplate.MatchesWithTokenTolerance(
-                            RouteTemplate.Normalize(e.Name), normalizedQuery, segments, RouteConstraints.Parse(e.Name)))
+                            RouteTemplate.Normalize(e.Name), normalizedQuery, segments, RouteConstraints.Parse(e.Name), queryConstraints))
                     .OrderBy(e => e.Fqn, StringComparer.Ordinal)
                     .ToList();
                 viaTokenTolerance = matches.Count > 0;
@@ -161,7 +191,7 @@ public sealed partial class SlnmapQueries
                 .ToList();
             if (constraintRejected.Count > 0)
             {
-                builder.AppendLine("Same route shape, but a route constraint rejects a segment of this path (e.g. :int cannot bind a non-number):");
+                builder.AppendLine("Same route shape, but a route constraint rejects a segment of this path (e.g. :int cannot bind a non-number) — the endpoint's, or the query's own:");
                 await AppendEndpointLinesAsync(builder, constraintRejected, cancellationToken).ConfigureAwait(false);
             }
 
@@ -180,15 +210,43 @@ public sealed partial class SlnmapQueries
             return builder.ToString().TrimEnd();
         }
 
+        // A template query names a parameter route: when some match has a parameter wherever the
+        // query has a hole, a match whose LITERAL segment fills a query hole is a sibling route
+        // (ASP.NET sends that literal path to the literal route first) — listed apart, labelled.
+        var literalSiblings = matches
+            .Where(e => RouteTemplate.QueryHoleBindsLiteral(RouteTemplate.Normalize(e.Name), normalizedQuery))
+            .ToList();
+        if (literalSiblings.Count == matches.Count)
+        {
+            literalSiblings = [];
+        }
+        else if (literalSiblings.Count > 0)
+        {
+            matches = matches.Except(literalSiblings).ToList();
+        }
+
+        string siblingNote = literalSiblings.Count > 0 ? $" (+{literalSiblings.Count} literal route(s) listed separately)" : string.Empty;
         builder.AppendLine(viaTokenTolerance
             ? $"{matches.Count} endpoint(s) match '{route}' via token-transformer-tolerant match (inferred: a registered "
                 + "RouteTokenTransformerConvention rewrites [controller]/[action] segments; only those segments were compared "
-                + "ignoring '-'/'_' — no literal match exists):"
-            : $"{matches.Count} endpoint(s) match '{route}':");
+                + $"ignoring '-'/'_' — no literal match exists){siblingNote}:"
+            : $"{matches.Count} endpoint(s) match '{route}'{siblingNote}:");
         await AppendEndpointLinesAsync(builder, matches.Take(EndpointFindCap).ToList(), cancellationToken, includeFrontendCallers: true).ConfigureAwait(false);
         if (matches.Count > EndpointFindCap)
         {
             builder.AppendLine($"  ...and {matches.Count - EndpointFindCap} more — give a more specific route or a verb.");
+        }
+
+        if (literalSiblings.Count > 0)
+        {
+            builder.AppendLine(
+                "Literal routes a {param} hole in the query also matches — different endpoints from the parameter route above; "
+                + "ASP.NET routes these literal paths to them first:");
+            await AppendEndpointLinesAsync(builder, literalSiblings.Take(LiteralSiblingCap).ToList(), cancellationToken).ConfigureAwait(false);
+            if (literalSiblings.Count > LiteralSiblingCap)
+            {
+                builder.AppendLine($"  ...and {literalSiblings.Count - LiteralSiblingCap} more — give a verb or a more specific route.");
+            }
         }
 
         await AppendRouteConventionNoteAsync(builder, cancellationToken).ConfigureAwait(false);

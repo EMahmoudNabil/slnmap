@@ -10,12 +10,19 @@ namespace Slnmap.Analysis;
 /// forwarder's own body — the registration lives at the forwarder's call sites). A non-null
 /// result with a null <see cref="Template"/> is a real registration whose route could not be
 /// resolved statically: the caller must count it, never guess it.
+/// <see cref="Verbs"/> holds one verb for MapGet/MapPost/...; a <c>MapMethods</c> registration
+/// carries every statically known method in the modeled verb set, and
+/// <see cref="OutOfSetVerbs"/> the ones outside it (HEAD, OPTIONS, ...), each of which the caller
+/// counts as a refusal of its own.
 /// </summary>
 internal sealed record EndpointExtraction(
-    string Verb,
+    IReadOnlyList<string> Verbs,
     string? Template,
     ExpressionSyntax? HandlerExpression,
-    string? UnresolvedReason);
+    string? UnresolvedReason)
+{
+    public IReadOnlyList<string> OutOfSetVerbs { get; init; } = [];
+}
 
 /// <summary>
 /// Pure semantic-model queries for ASP.NET Core Minimal API endpoint extraction (the endpoint-nodes
@@ -32,9 +39,18 @@ internal static class EndpointFacts
 {
     private const int MaxResolutionDepth = 8;
     private const int MaxReceiverHops = 16;
+    private const string MapMethodsName = "MapMethods";
 
     /// <summary>
-    /// Classifies an invocation already known to resolve to a method named Map{Get,Post,Put,Delete,Patch}.
+    /// The verbs an Endpoint node may carry — the same set controller extraction models
+    /// (<see cref="ControllerEndpointFacts"/>); a registration for any other method is counted
+    /// with a reason, never modeled.
+    /// </summary>
+    internal static readonly IReadOnlyList<string> ModeledVerbs = ["GET", "POST", "PUT", "DELETE", "PATCH"];
+
+    /// <summary>
+    /// Classifies an invocation already known to resolve to a method named Map{Get,Post,Put,Delete,Patch}
+    /// or the framework's MapMethods.
     /// <paramref name="method"/> must be the symbol exactly as GetSymbolInfo returned it (reduced for
     /// extension-syntax calls), so its parameter list aligns with the syntactic argument list.
     /// </summary>
@@ -44,6 +60,15 @@ internal static class EndpointFacts
         SemanticModel model,
         CancellationToken cancellationToken)
     {
+        if (method.Name == MapMethodsName)
+        {
+            // Only the framework's MapMethods: an in-source method of that name is not folded.
+            var mapMethods = (method.ReducedFrom ?? method).OriginalDefinition;
+            return IsFrameworkMapMethod(mapMethods)
+                ? ExtractFromFrameworkCall(invocation, method, mapMethods, model, cancellationToken)
+                : null;
+        }
+
         if (!IsVerbName(method.Name))
         {
             return null;
@@ -72,10 +97,11 @@ internal static class EndpointFacts
         SemanticModel model,
         CancellationToken cancellationToken)
     {
-        string verb = VerbOf(original.Name);
+        bool isMapMethods = original.Name == MapMethodsName;
+        IReadOnlyList<string> verbs = isMapMethods ? [] : [VerbOf(original.Name)];
         if (!TryFindPatternAndHandlerParameters(asResolved, out var patternParam, out var handlerParam))
         {
-            return new EndpointExtraction(verb, null, null,
+            return new EndpointExtraction(verbs, null, null,
                 $"unrecognized framework {original.Name} overload (no single string pattern + delegate handler parameter pair)");
         }
 
@@ -97,7 +123,7 @@ internal static class EndpointFacts
                 return null;
             }
 
-            return new EndpointExtraction(verb, null, null,
+            return new EndpointExtraction(verbs, null, null,
                 $"route pattern is a parameter of the enclosing method '{enclosingMethod.Name}' — registrations routed through this wrapper are not statically resolvable");
         }
 
@@ -106,16 +132,138 @@ internal static class EndpointFacts
             : patternExpr is null ? null : TryResolveRoutePattern(patternExpr, model, scope: null, MaxResolutionDepth, cancellationToken);
         if (pattern is null)
         {
-            return new EndpointExtraction(verb, null, handlerExpr,
+            return new EndpointExtraction(verbs, null, handlerExpr,
                 $"route pattern does not resolve to a compile-time string ({Describe(patternExpr)})");
+        }
+
+        IReadOnlyList<string> outOfSet = [];
+        if (isMapMethods)
+        {
+            var methodsExpr = FindHttpMethodsParameter(asResolved) is { } methodsParam
+                ? FindArgumentExpression(invocation, asResolved, methodsParam.Name, out _)
+                : null;
+            if (methodsExpr is null || TryResolveHttpMethods(methodsExpr, model, MaxResolutionDepth, cancellationToken) is not { } methods)
+            {
+                return new EndpointExtraction(verbs, null, handlerExpr,
+                    $"HTTP methods of {MapMethodsName} do not resolve to compile-time strings ({Describe(methodsExpr)})");
+            }
+
+            if (methods.Count == 0)
+            {
+                return new EndpointExtraction(verbs, null, handlerExpr,
+                    $"{MapMethodsName} with an empty HTTP method list accepts every method — outside the modeled verb set ({string.Join('/', ModeledVerbs)})");
+            }
+
+            verbs = methods.Where(m => ModeledVerbs.Contains(m, StringComparer.Ordinal)).ToList();
+            outOfSet = methods.Where(m => !ModeledVerbs.Contains(m, StringComparer.Ordinal)).ToList();
         }
 
         if (!TryResolveGroupPrefix(ReceiverOf(invocation, asResolved), model, scope: null, MaxReceiverHops, cancellationToken, out string? prefix, out string? prefixReason))
         {
-            return new EndpointExtraction(verb, null, handlerExpr, prefixReason);
+            return new EndpointExtraction(verbs, null, handlerExpr, prefixReason);
         }
 
-        return new EndpointExtraction(verb, ComposeTemplate(prefix!, pattern), handlerExpr, null);
+        return new EndpointExtraction(verbs, ComposeTemplate(prefix!, pattern), handlerExpr, null) { OutOfSetVerbs = outOfSet };
+    }
+
+    /// <summary>The MapMethods parameter that takes the HTTP methods: the unique <c>IEnumerable&lt;string&gt;</c> one.</summary>
+    private static IParameterSymbol? FindHttpMethodsParameter(IMethodSymbol method)
+    {
+        IParameterSymbol? found = null;
+        foreach (var parameter in method.Parameters)
+        {
+            if (parameter.Type is INamedTypeSymbol { Name: "IEnumerable", Arity: 1 } enumerable
+                && enumerable.ContainingNamespace?.ToDisplayString() == "System.Collections.Generic"
+                && enumerable.TypeArguments[0].SpecialType == SpecialType.System_String)
+            {
+                if (found is not null)
+                {
+                    return null;
+                }
+
+                found = parameter;
+            }
+        }
+
+        return found;
+    }
+
+    /// <summary>
+    /// Resolves MapMethods' HTTP method list to its upper-cased, de-duplicated methods (ASP.NET
+    /// compares them case-insensitively), or null when any part is not statically known.
+    /// Supported: an array creation (<c>new[] { ... }</c>, <c>new string[] { ... }</c>), a
+    /// collection expression without spreads (<c>[ ... ]</c>), and a single-initializer local
+    /// holding one; each element a compile-time string or one of the framework's
+    /// <c>HttpMethods.Get</c>-style fields (static readonly, so not compile-time constants — the
+    /// well-known members are special-cased, like <c>string.Empty</c> for patterns).
+    /// </summary>
+    private static List<string>? TryResolveHttpMethods(
+        ExpressionSyntax expression,
+        SemanticModel model,
+        int depth,
+        CancellationToken cancellationToken)
+    {
+        if (depth <= 0)
+        {
+            return null;
+        }
+
+        expression = Unwrap(expression);
+        IEnumerable<ExpressionSyntax>? elements = expression switch
+        {
+            ImplicitArrayCreationExpressionSyntax implicitArray => implicitArray.Initializer.Expressions,
+            ArrayCreationExpressionSyntax { Initializer: { } initializer } => initializer.Expressions,
+            CollectionExpressionSyntax collection when collection.Elements.All(static e => e is ExpressionElementSyntax) =>
+                collection.Elements.Cast<ExpressionElementSyntax>().Select(static e => e.Expression),
+            _ => null,
+        };
+
+        if (elements is null)
+        {
+            return model.GetSymbolInfo(expression, cancellationToken).Symbol is ILocalSymbol local
+                && local.DeclaringSyntaxReferences.Length == 1
+                && local.DeclaringSyntaxReferences[0].GetSyntax(cancellationToken) is VariableDeclaratorSyntax { Initializer.Value: { } initializer }
+                    ? TryResolveHttpMethods(initializer, model, depth - 1, cancellationToken)
+                    : null;
+        }
+
+        var methods = new List<string>();
+        foreach (var element in elements)
+        {
+            if (TryResolveHttpMethod(element, model, cancellationToken) is not { } method)
+            {
+                return null;
+            }
+
+            if (!methods.Contains(method, StringComparer.Ordinal))
+            {
+                methods.Add(method);
+            }
+        }
+
+        return methods;
+    }
+
+    private static string? TryResolveHttpMethod(ExpressionSyntax expression, SemanticModel model, CancellationToken cancellationToken)
+    {
+        expression = Unwrap(expression);
+        var constant = model.GetConstantValue(expression, cancellationToken);
+        if (constant.HasValue)
+        {
+            return constant.Value is string value && value.Length > 0 ? value.ToUpperInvariant() : null;
+        }
+
+        // Microsoft.AspNetCore.Http.HttpMethods.Get = "GET", ... — each field's value is its name upper-cased.
+        return model.GetSymbolInfo(expression, cancellationToken).Symbol is IFieldSymbol
+            {
+                IsStatic: true,
+                Type.SpecialType: SpecialType.System_String,
+                ContainingType: { Name: "HttpMethods" } containing,
+            } field
+            && !SymbolFacts.IsInSource(field)
+            && containing.ContainingNamespace?.ToDisplayString() == "Microsoft.AspNetCore.Http"
+                ? field.Name.ToUpperInvariant()
+                : null;
     }
 
     private static EndpointExtraction? ExtractFromInSourceCall(
@@ -129,7 +277,7 @@ internal static class EndpointFacts
         {
             // In-source but declared in another project: this compilation cannot inspect the body,
             // so the forwarder cannot be verified. Declared, not guessed.
-            return new EndpointExtraction(VerbOf(original.Name), null, null,
+            return new EndpointExtraction([VerbOf(original.Name)], null, null,
                 $"'{original.Name}' is declared in another project — its body cannot be verified as a single-hop forwarder from this compilation");
         }
 
@@ -141,7 +289,7 @@ internal static class EndpointFacts
             return null;
         }
 
-        string verb = VerbOf(shape.FrameworkMethod.Name);
+        IReadOnlyList<string> verb = [VerbOf(shape.FrameworkMethod.Name)];
         var patternExpr = FindArgumentExpression(invocation, asResolved, shape.PatternParameter.Name, out bool patternOmitted);
         var handlerExpr = FindArgumentExpression(invocation, asResolved, shape.HandlerParameter.Name, out _);
 

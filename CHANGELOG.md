@@ -2,6 +2,94 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
+## 0.18.0
+
+**Graph schema v3 → v4** (`edges.is_implicit`): the next `analyze` rebuilds the graph once; until
+then `link` and `analyze-ts` refuse a v3 graph, and a server pointed at a v3 graph keeps working
+without the new data (no `[implicit]` marks, no base-list, primary-constructor or field-type usages,
+no `MapMethods` endpoints).
+
+### Fixed
+
+- **`MapMethods` registrations are extracted.** `group.MapMethods("files/{fileId:int}/preview",
+  new[] { HttpMethods.Get, HttpMethods.Head }, Preview)` was skipped, so the route was missing from
+  `list_endpoints`, `find_endpoint` and the linker. Each method in the modeled verb set
+  (GET/POST/PUT/DELETE/PATCH) now becomes its own endpoint with the same handler, location and
+  group prefix as `MapGet`. The methods may be string literals (any case), constants or
+  `HttpMethods.*` fields, in an array, a collection expression or a local. A method outside the set
+  (HEAD, OPTIONS, …) is counted as unresolved with that reason, as `[HttpHead]` on a controller is;
+  so is a method list that is not known at compile time.
+- **`find_endpoint` with a template applies the query's own constraints.**
+  `/api/assignments/{assignmentId:int}` also returned `/api/assignments/user-options`: the query's
+  `:int` hole bound any literal. It now binds only a literal the constraint accepts (`42` matches,
+  `user-options` does not); a hole against a hole matches as before, and concrete paths are
+  unchanged.
+- **`find_endpoint` with an unconstrained hole lists literal siblings apart.** For
+  `/api/orders/{id}`, when some endpoint has a parameter wherever the query has one, those are the
+  matches; an endpoint whose literal segment fills a query hole (`/api/orders/status-options`) is
+  listed after them under a label — it is a different route, and ASP.NET sends that literal path
+  to it first. The header counts both (`3 endpoint(s) match '/api/orders/{id}' (+1 literal route(s)
+  listed separately)`). When no endpoint has a parameter there, the literal routes are the matches,
+  as before.
+- **`find_tests_for_symbol` lists tests only.** A result is a method marked `[Fact]`/`[Theory]`
+  (xUnit), `[Test]`/`[TestCase]`/`[TestCaseSource]` (NUnit) or `[TestMethod]`/`[DataTestMethod]`
+  (MSTest) — or an attribute named like them (`[SkippableFact]`, `[UITestMethod]`), unresolved
+  ones included — in a project of any name. Helpers (`ListAsync(...)`) and test-class constructors
+  were listed as tests; they now appear only as the path a test takes (`— via
+  OrderServiceTests.ArrangeAsync() → OrderServiceTests.AssignAsync(int, string)`). A graph that
+  records no test attribute falls back to the old rule (every member of a project whose name
+  contains "Test") and says so.
+- **`find_tests_for_symbol` is nearest first, with the exact total and paging.** Results are
+  ordered by hops, then name, each with its hop count (`[1 hop]`, `[3 hops]`), after a count per
+  distance. Over 60, the header said "70 test member(s)" and the cap kept the first 60 by project
+  and name — a test calling the symbol directly could be dropped while tests three calls away
+  were shown. It now pages 60 at a time with an `offset` parameter, like `find_usages`.
+- **`find_tests_for_symbol` on a type finds tests that use it through a field.** A test class
+  holding `private readonly PlaceOrderValidator _validator;` (assigned in the constructor) and
+  calling `_validator.TestValidateAsync(...)` in its tests returned only the constructor. The
+  analyzer attributed a field's declared type to the containing class, not to the field, so
+  nothing reading the field reached the type; it is now an edge from the field (from each field,
+  for `private A _a, _b;`). `find_usages` and `get_dependencies` on a type list such a field as the
+  user instead of its class. The walk also starts from the type's members, so a test that only
+  calls a member reaches the type (`— via OrderBook.Place(string)`), in one query for all of them.
+- **`find_implementations` pages.** It stopped at "100+ implementation(s) … refine" with no way to
+  see the rest (an external interface can have hundreds of implementers). It now states the exact
+  total and takes an `offset`, 100 per page, for solution and external types alike.
+- **`find_usages` sees references in base lists.** A type argument of a base —
+  `PlaceOrderResultDto` in `record PlaceOrderCommand(...) : IRequest<PlaceOrderResultDto>`, `Order` in
+  `class OrderConfiguration : IEntityTypeConfiguration<Order>`, also nested
+  (`IComparer<IReadOnlyList<Order>>`) and inside a framework base — is now a usage by the deriving
+  type, at the base-list line. So is a type-parameter constraint (`where TRequest : IRequest<TResponse>`)
+  and a delegate's signature. The analyzer used to drop them: the position has no enclosing member,
+  and Roslyn answers with what contains the type. `impact_analysis` reaches these types too.
+- **`find_usages` lists a direct base.** `class AppDbContext : DbContext, IAppDbContext` is a usage of
+  `IAppDbContext` (tagged `[implements]`) and of `DbContext` (`[inherits]`), at the base-list line.
+  Inherits/Implements edges now carry that location. With `includeImplementations` such a type is
+  still counted as an implementation, not as a usage. `find_implementations` and
+  `get_type_hierarchy` are unchanged.
+- **`find_usages` sees primary-constructor parameters.** `class OrderExport(IAppDbContext context,
+  IClock clock)`, a record's positional parameters and a nested type's primary constructor are usages
+  by that type, at the parameter's line. A nested type's parameter used to be pinned on the outer
+  type, and a top-level one was dropped.
+
+### Added
+
+- **Paging for `list_endpoints`.** An `offset` parameter, like `find_usages` and `find_symbol`:
+  endpoint 101 onwards was unreachable without a narrower filter. The header gives the exact total
+  and `showing 101-200 of 230`; the footer names the offset of the next page.
+- **`find_usages` marks implicit usages.** A member that reaches a type only through `var` (a local,
+  a `foreach` variable, an element read from a collection) or a target-typed `new()` is still listed,
+  tagged `[implicit]`, with a legend line: the name is not written on the line shown. When the member
+  also writes the name, that line is printed instead and the row is not tagged. Stored per edge
+  (`edges.is_implicit`).
+
+### Changed
+
+- `IGraphStore`: new `TraverseAsync` overload taking several start ids (one recursive walk, each
+  node at its shortest depth from any start). Code outside this repository implementing the
+  interface needs updating.
+
+
 ## 0.17.0
 
 Fixes and requests from running the tools on a large real codebase. **Graph schema v2 → v3**: the

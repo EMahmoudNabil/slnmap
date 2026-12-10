@@ -8,16 +8,26 @@ public sealed partial class SlnmapQueries
 {
     private const int ImplementationsCap = 100;
 
+    public Task<string> FindImplementationsAsync(string fqn, CancellationToken cancellationToken = default) =>
+        FindImplementationsAsync(fqn, offset: 0, cancellationToken);
+
     /// <summary>
     /// Lists the concrete types that implement an interface / derive from a base type, or the members
     /// that implement/override a given interface or virtual member. Transitive over Implements+Inherits.
     /// </summary>
-    public async Task<string> FindImplementationsAsync(string fqn, CancellationToken cancellationToken = default)
+    /// <param name="offset">
+    /// Where in the full list this page starts — <see cref="ImplementationsCap"/> per call, ordered
+    /// by project, then FQN, then id; the header carries the exact total and the output names the
+    /// offset of the next page, so implementer 101 onwards is reachable instead of "100+ … refine".
+    /// </param>
+    public async Task<string> FindImplementationsAsync(string fqn, int offset, CancellationToken cancellationToken = default)
     {
         if (await NotAnalyzedAsync(cancellationToken).ConfigureAwait(false) is { } notReady)
         {
             return notReady;
         }
+
+        offset = Math.Max(offset, 0);
 
         var matches = await _store.GetNodesByFqnAsync(fqn, cancellationToken).ConfigureAwait(false);
         if (matches.Count == 0)
@@ -28,7 +38,7 @@ public sealed partial class SlnmapQueries
                 ? []
                 : await _store.FindExternalBaseUsesAsync(fqn, cancellationToken).ConfigureAwait(false);
             return externalUses.Count > 0
-                ? await ExternalImplementationsAsync(fqn, externalUses, cancellationToken).ConfigureAwait(false)
+                ? await ExternalImplementationsAsync(fqn, externalUses, offset, cancellationToken).ConfigureAwait(false)
                 : await NotFoundAsync(fqn, cancellationToken).ConfigureAwait(false);
         }
 
@@ -60,12 +70,9 @@ public sealed partial class SlnmapQueries
             return $"0 implementations of {label}: {reason}.";
         }
 
-        bool capped = results.Count > ImplementationsCap;
         var builder = new StringBuilder();
-        builder.AppendLine(capped
-            ? $"{ImplementationsCap}+ implementation(s) of {label} (direct + derived, showing first {ImplementationsCap} — refine):"
-            : $"{results.Count} implementation(s) of {label} (direct + derived):");
-        await AppendProjectGroupedAsync(builder, results.Values.ToList(), ImplementationsCap, cancellationToken).ConfigureAwait(false);
+        builder.AppendLine($"{results.Count} implementation(s) of {label} (direct + derived){PageNote(offset, results.Count, ImplementationsCap)}:");
+        await AppendProjectGroupedPageAsync(builder, results.Values, offset, ImplementationsCap, "implementation(s)", cancellationToken).ConfigureAwait(false);
 
         if (matches.Count > 1)
         {
@@ -83,7 +90,7 @@ public sealed partial class SlnmapQueries
     /// header names the definition (<c>IComparable&lt;T&gt;</c>), or the constructed form when that
     /// is what <paramref name="fqn"/> asked for (<c>IComparable&lt;Order&gt;</c>).
     /// </summary>
-    private async Task<string> ExternalImplementationsAsync(string fqn, IReadOnlyList<ExternalBase> uses, CancellationToken cancellationToken)
+    private async Task<string> ExternalImplementationsAsync(string fqn, IReadOnlyList<ExternalBase> uses, int offset, CancellationToken cancellationToken)
     {
         string asked = fqn.Replace(" ", string.Empty, StringComparison.Ordinal);
         var results = new Dictionary<string, SymbolNode>(StringComparer.Ordinal);
@@ -106,13 +113,10 @@ public sealed partial class SlnmapQueries
             .OrderBy(static n => n, StringComparer.Ordinal)
             .ToList();
         string label = names.Count == 1 ? names[0] : $"{names.Count} external types ({string.Join(", ", names)})";
-        bool capped = results.Count > ImplementationsCap;
         var builder = new StringBuilder();
-        builder.AppendLine(capped
-            ? $"{ImplementationsCap}+ implementation(s) of [external] {label} (direct + derived, showing first {ImplementationsCap} — refine):"
-            : $"{results.Count} implementation(s) of [external] {label} (direct + derived):");
+        builder.AppendLine($"{results.Count} implementation(s) of [external] {label} (direct + derived){PageNote(offset, results.Count, ImplementationsCap)}:");
         builder.AppendLine("[external] = declared outside the solution; listed are the source types that name it in their base list, and the types deriving from those.");
-        await AppendProjectGroupedAsync(builder, results.Values.ToList(), ImplementationsCap, cancellationToken).ConfigureAwait(false);
+        await AppendProjectGroupedPageAsync(builder, results.Values, offset, ImplementationsCap, "implementation(s)", cancellationToken).ConfigureAwait(false);
         return builder.ToString().TrimEnd();
     }
 

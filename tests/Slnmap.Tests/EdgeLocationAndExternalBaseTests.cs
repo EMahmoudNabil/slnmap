@@ -47,10 +47,11 @@ public sealed class FindUsagesLineTests : IClassFixture<AnalyzedFixtureGraphStor
         string file = FixtureFile("UsageLines.cs");
         string result = await _queries.FindUsagesAsync("Fixture.Lib.UsageLines.IOrderTotals");
 
-        // The field's type is a reference from the class; it used to print the class's line.
+        // The field's type is a reference from the field (it was from the class until the
+        // find_tests_for_symbol fix, S-028); it used to print the class's line.
         Assert.EndsWith(
             $"UsageLines.cs:{LineOf(file, "private readonly IOrderTotals _totals;")}",
-            UsageLine(result, "Fixture.Lib.UsageLines.OrderSummaryHandler"),
+            UsageLine(result, "Fixture.Lib.UsageLines.OrderSummaryHandler._totals"),
             StringComparison.Ordinal);
 
         // A constructor parameter used to print the constructor's first line.
@@ -68,7 +69,7 @@ public sealed class FindUsagesLineTests : IClassFixture<AnalyzedFixtureGraphStor
 
         Assert.EndsWith(
             $"UsageLinesLedgerPart.cs:{LineOf(part, "IOrderTotals? _ledgerTotals")}",
-            UsageLine(result, "Fixture.Lib.UsageLines.OrderLedger"),
+            UsageLine(result, "Fixture.Lib.UsageLines.OrderLedger._ledgerTotals"),
             StringComparison.Ordinal);
     }
 
@@ -245,12 +246,14 @@ public sealed class EdgeLocationAndExternalBaseAnalysisTests : IClassFixture<Ana
     }
 
     [Fact]
-    public void CallAndReferenceEdges_CarryALocation_StructuralEdgesDoNot()
+    public void CallReferenceAndBaseListEdges_CarryALocation_ContainmentDoesNot()
     {
-        Assert.All(Graph.Edges.Where(e => e.Kind is RelationshipKind.Contains or RelationshipKind.Inherits or RelationshipKind.Implements),
-            e => Assert.Null(e.Location));
+        Assert.All(Graph.Edges.Where(e => e.Kind is RelationshipKind.Contains), e => Assert.Null(e.Location));
         Assert.All(Graph.Edges.Where(e => e.Kind is RelationshipKind.Calls), e => Assert.NotNull(e.Location));
         Assert.All(Graph.Edges.Where(e => e.Kind is RelationshipKind.References), e => Assert.NotNull(e.Location));
+
+        // Inherits/Implements carry the base-list entry that writes them (find_usages prints it).
+        Assert.All(Graph.Edges.Where(e => e.Kind is RelationshipKind.Inherits or RelationshipKind.Implements), e => Assert.NotNull(e.Location));
     }
 }
 
@@ -290,7 +293,8 @@ public sealed class EdgeLocationIncrementalTests : IDisposable
         var incremental = await analyzer.AnalyzeAsync(solutionPath, cold);
 
         Assert.True(incremental.Stats.DocumentsSkipped > 0, "expected an incremental run, not a full rebuild");
-        var ledger = GraphAssert.Node(incremental.Graph, NodeKind.Class, "Fixture.Lib.UsageLines.OrderLedger");
+        // The field's declared type is the field's reference (S-028; it was the class's before).
+        var ledger = GraphAssert.Node(incremental.Graph, NodeKind.Field, "Fixture.Lib.UsageLines.OrderLedger._ledgerTotals");
         var totals = GraphAssert.Node(incremental.Graph, NodeKind.Interface, "Fixture.Lib.UsageLines.IOrderTotals");
         var edge = Assert.Single(incremental.Graph.OutgoingEdges(ledger.Id, RelationshipKind.References), e => e.TargetId == totals.Id);
         int expected = File.ReadAllText(part).IndexOf("IOrderTotals? _ledgerTotals", StringComparison.Ordinal);
