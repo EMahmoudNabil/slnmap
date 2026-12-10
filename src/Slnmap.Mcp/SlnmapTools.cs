@@ -262,7 +262,8 @@ public static class SlnmapTools
         "concrete path (\"/api/sellers/42\"), matched with the framework's own semantics: " +
         "case-insensitive, {param}/{param:constraint} holes bind concrete segments the constraint " +
         "accepts (\"/api/sellers/current\" does not bind {id:int}), an optional {id?} segment may be " +
-        "absent, a catch-all {*path} binds the rest of the path. Returns each " +
+        "absent, a catch-all {*path} binds the rest of the path, and a complex segment such as " +
+        "{name}.{ext} binds its parts. Returns each " +
         "match with its handler method and registration file:line, plus (after `slnmap link` has " +
         "run) a \"Called from the frontend by:\" line naming its frontend callers; a miss suggests " +
         "near matches. Use impact_analysis on the handler to see an endpoint's blast radius, " +
