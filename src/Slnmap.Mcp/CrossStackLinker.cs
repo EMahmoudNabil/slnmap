@@ -162,17 +162,19 @@ public static class CrossStackLinker
 
         // v0.14.2: each endpoint's verb and normalized template are computed once here, not once
         // per call site per candidate skeleton (a regex Normalize for every call-site/endpoint pair).
+        // So are its inline route constraints: a call site's literal segment never links
+        // to a parameter whose constraint rejects it ('status-options' never binds {orderId:int}).
         var endpoints = graph.Nodes
             .Where(n => n.Kind == NodeKind.Endpoint)
-            .Select(n => new PreparedEndpoint(n, VerbOf(n.Fqn), RouteTemplate.Normalize(n.Name)))
+            .Select(n => new PreparedEndpoint(n, VerbOf(n.Fqn), RouteTemplate.Normalize(n.Name), RouteConstraints.Parse(n.Name)))
             .ToList();
         return callSites
             .Select(callSite => LinkOne(callSite, endpoints, basePathPrefix, tokenTolerance))
             .ToList();
     }
 
-    /// <summary>An endpoint with its verb and normalized route template precomputed.</summary>
-    private sealed record PreparedEndpoint(SymbolNode Node, string Verb, string Template);
+    /// <summary>An endpoint with its verb, normalized route template and inline route constraints (null: none) precomputed.</summary>
+    private sealed record PreparedEndpoint(SymbolNode Node, string Verb, string Template, RouteConstraints? Constraints);
 
     /// <summary>The framework convention whose registration turns token tolerance on.</summary>
     public const string RouteTokenTransformerConvention = "Microsoft.AspNetCore.Mvc.ApplicationModels.RouteTokenTransformerConvention";
@@ -286,7 +288,7 @@ public static class CrossStackLinker
         }
 
         string rest = template["{*}".Length..];
-        if (!RouteTemplate.Normalize(rest).Split('/').Any(static s => s != "{x}"))
+        if (!RouteTemplate.Normalize(rest).Split('/').Any(static s => !RouteTemplate.IsHole(s)))
         {
             return false;
         }
@@ -310,6 +312,10 @@ public static class CrossStackLinker
 
         var rawMatches = MatchSameVerb(endpoints, verb, rawSkeleton);
         var prefixedMatches = singleCandidate ? rawMatches : MatchSameVerb(endpoints, verb, prefixedSkeleton);
+        if (!singleCandidate)
+        {
+            (rawMatches, prefixedMatches) = YieldCatchAllOnly(rawMatches, prefixedMatches);
+        }
 
         if (!singleCandidate && rawMatches.Count > 0 && prefixedMatches.Count > 0)
         {
@@ -390,6 +396,7 @@ public static class CrossStackLinker
         var strippedMatches = strippedSkeleton is not null
             ? MatchSameVerb(endpoints, verb, strippedSkeleton)
             : [];
+        (asAuthoredMatches, strippedMatches) = YieldCatchAllOnly(asAuthoredMatches, strippedMatches);
 
         if (strippedSkeleton is not null && asAuthoredMatches.Count > 0 && strippedMatches.Count > 0)
         {
@@ -488,6 +495,7 @@ public static class CrossStackLinker
 
         var first = MatchSameVerbTolerant(endpoints, verb, firstSkeleton, tokenTolerance);
         var second = secondSkeleton is null ? [] : MatchSameVerbTolerant(endpoints, verb, secondSkeleton, tokenTolerance);
+        (first, second) = YieldCatchAllOnly(first, second);
         if (first.Count > 0 && second.Count > 0)
         {
             var combined = first.Concat(second)
@@ -527,21 +535,21 @@ public static class CrossStackLinker
         endpoints
             .Where(e => e.Verb == verb
                 && tokenTolerance.TryGetValue(e.Node.Id, out var segments)
-                && RouteTemplate.MatchesWithTokenTolerance(e.Template, skeleton, segments))
+                && RouteTemplate.MatchesWithTokenTolerance(e.Template, skeleton, segments, e.Constraints))
             .Select(e => e.Node)
             .OrderBy(e => e.Id, StringComparer.Ordinal)
             .ToList();
 
     private static List<SymbolNode> MatchSameVerb(IReadOnlyList<PreparedEndpoint> endpoints, string verb, string skeleton) =>
         endpoints
-            .Where(e => e.Verb == verb && RouteTemplate.Matches(e.Template, skeleton))
+            .Where(e => e.Verb == verb && RouteTemplate.Matches(e.Template, skeleton, e.Constraints))
             .Select(e => e.Node)
             .OrderBy(e => e.Id, StringComparer.Ordinal)
             .ToList();
 
     private static List<SymbolNode> MatchAnyVerb(IReadOnlyList<PreparedEndpoint> endpoints, string skeleton) =>
         endpoints
-            .Where(e => RouteTemplate.Matches(e.Template, skeleton))
+            .Where(e => RouteTemplate.Matches(e.Template, skeleton, e.Constraints))
             .Select(e => e.Node)
             .OrderBy(e => e.Id, StringComparer.Ordinal)
             .ToList();
@@ -565,18 +573,39 @@ public static class CrossStackLinker
     /// applied. If the call site's own segment there is itself a hole, no concrete value is
     /// known and precedence has nothing to compare against — this deliberately returns null
     /// (the caller falls through to a set edge), the same outcome as true fan-out. This is NOT a
-    /// general ASP.NET route-precedence engine (no catch-all/custom-constraint ranking) — the
-    /// measured real data never needed one (investigation §Q6).
+    /// general ASP.NET route-precedence engine (a custom or unknown constraint is never ranked on,
+    /// nor is a catch-all's constraint) — the measured real data never needed one (investigation §Q6).
+    ///
+    /// Candidates are compared by what binds each of the call's segments: a literal ranks before a
+    /// complex segment or a constrained parameter, those before an unconstrained parameter, and a
+    /// parameter before a catch-all (<c>{*path}</c>), as in ASP.NET's own route precedence
+    /// (<see cref="PrecedenceRank"/>) — so <c>/api/orders/{orderId:int}</c> wins over
+    /// <c>/api/orders/{slug}</c> for <c>/api/orders/42</c>, and <c>/api/files/{id}</c> and <c>/api/files/readme</c> both win over
+    /// <c>/api/files/{*path}</c> for <c>/api/files/readme</c>. Past the call's last segment, a
+    /// template that ends there ranks before one with an optional segment left out
+    /// (<c>/api/orders</c> beats <c>/api/orders/{id?}</c> for <c>/api/orders</c>) — the call's
+    /// path ending there is as concrete as a literal.
     /// </summary>
     private static SymbolNode? TryResolveByLiteralPrecedence(string callSkeleton, IReadOnlyList<SymbolNode> candidates)
     {
         string[] callSegments = callSkeleton.Split('/');
         var withSegments = candidates
-            .Select(c => (Node: c, Segments: RouteTemplate.Normalize(c.Name).Split('/')))
+            .Select(c =>
+            {
+                string[] bindings = RouteTemplate.SegmentBindings(RouteTemplate.Normalize(c.Name), callSegments.Length);
+                var constraints = RouteConstraints.Parse(c.Name);
+                string[] ranked = bindings
+                    .Select((binding, i) => binding + PrecedenceRank(binding, i, callSegments, constraints))
+                    .ToArray();
+                return (Node: c, Segments: ranked);
+            })
             .ToList();
+        int width = withSegments.Max(c => c.Segments.Length);
 
-        var diffPositions = Enumerable.Range(0, callSegments.Length)
-            .Where(i => withSegments.Select(c => c.Segments[i]).Distinct().Count() > 1)
+        // A position differs when what binds there differs — or only its rank does
+        // ({orderId:int} and {slug} share the skeleton token {x}).
+        var diffPositions = Enumerable.Range(0, width)
+            .Where(i => withSegments.Select(c => BindingAt(c.Segments, i)).Distinct().Count() > 1)
             .ToList();
         if (diffPositions.Count == 0)
         {
@@ -586,22 +615,75 @@ public static class CrossStackLinker
             return null;
         }
 
-        bool callIsLiteralAtEveryDiff = diffPositions.All(i => callSegments[i] != "{x}");
+        bool callIsLiteralAtEveryDiff = diffPositions.All(i => i >= callSegments.Length || !RouteTemplate.IsHole(callSegments[i]));
         if (!callIsLiteralAtEveryDiff)
         {
             return null;
         }
 
-        // Score each candidate 0 (literal) / 1 (hole) at each differing position; the candidate
-        // with the lexicographically smallest score wins IF it is the unique minimum.
+        // Score each candidate at each differing position; the candidate with the
+        // lexicographically smallest score wins IF it is the unique minimum.
         var scored = withSegments
-            .Select(c => (c.Node, ScoreKey: string.Concat(diffPositions.Select(i => c.Segments[i] == "{x}" ? '1' : '0'))))
+            .Select(c => (c.Node, ScoreKey: string.Concat(diffPositions.Select(i => RankAt(c.Segments, i)))))
             .OrderBy(c => c.ScoreKey, StringComparer.Ordinal)
             .ToList();
 
         var winners = scored.Where(c => c.ScoreKey == scored[0].ScoreKey).ToList();
         return winners.Count == 1 ? winners[0].Node : null;
     }
+
+    /// <summary>What binds path position <paramref name="i"/> in a candidate, rank last; empty past the template's end.</summary>
+    private static string BindingAt(string[] rankedBindings, int i) => i < rankedBindings.Length ? rankedBindings[i] : string.Empty;
+
+    /// <summary>The rank of what binds path position <paramref name="i"/>; past the template's end it ranks as a literal.</summary>
+    private static char RankAt(string[] rankedBindings, int i) => i < rankedBindings.Length ? rankedBindings[i][^1] : '0';
+
+    /// <summary>
+    /// ASP.NET Core's inbound route precedence for what binds the call's segment at
+    /// <paramref name="i"/> — lower wins: 0 a literal (or a position past the call's end, where
+    /// the template's own segment is left out), 1 a complex segment (<c>{name}.{ext}</c>) or a
+    /// parameter whose constraints were all checked against the call's value
+    /// (<c>{orderId:int}</c>), 2 any other parameter (an unknown or custom constraint might reject
+    /// the value at runtime, so it is not ranked on), 3 a catch-all.
+    /// </summary>
+    private static char PrecedenceRank(string binding, int i, string[] callSegments, RouteConstraints? constraints)
+    {
+        string? value = i < callSegments.Length ? callSegments[i] : null;
+        return binding switch
+        {
+            RouteTemplate.CatchAllToken => '3',
+            RouteTemplate.ParameterToken or RouteTemplate.OptionalToken =>
+                value is not null && constraints is not null && constraints.IsVerifiedConstrained(i, value) ? '1' : '2',
+            _ => value is not null && constraints is not null && constraints.ComplexSegmentAccepts(i, value) ? '1' : '0',
+        };
+    }
+
+    /// <summary>
+    /// When BOTH of a call site's candidate paths (as-is and with the base path applied or
+    /// stripped) match, a candidate whose every match is a catch-all route (<c>{*path}</c>) yields
+    /// to the other: a catch-all is the least specific route there is (a root <c>/{*slug}</c>
+    /// matches every path), so it must not make an otherwise clean link prefix-ambiguous — the
+    /// same "literal or parameter beats catch-all" rule <see cref="TryResolveByLiteralPrecedence"/>
+    /// applies within one candidate. Both catch-all-only, or neither, stays as it was.
+    /// </summary>
+    private static (List<SymbolNode> First, List<SymbolNode> Second) YieldCatchAllOnly(List<SymbolNode> first, List<SymbolNode> second)
+    {
+        if (first.Count == 0 || second.Count == 0)
+        {
+            return (first, second);
+        }
+
+        bool firstCatchAllOnly = first.All(IsCatchAllRoute);
+        bool secondCatchAllOnly = second.All(IsCatchAllRoute);
+        return (firstCatchAllOnly, secondCatchAllOnly) switch
+        {
+            (true, false) => ([], second),
+            (false, true) => (first, []),
+            _ => (first, second),
+        };
+    }
+
+    private static bool IsCatchAllRoute(SymbolNode endpoint) => RouteTemplate.EndsWithCatchAll(RouteTemplate.Normalize(endpoint.Name));
 
     /// <summary>The verb is the FQN's first token — "GET /api/sellers" -> "GET" (matches SlnmapQueries.Endpoints.cs's own convention).</summary>
     private static string VerbOf(string fqn) => fqn[..fqn.IndexOf(' ', StringComparison.Ordinal)];

@@ -328,6 +328,72 @@ public sealed class LinkCommandTests
         }
     }
 
+    [Fact]
+    public async Task Link_UpdatesTheGraphInPlace_ReplacingOnlyCallsEndpointEdges()
+    {
+        // link used to load the whole graph and rewrite the whole database through a
+        // full-size temp copy to change a few CallsEndpoint edges. A rebuilt file would lose the
+        // user_version marker set below; an in-place update keeps it.
+        string workDir = Path.Combine(Path.GetTempPath(), $"slnmap-link-inplace-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workDir);
+        string db = Path.Combine(workDir, "inplace.db");
+        try
+        {
+            var orders = SymbolNode.Create(NodeKind.Endpoint, "/api/orders", "GET /api/orders", "Endpoints.cs", new SourceSpan(0, 1));
+            var customers = SymbolNode.Create(NodeKind.Endpoint, "/api/customers", "GET /api/customers", "Endpoints.cs", new SourceSpan(2, 3));
+            var callSite = SymbolNode.Create(NodeKind.FrontendCallSite, "/orders", "GET src/x.ts:1:1", "x.ts", new SourceSpan(0, 1));
+            var handler = SymbolNode.Create(NodeKind.Class, "OrdersHandler", "Shop.OrdersHandler", "OrdersHandler.cs", new SourceSpan(0, 1));
+            var graph = new CodeGraph();
+            foreach (var node in new[] { orders, customers, callSite, handler })
+            {
+                graph.AddNode(node);
+            }
+
+            var handledBy = new RelationshipEdge(orders.Id, handler.Id, RelationshipKind.HandledBy);
+            graph.AddEdge(handledBy);
+            graph.AddEdge(new RelationshipEdge(callSite.Id, customers.Id, RelationshipKind.CallsEndpoint)); // stale
+            await using (var store = new SqliteGraphStore(db))
+            {
+                await store.SaveAsync(
+                    graph,
+                    [new FileRecord("OrdersHandler.cs", "h1")],
+                    new Dictionary<string, string>(StringComparer.Ordinal) { [MetaKeys.SolutionPath] = "Shop.sln" });
+            }
+
+            await PragmaAsync(db, "PRAGMA user_version = 7;");
+
+            var link = RunCli(workDir, "link", "--db", db);
+            Assert.True(link.ExitCode == 0, $"link failed: {link.Stdout}\n{link.Stderr}");
+            Assert.Contains("Linked:    1/1", link.Stdout, StringComparison.Ordinal);
+            Assert.Contains("Elapsed:", link.Stdout, StringComparison.Ordinal);
+
+            Assert.Equal(7, await PragmaAsync(db, "PRAGMA user_version;"));
+            Assert.False(File.Exists(db + ".tmp"));
+
+            await using var after = new SqliteGraphStore(db);
+            var loaded = await after.LoadGraphAsync();
+            Assert.True(loaded.Edges.ToHashSet().SetEquals([handledBy, new RelationshipEdge(callSite.Id, orders.Id, RelationshipKind.CallsEndpoint)]));
+            Assert.Equal(4, loaded.NodeCount);
+            var meta = await after.GetMetaAsync();
+            Assert.Equal("Shop.sln", meta[MetaKeys.SolutionPath]);
+            Assert.True(meta.ContainsKey(MetaKeys.LinkerLastRun));
+            Assert.Equal("h1", (await after.GetFileHashesAsync())["OrdersHandler.cs"]);
+        }
+        finally
+        {
+            TryDeleteDirectory(workDir);
+        }
+    }
+
+    private static async Task<long> PragmaAsync(string db, string sql)
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={db};Pooling=False");
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = sql;
+        return await command.ExecuteScalarAsync() is long value ? value : 0;
+    }
+
     private static void AssertNoStackTrace(string stdout, string stderr)
     {
         string combined = $"{stdout}\n{stderr}";

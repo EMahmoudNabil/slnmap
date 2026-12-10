@@ -106,8 +106,10 @@ public sealed class McpToolBudgetTests : IDisposable
         string dependencies = await queries.GetDependenciesAsync("Big.Hub.Process()", "incoming", 1);
         Assert.Contains("more; pass offset=50", dependencies, StringComparison.Ordinal); // > 50 direct edges → paged (v0.16.0)
         string find = await queries.FindSymbolAsync("M", null);
-        Assert.Contains("20+ matches", find, StringComparison.Ordinal);       // cap engaged, disclosed honestly
-        Assert.Contains("showing first 20", find, StringComparison.Ordinal);
+        Assert.Contains($"{Callers} match(es) for 'M' (showing 1-20 of {Callers}):", find, StringComparison.Ordinal); // paged, exact total
+        Assert.Contains("more; pass offset=20", find, StringComparison.Ordinal);
+        string usages = await queries.FindUsagesAsync("Big.Hub.Process()");
+        Assert.Contains("more; pass offset=50", usages, StringComparison.Ordinal); // > 50 usages → paged
         string endpoints = await queries.ListEndpointsAsync(null, null);
         Assert.Contains("more", endpoints, StringComparison.Ordinal);          // > 100 endpoints → truncated
         string routes = await queries.FindEndpointAsync("/api/big/{id}", null);

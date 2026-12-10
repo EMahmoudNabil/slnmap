@@ -26,7 +26,7 @@ public sealed partial class SlnmapQueries
         {
             return ToolFailure.InvalidParameter(
                 "direction",
-                ["fqn", "direction", "depth"],
+                ToolParameters.Of(nameof(SlnmapTools.GetTypeHierarchy)),
                 "direction must be 'up' (base types), 'down' (derived types), or 'both'.");
         }
 
@@ -42,6 +42,7 @@ public sealed partial class SlnmapQueries
         builder.AppendLine($"Type hierarchy: {node.Kind} {node.Fqn} ({dir}, depth<={maxDepth})");
 
         int emitted = 0;
+        var legend = new ExternalLegend();
         if (dir is "up" or "both")
         {
             if (dir == "both")
@@ -50,14 +51,14 @@ public sealed partial class SlnmapQueries
             }
 
             builder.AppendLine(node.Name);
-            emitted += await AppendSubtreeAsync(builder, node.Id, EdgeDirection.Outgoing, 1, maxDepth, new HashSet<string>(StringComparer.Ordinal) { node.Id }, emitted, cancellationToken).ConfigureAwait(false);
+            emitted += await AppendSubtreeAsync(builder, node.Id, EdgeDirection.Outgoing, 1, maxDepth, new HashSet<string>(StringComparer.Ordinal) { node.Id }, emitted, legend, cancellationToken).ConfigureAwait(false);
             if (emitted == 0 && dir == "up")
             {
                 // member_flags="external-base" (set at analysis time, see SymbolFacts.MemberFlagsOf)
                 // means this type DOES derive from or implement something — just not a first-party
-                // type the graph has a node for (MediatR's IPipelineBehavior<T>, EF's DbContext,
-                // ASP.NET's ControllerBase, ...). An empty hierarchy must not read as "no base type
-                // at all" in that case.
+                // type the graph has a node for. Since schema v3 those are listed as [external]
+                // lines; a graph built before v3 has the flag but not the list, and an empty
+                // hierarchy must still not read as "no base type at all" there.
                 builder.AppendLine(node.MemberFlags is "external-base"
                     ? "  (no first-party base types or interfaces — this type derives from or implements at least one external/framework type not modeled in the graph; check the source)"
                     : "  (no base types or interfaces)");
@@ -73,7 +74,7 @@ public sealed partial class SlnmapQueries
 
             int before = emitted;
             builder.AppendLine(node.Name);
-            emitted += await AppendSubtreeAsync(builder, node.Id, EdgeDirection.Incoming, 1, maxDepth, new HashSet<string>(StringComparer.Ordinal) { node.Id }, emitted, cancellationToken).ConfigureAwait(false);
+            emitted += await AppendSubtreeAsync(builder, node.Id, EdgeDirection.Incoming, 1, maxDepth, new HashSet<string>(StringComparer.Ordinal) { node.Id }, emitted, legend, cancellationToken).ConfigureAwait(false);
             if (emitted == before && dir == "down")
             {
                 builder.AppendLine("  (no derived types or implementers)");
@@ -85,7 +86,69 @@ public sealed partial class SlnmapQueries
             builder.AppendLine($"  ...capped at {HierarchyNodeCap} nodes — narrow the depth or direction.");
         }
 
+        if (legend.External)
+        {
+            builder.AppendLine("[external] = declared outside the solution (a package or the framework); only that it is a direct base is known, not its own bases.");
+        }
+
+        if (legend.Unresolved)
+        {
+            builder.AppendLine("[unresolved] = a base-list entry that does not bind, so whether it is a class or an interface is unknown (is the project restored?).");
+        }
+
         return builder.ToString().TrimEnd();
+    }
+
+    /// <summary>Which marker lines a hierarchy printed, so the legend explains only those.</summary>
+    private sealed class ExternalLegend
+    {
+        public bool External { get; set; }
+
+        public bool Unresolved { get; set; }
+    }
+
+    /// <summary>
+    /// Appends the external base class and interfaces <paramref name="nodeId"/>'s base list names
+    /// (schema v3) as leaf lines at <paramref name="indent"/>: base class first, then interfaces,
+    /// each as the type uses it (<c>IComparable&lt;Order&gt;</c>, not the definition
+    /// <c>IComparable&lt;T&gt;</c>). A partial type naming the same base in two parts shows it
+    /// once; two constructions of one generic are two lines.
+    /// </summary>
+    private async Task<int> AppendExternalBasesAsync(
+        StringBuilder builder,
+        string nodeId,
+        string indent,
+        int emitted,
+        ExternalLegend legend,
+        CancellationToken cancellationToken)
+    {
+        var externals = (await _store.GetExternalBasesAsync(nodeId, cancellationToken).ConfigureAwait(false))
+            .DistinctBy(static b => b.DisplayFqn, StringComparer.Ordinal)
+            .OrderBy(static b => b.Kind == ExternalBaseKinds.BaseClass ? 0 : 1)
+            .ThenBy(static b => b.DisplayFqn, StringComparer.Ordinal);
+        foreach (var external in externals)
+        {
+            if (emitted >= HierarchyNodeCap)
+            {
+                break;
+            }
+
+            if (external.Kind == ExternalBaseKinds.Unresolved)
+            {
+                legend.Unresolved = true;
+                builder.AppendLine($"{indent}[unresolved] {external.BaseFqn[ExternalBaseKinds.UnresolvedPrefix.Length..]}");
+            }
+            else
+            {
+                legend.External = true;
+                string from = external.BaseAssembly is { } assembly ? $" — from {assembly}" : string.Empty;
+                builder.AppendLine($"{indent}[external] {external.DisplayFqn}{from}");
+            }
+
+            emitted++;
+        }
+
+        return emitted;
     }
 
     private async Task<int> AppendSubtreeAsync(
@@ -96,6 +159,7 @@ public sealed partial class SlnmapQueries
         int maxDepth,
         HashSet<string> visited,
         int emitted,
+        ExternalLegend legend,
         CancellationToken cancellationToken)
     {
         if (depth > maxDepth || emitted >= HierarchyNodeCap)
@@ -130,8 +194,14 @@ public sealed partial class SlnmapQueries
 
             if (!alreadySeen)
             {
-                emitted = await AppendSubtreeAsync(builder, neighbor.Id, direction, depth + 1, maxDepth, visited, emitted, cancellationToken).ConfigureAwait(false);
+                emitted = await AppendSubtreeAsync(builder, neighbor.Id, direction, depth + 1, maxDepth, visited, emitted, legend, cancellationToken).ConfigureAwait(false);
             }
+        }
+
+        // Up only: an external base is a leaf (nothing in the graph derives from it "down").
+        if (direction == EdgeDirection.Outgoing)
+        {
+            emitted = await AppendExternalBasesAsync(builder, nodeId, indent, emitted, legend, cancellationToken).ConfigureAwait(false);
         }
 
         return emitted;

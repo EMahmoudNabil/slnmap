@@ -31,7 +31,7 @@ public sealed partial class SlnmapQueries
             {
                 return ToolFailure.InvalidParameter(
                     "verb",
-                    ["verb", "prefix"],
+                    ToolParameters.Of(nameof(SlnmapTools.ListEndpoints)),
                     $"Unknown verb '{verb}'. Valid verbs: {string.Join(", ", KnownVerbs)}.");
             }
         }
@@ -42,10 +42,10 @@ public sealed partial class SlnmapQueries
             return await NoEndpointsMessageAsync(cancellationToken).ConfigureAwait(false);
         }
 
+        string? normalizedPrefix = string.IsNullOrWhiteSpace(prefix) ? null : RouteTemplate.Normalize(prefix);
         var filtered = endpoints
             .Where(e => verbFilter is null || VerbOf(e).Equals(verbFilter, StringComparison.Ordinal))
-            .Where(e => prefix is null || string.IsNullOrWhiteSpace(prefix)
-                || RouteTemplate.Normalize(e.Name).StartsWith(RouteTemplate.Normalize(prefix), StringComparison.Ordinal))
+            .Where(e => normalizedPrefix is null || RouteTemplate.StartsWithPrefix(RouteTemplate.Normalize(e.Name), normalizedPrefix))
             .OrderBy(e => e.Name, StringComparer.Ordinal)
             .ThenBy(e => VerbOf(e), StringComparer.Ordinal)
             .ToList();
@@ -78,7 +78,10 @@ public sealed partial class SlnmapQueries
     /// <summary>
     /// Finds endpoints whose route template matches <paramref name="route"/> — exact, or by the
     /// framework's own matching semantics (case-insensitive; a {param} hole binds a concrete
-    /// segment, in either direction). Optionally narrowed by verb.
+    /// segment, in either direction — but only a segment the parameter's inline route
+    /// constraints accept, so "status-options" never binds {orderId:int}; an optional {id?}
+    /// segment may be absent, and a catch-all {*path} binds the rest of the path). Optionally
+    /// narrowed by verb. A miss names the same-shaped endpoints a constraint ruled out.
     /// </summary>
     public async Task<string> FindEndpointAsync(string route, string? verb, CancellationToken cancellationToken = default)
     {
@@ -91,7 +94,7 @@ public sealed partial class SlnmapQueries
         {
             return ToolFailure.MissingParameter(
                 "route",
-                ["route", "verb"],
+                ToolParameters.Of(nameof(SlnmapTools.FindEndpoint)),
                 "Provide a route in 'route', e.g. {\"route\": \"/api/sellers/{id}\"} — a concrete path like \"/api/sellers/42\" also matches its template.");
         }
 
@@ -103,7 +106,7 @@ public sealed partial class SlnmapQueries
             {
                 return ToolFailure.InvalidParameter(
                     "verb",
-                    ["route", "verb"],
+                    ToolParameters.Of(nameof(SlnmapTools.FindEndpoint)),
                     $"Unknown verb '{verb}'. Valid verbs: {string.Join(", ", KnownVerbs)}.");
             }
         }
@@ -117,7 +120,7 @@ public sealed partial class SlnmapQueries
         string normalizedQuery = RouteTemplate.Normalize(route);
         var matches = endpoints
             .Where(e => verbFilter is null || VerbOf(e).Equals(verbFilter, StringComparison.Ordinal))
-            .Where(e => RouteTemplate.Matches(RouteTemplate.Normalize(e.Name), normalizedQuery))
+            .Where(e => RouteTemplate.Matches(RouteTemplate.Normalize(e.Name), normalizedQuery, RouteConstraints.Parse(e.Name)))
             .OrderBy(e => e.Fqn, StringComparer.Ordinal)
             .ToList();
 
@@ -134,7 +137,8 @@ public sealed partial class SlnmapQueries
                 matches = endpoints
                     .Where(e => verbFilter is null || VerbOf(e).Equals(verbFilter, StringComparison.Ordinal))
                     .Where(e => tokenTolerance.TryGetValue(e.Id, out var segments)
-                        && RouteTemplate.MatchesWithTokenTolerance(RouteTemplate.Normalize(e.Name), normalizedQuery, segments))
+                        && RouteTemplate.MatchesWithTokenTolerance(
+                            RouteTemplate.Normalize(e.Name), normalizedQuery, segments, RouteConstraints.Parse(e.Name)))
                     .OrderBy(e => e.Fqn, StringComparer.Ordinal)
                     .ToList();
                 viaTokenTolerance = matches.Count > 0;
@@ -145,8 +149,23 @@ public sealed partial class SlnmapQueries
         if (matches.Count == 0)
         {
             string verbNote = verbFilter is null ? string.Empty : $" with verb {verbFilter}";
-            builder.AppendLine($"No endpoint matches '{route}'{verbNote} (compared case-insensitively, {{param}} holes match concrete segments).");
-            var near = NearMisses(endpoints, normalizedQuery);
+            builder.AppendLine($"No endpoint matches '{route}'{verbNote} (compared case-insensitively, {{param}} holes match concrete segments their route constraints accept).");
+
+            // An endpoint whose shape matches but whose constraint rejects a segment
+            // (":int" cannot bind "status-options") is named, so the miss is not a mystery.
+            var constraintRejected = endpoints
+                .Where(e => verbFilter is null || VerbOf(e).Equals(verbFilter, StringComparison.Ordinal))
+                .Where(e => RouteTemplate.Matches(RouteTemplate.Normalize(e.Name), normalizedQuery))
+                .OrderBy(e => e.Fqn, StringComparer.Ordinal)
+                .Take(SuggestionCap)
+                .ToList();
+            if (constraintRejected.Count > 0)
+            {
+                builder.AppendLine("Same route shape, but a route constraint rejects a segment of this path (e.g. :int cannot bind a non-number):");
+                await AppendEndpointLinesAsync(builder, constraintRejected, cancellationToken).ConfigureAwait(false);
+            }
+
+            var near = NearMisses(endpoints, normalizedQuery).Except(constraintRejected).ToList();
             if (near.Count > 0)
             {
                 builder.AppendLine("Did you mean:");
@@ -373,7 +392,7 @@ public sealed partial class SlnmapQueries
     /// <summary>Closest templates by shared trailing segment, so a near-miss query gets pointed somewhere real.</summary>
     private static List<SymbolNode> NearMisses(IReadOnlyList<SymbolNode> endpoints, string normalizedQuery)
     {
-        string lastSegment = normalizedQuery.Split('/').LastOrDefault(s => s.Length > 0 && s != "{x}") ?? string.Empty;
+        string lastSegment = normalizedQuery.Split('/').LastOrDefault(s => s.Length > 0 && !RouteTemplate.IsHole(s)) ?? string.Empty;
         if (lastSegment.Length == 0)
         {
             return [];

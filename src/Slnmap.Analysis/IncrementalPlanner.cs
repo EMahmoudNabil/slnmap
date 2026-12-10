@@ -122,12 +122,18 @@ internal static class IncrementalPlanner
         // re-links correctly. If the target symbol was genuinely removed (not just regenerated),
         // the edge becomes dangling and is swept up by RoslynSolutionAnalyzer's post-merge
         // dangling-edge prune, not by gating eviction on the target here.
+        //
+        // A kept edge's location can sit in ANOTHER file than its source node's (a partial type's
+        // other part): when that file is re-walked, the old offset is dropped, never carried —
+        // the re-walk supplies a fresh one if the reference is still there.
         foreach (var edge in graph.Edges)
         {
             bool sourceKept = fileOfNode.GetValueOrDefault(edge.SourceId) is not { } sourceFile || !evicted.Contains(sourceFile);
             if (sourceKept)
             {
-                baseline.AddEdge(edge);
+                baseline.AddEdge(edge.Location is { } location && evicted.Contains(location.FilePath)
+                    ? edge with { Location = null }
+                    : edge);
             }
         }
 

@@ -72,6 +72,56 @@ public sealed record AttributeUsage(
     int SpanStart) : IFileOwnedFact;
 
 /// <summary>
+/// A direct base class or interface of a source type that lives outside the solution — a package
+/// or the framework (schema v3). It cannot be an Inherits/Implements edge: there is no node to
+/// point at. Recorded from each declaration's own base list, so a partial type contributes what
+/// each of its parts writes. Only the direct base is known: the external type's own bases are not.
+/// </summary>
+/// <param name="TypeId">Node id of the source type whose base list names the external type.</param>
+/// <param name="BaseFqn">The external type's FQN as declared (its original definition, e.g. <c>Acme.Pipeline.IStep&lt;TIn, TOut&gt;</c>) — the lookup key, shared by every constructed use of the type — or <c>"unresolved:{name as written}"</c> when it does not bind.</param>
+/// <param name="BaseNamespace">Namespace of the external type ("" for the global namespace or an unresolved type).</param>
+/// <param name="BaseAssembly">Name of the assembly the external type is defined in; null when unresolved.</param>
+/// <param name="Kind">One of <see cref="ExternalBaseKinds"/>.</param>
+/// <param name="SpanStart">Character offset of the base-list entry.</param>
+public sealed record ExternalBase(
+    string TypeId,
+    string BaseFqn,
+    string BaseNamespace,
+    string? BaseAssembly,
+    string Kind,
+    string FilePath,
+    int SpanStart) : IFileOwnedFact
+{
+    /// <summary>
+    /// The base as this type's base list uses it — the constructed generic, e.g.
+    /// <c>System.IComparable&lt;Demo.Order&gt;</c> where <see cref="BaseFqn"/> is
+    /// <c>System.IComparable&lt;T&gt;</c>. Null when it reads the same as <see cref="BaseFqn"/> (a
+    /// non-generic base, one written with the definition's own type-parameter names, or an
+    /// unresolved entry).
+    /// </summary>
+    public string? ConstructedFqn { get; init; }
+
+    /// <summary>What a tool shows for this base: <see cref="ConstructedFqn"/> when there is one, else <see cref="BaseFqn"/>.</summary>
+    public string DisplayFqn => ConstructedFqn ?? BaseFqn;
+}
+
+/// <summary>The recognized <see cref="ExternalBase.Kind"/> values.</summary>
+public static class ExternalBaseKinds
+{
+    /// <summary>The external type is the declaring type's base class.</summary>
+    public const string BaseClass = "base-class";
+
+    /// <summary>The external type is an interface the declaring type implements (or, on an interface, extends).</summary>
+    public const string Interface = "interface";
+
+    /// <summary>The base-list entry does not bind (usually: the project wasn't restored), so whether it is a class or an interface is not known.</summary>
+    public const string Unresolved = "unresolved";
+
+    /// <summary>Prefix of <see cref="ExternalBase.BaseFqn"/> for an entry that does not bind.</summary>
+    public const string UnresolvedPrefix = "unresolved:";
+}
+
+/// <summary>
 /// Something analysis could not model, recorded where it was found so the disclosure survives
 /// incremental re-analysis (v0.14.0). Before this, disclosure counters were summed over only the
 /// documents a run re-walked and written over the stored totals, so any incremental run — every

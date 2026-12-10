@@ -177,6 +177,11 @@ internal static class SolutionAnalysisEngine
 
         foreach (var result in results)
         {
+            foreach (var pair in result.MappingPairs)
+            {
+                graph.AddMappingPair(pair);
+            }
+
             foreach (var node in result.Nodes)
             {
                 graph.AddNode(node);
@@ -200,6 +205,11 @@ internal static class SolutionAnalysisEngine
             foreach (var usage in result.AttributeUsages)
             {
                 graph.AddAttributeUsage(usage);
+            }
+
+            foreach (var externalBase in result.ExternalBases)
+            {
+                graph.AddExternalBase(externalBase);
             }
 
             foreach (var disclosure in result.Disclosures)

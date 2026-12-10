@@ -16,15 +16,21 @@ namespace Slnmap.Mcp;
 internal sealed class ShapedFailureTool : DelegatingMcpServerTool
 {
     private readonly IGraphStore? _store;
+    private readonly GitHeadCache? _heads;
 
     /// <param name="store">
     /// The graph store, used to prefix every successful answer with the not-restored warning when
-    /// the graph has one (v0.14.0). Null skips the note.
+    /// the graph has one (v0.14.0). Null skips the notes.
     /// </param>
-    public ShapedFailureTool(McpServerTool innerTool, IGraphStore? store = null)
+    /// <param name="heads">
+    /// The server-wide HEAD cache behind the stale-graph warning, prefixed when the
+    /// repository's HEAD has moved off the commit the graph was built from. Null skips that note.
+    /// </param>
+    public ShapedFailureTool(McpServerTool innerTool, IGraphStore? store = null, GitHeadCache? heads = null)
         : base(innerTool)
     {
         _store = store;
+        _heads = heads;
     }
 
     public override async ValueTask<CallToolResult> InvokeAsync(
@@ -39,7 +45,7 @@ internal sealed class ShapedFailureTool : DelegatingMcpServerTool
         try
         {
             var result = await base.InvokeAsync(request, cancellationToken).ConfigureAwait(false);
-            return await WithNotRestoredNoteAsync(result, cancellationToken).ConfigureAwait(false);
+            return await WithNotesAsync(result, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -58,11 +64,11 @@ internal sealed class ShapedFailureTool : DelegatingMcpServerTool
     }
 
     /// <summary>
-    /// Prefixes the not-restored warning to a successful prose answer. Failure payloads are left
-    /// untouched (they must stay machine-parseable), and a failure to read the note never fails the
-    /// call — the answer is still returned.
+    /// Prefixes the stale-graph and not-restored warnings to a successful prose answer. Failure
+    /// payloads are left untouched (they must stay machine-parseable), and a failure to read a note
+    /// never fails the call — the answer is still returned.
     /// </summary>
-    private async Task<CallToolResult> WithNotRestoredNoteAsync(CallToolResult result, CancellationToken cancellationToken)
+    private async Task<CallToolResult> WithNotesAsync(CallToolResult result, CancellationToken cancellationToken)
     {
         if (_store is null
             || result.IsError == true
@@ -72,23 +78,39 @@ internal sealed class ShapedFailureTool : DelegatingMcpServerTool
             return result;
         }
 
-        string? note;
-        try
+        var queries = new SlnmapQueries(_store);
+        var notes = new List<string>(2);
+        if (_heads is not null
+            && await ReadNoteAsync("stale-graph", () => queries.StaleGraphNoteAsync(_heads, cancellationToken)).ConfigureAwait(false) is { } stale)
         {
-            note = await new SlnmapQueries(_store).NotRestoredNoteAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception e) when (e is not OperationCanceledException)
-        {
-            Console.Error.WriteLine($"[slnmap] could not read the not-restored note: {e.Message}");
-            return result;
+            notes.Add(stale);
         }
 
-        if (note is not null)
+        if (await ReadNoteAsync("not-restored", () => queries.NotRestoredNoteAsync(cancellationToken)).ConfigureAwait(false) is { } notRestored)
         {
-            first.Text = note + Environment.NewLine + Environment.NewLine + first.Text;
+            notes.Add(notRestored);
+        }
+
+        if (notes.Count > 0)
+        {
+            first.Text = string.Join(Environment.NewLine, notes) + Environment.NewLine + Environment.NewLine + first.Text;
         }
 
         return result;
+    }
+
+    /// <summary>A note that can't be read is skipped (and reported on stderr), never a failed call.</summary>
+    private static async Task<string?> ReadNoteAsync(string name, Func<Task<string?>> read)
+    {
+        try
+        {
+            return await read().ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            Console.Error.WriteLine($"[slnmap] could not read the {name} note: {e.Message}");
+            return null;
+        }
     }
 
     private static CallToolResult Failure(string payload) => new()

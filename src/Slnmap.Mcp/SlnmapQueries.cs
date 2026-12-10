@@ -13,10 +13,10 @@ public sealed partial class SlnmapQueries
 {
     private const int FindLimit = 20;
     // A kind filter already narrows the result set at the source (see FindSymbolAsync) — unlike an
-    // unfiltered substring search, it can't blow up to thousands of matches, so it earns a higher
-    // cap before "refine your query" kicks in. Fixes the common "20+ matches, showing first 20" on
-    // e.g. find_symbol(query: "MyApp.Application.", kind: "Namespace") on a solution with more than
-    // 20 real namespaces under that prefix.
+    // unfiltered substring search, it can't blow up to thousands of matches, so it earns a bigger
+    // page. Fixes the common "20+ matches, showing first 20" on e.g.
+    // find_symbol(query: "MyApp.Application.", kind: "Namespace") on a solution with more than 20
+    // real namespaces under that prefix.
     private const int FindLimitWithKind = 50;
     private const int DependencyCap = 50;
     private const int ImpactListCap = 100;
@@ -37,7 +37,12 @@ public sealed partial class SlnmapQueries
         _store = store;
     }
 
-    public async Task<string> FindSymbolAsync(string query, string? kind, CancellationToken cancellationToken = default)
+    /// <param name="offset">
+    /// Where in the full match list this page starts — the same paging as get_dependencies. A page
+    /// is <see cref="FindLimit"/> matches (<see cref="FindLimitWithKind"/> with a kind filter), the
+    /// header carries the exact total, and the output names the offset of the next page.
+    /// </param>
+    public async Task<string> FindSymbolAsync(string query, string? kind, int offset = 0, CancellationToken cancellationToken = default)
     {
         if (await NotAnalyzedAsync(cancellationToken).ConfigureAwait(false) is { } notReady)
         {
@@ -48,7 +53,7 @@ public sealed partial class SlnmapQueries
         {
             return ToolFailure.MissingParameter(
                 "query",
-                ["query", "kind"],
+                ToolParameters.Of(nameof(SlnmapTools.FindSymbol)),
                 "Provide a search string in 'query' — matched case-insensitively against symbol name and fully qualified name, e.g. {\"query\": \"IShape\"}.");
         }
 
@@ -59,51 +64,72 @@ public sealed partial class SlnmapQueries
             {
                 return ToolFailure.InvalidParameter(
                     "kind",
-                    ["query", "kind"],
+                    ToolParameters.Of(nameof(SlnmapTools.FindSymbol)),
                     $"Unknown kind '{kind}'. Valid kinds: {string.Join(", ", Enum.GetNames<NodeKind>())}.");
             }
 
             kindFilter = parsed;
         }
 
-        // Fetch one past the cap so we can distinguish an exact count from "more exist" and say so,
-        // rather than reporting the cap as if it were the total.
-        int limit = kindFilter is null ? FindLimit : FindLimitWithKind;
-        List<SymbolNode> matches;
+        offset = Math.Max(offset, 0);
+        int pageSize = kindFilter is null ? FindLimit : FindLimitWithKind;
+        int total;
+        List<SymbolNode> page;
         if (kindFilter is null)
         {
-            matches = (await _store.FindNodesAsync($"%{query}%", limit + 1, cancellationToken).ConfigureAwait(false)).ToList();
+            // Counted in the store (not by loading every match), so a one-letter query on a large
+            // graph still reports its exact total cheaply.
+            string pattern = $"%{query}%";
+            total = await _store.CountNodesAsync(pattern, cancellationToken).ConfigureAwait(false);
+            page = total > offset
+                ? (await _store.FindNodesAsync(pattern, pageSize, offset, cancellationToken).ConfigureAwait(false)).ToList()
+                : [];
         }
         else
         {
             // Filter by kind at the source (not after a capped page), so a common substring paired
-            // with a rare kind can't push valid matches past the limit.
+            // with a rare kind can't push valid matches past the limit. Same order as the store's
+            // FindNodesAsync, id last, so pages are stable.
             var ofKind = await _store.GetNodesByKindAsync(kindFilter.Value, cancellationToken).ConfigureAwait(false);
-            matches = ofKind
+            var all = ofKind
                 .Where(n => n.Name.Contains(query, StringComparison.OrdinalIgnoreCase)
                     || n.Fqn.Contains(query, StringComparison.OrdinalIgnoreCase))
                 .OrderBy(n => n.Fqn.Length)
                 .ThenBy(n => n.Fqn, StringComparer.Ordinal)
-                .Take(limit + 1)
+                .ThenBy(n => n.Id, StringComparer.Ordinal)
                 .ToList();
+            total = all.Count;
+            page = all.Skip(offset).Take(pageSize).ToList();
         }
 
-        if (matches.Count == 0)
+        if (total == 0)
         {
             string kindNote = kindFilter is null ? string.Empty : $" of kind {kindFilter}";
             return $"No symbols match '{query}'{kindNote}. Try a shorter substring (matching is case-insensitive over names and FQNs){(kindFilter is null ? "" : ", or drop the kind filter")}.";
         }
 
-        bool capped = matches.Count > limit;
-        var shown = capped ? matches.Take(limit).ToList() : matches;
+        bool paged = offset > 0 || total > pageSize;
+        string pageNote = paged && page.Count > 0
+            ? $" (showing {offset + 1}-{offset + page.Count} of {total})"
+            : string.Empty;
 
         var builder = new StringBuilder();
-        builder.AppendLine(capped
-            ? $"{limit}+ matches for '{query}' (showing first {limit} — refine your query):"
-            : $"{shown.Count} match(es) for '{query}':");
-        foreach (var node in shown)
+        builder.AppendLine($"{total} match(es) for '{query}'{pageNote}:");
+        if (page.Count == 0)
+        {
+            int lastPageStart = (total - 1) / pageSize * pageSize;
+            builder.AppendLine($"  offset {offset} is past the end: {total} match(es) in total; the last page starts at offset {lastPageStart}.");
+        }
+
+        foreach (var node in page)
         {
             builder.AppendLine(FormatNodeLine(node));
+        }
+
+        int remaining = total - offset - page.Count;
+        if (page.Count > 0 && remaining > 0)
+        {
+            builder.AppendLine($"  ...{remaining} more; pass offset={offset + page.Count} for the next page, or refine your query.");
         }
 
         return builder.ToString().TrimEnd();
@@ -125,7 +151,7 @@ public sealed partial class SlnmapQueries
         {
             return ToolFailure.InvalidParameter(
                 "direction",
-                ["fqn", "direction", "depth"],
+                ToolParameters.Of(nameof(SlnmapTools.GetDependencies)),
                 "direction must be 'incoming' (who depends on this) or 'outgoing' (what this depends on).");
         }
 
@@ -295,7 +321,8 @@ public sealed partial class SlnmapQueries
             : $"{matches.Count} symbols named {fqn}";
         if (impacted.Count == 0)
         {
-            return $"Impact of changing {targetLabel}: nothing else in the graph depends on it.";
+            return ($"Impact of changing {targetLabel}: nothing else in the graph depends on it.\n"
+                + await ConventionMappingSectionAsync(matches, cancellationToken).ConfigureAwait(false)).TrimEnd();
         }
 
         var all = impacted.Values.OrderBy(r => r.Depth).ThenBy(r => r.Node.Fqn, StringComparer.Ordinal).ToList();
@@ -352,6 +379,7 @@ public sealed partial class SlnmapQueries
             await AppendStoredLinksStalenessNoteAsync(builder, cancellationToken).ConfigureAwait(false);
         }
 
+        builder.Append(await ConventionMappingSectionAsync(matches, cancellationToken).ConfigureAwait(false));
         return builder.ToString().TrimEnd();
     }
 
@@ -443,7 +471,7 @@ public sealed partial class SlnmapQueries
     }
 
     public Task<string> FindUsagesAsync(string fqn, CancellationToken cancellationToken = default) =>
-        FindUsagesAsync(fqn, includeImplementations: false, cancellationToken);
+        FindUsagesAsync(fqn, includeImplementations: false, cancellationToken: cancellationToken);
 
     /// <param name="includeImplementations">
     /// v0.16.0, opt-in: also count usages of what implements or overrides the symbol — an
@@ -452,12 +480,20 @@ public sealed partial class SlnmapQueries
     /// questions, so the default stays the first; a usage found only through an implementation
     /// says which one.
     /// </param>
-    public async Task<string> FindUsagesAsync(string fqn, bool includeImplementations, CancellationToken cancellationToken = default)
+    /// <param name="offset">
+    /// Where in the full usage list this page starts — the same paging as get_dependencies:
+    /// <see cref="UsageCap"/> per call, the output names the offset of the next page, so usage 51
+    /// onwards is reachable instead of "...and N more". With or without implementations, the list
+    /// is ordered by file, then FQN, then id, so pages never overlap or skip.
+    /// </param>
+    public async Task<string> FindUsagesAsync(string fqn, bool includeImplementations, int offset = 0, CancellationToken cancellationToken = default)
     {
         if (await NotAnalyzedAsync(cancellationToken).ConfigureAwait(false) is { } notReady)
         {
             return notReady;
         }
+
+        offset = Math.Max(offset, 0);
 
         var matches = await _store.GetNodesByFqnAsync(fqn, cancellationToken).ConfigureAwait(false);
         if (matches.Count == 0)
@@ -484,6 +520,13 @@ public sealed partial class SlnmapQueries
         var userIds = new HashSet<string>(StringComparer.Ordinal);
         var directUsers = new HashSet<string>(StringComparer.Ordinal);
         var viaImplementation = new Dictionary<string, SortedSet<string>>(StringComparer.Ordinal);
+
+        // Schema v3: where each user first refers to the target — the line printed, instead of
+        // the line the containing member starts on. A direct usage's location wins over one
+        // reached only through an implementation (matches are walked first, so directUsers is
+        // complete by then); an edge without one (older graph, synthesized edge) leaves the
+        // member's own line as before.
+        var firstReference = new Dictionary<string, EdgeLocation>(StringComparer.Ordinal);
         foreach (var target in matches.Concat(implementations))
         {
             bool isImplementation = !matches.Contains(target);
@@ -492,6 +535,13 @@ public sealed partial class SlnmapQueries
                 foreach (var edge in await _store.GetEdgesAsync(target.Id, EdgeDirection.Incoming, kind, cancellationToken).ConfigureAwait(false))
                 {
                     userIds.Add(edge.SourceId);
+                    if (edge.Location is { } location
+                        && (!isImplementation || !directUsers.Contains(edge.SourceId))
+                        && (!firstReference.TryGetValue(edge.SourceId, out var earlier) || location.CompareTo(earlier) < 0))
+                    {
+                        firstReference[edge.SourceId] = location;
+                    }
+
                     if (!isImplementation)
                     {
                         directUsers.Add(edge.SourceId);
@@ -524,32 +574,57 @@ public sealed partial class SlnmapQueries
 
         if (userIds.Count == 0)
         {
-            return $"No usages found for {matches[0].Fqn}{implementationsNote}.";
+            return ($"No usages found for {matches[0].Fqn}{implementationsNote}.\n"
+                + await ConventionUsageSectionAsync(matches, cancellationToken).ConfigureAwait(false)).TrimEnd();
         }
 
         var users = await _store.GetNodesByIdsAsync(userIds, cancellationToken).ConfigureAwait(false);
+        // id last: the store returns nodes in no promised order, and pages are only meaningful over
+        // a total one.
         var ordered = users
             .OrderBy(n => n.FilePath ?? string.Empty, StringComparer.Ordinal)
             .ThenBy(n => n.Fqn, StringComparer.Ordinal)
+            .ThenBy(n => n.Id, StringComparer.Ordinal)
             .ToList();
+        var page = ordered.Skip(offset).Take(UsageCap).ToList();
+        bool paged = offset > 0 || ordered.Count > UsageCap;
+        string pageNote = paged && page.Count > 0
+            ? $" (showing {offset + 1}-{offset + page.Count} of {ordered.Count})"
+            : string.Empty;
 
         var lineResolver = new LineResolver();
         var builder = new StringBuilder();
-        builder.AppendLine($"{ordered.Count} usage(s) of {matches[0].Fqn} (by containing member, up to {UsageCap}{implementationsNote}):");
-        foreach (var user in ordered.Take(UsageCap))
+        builder.AppendLine($"{ordered.Count} usage(s) of {matches[0].Fqn} (by containing member, up to {UsageCap}{implementationsNote}){pageNote}:");
+        if (page.Count == 0)
         {
-            string location = user.FilePath is { } file
-                ? $"{file}:{lineResolver.LineOf(file, user.Span?.Start ?? 0)}"
-                : "(no source location)";
+            int lastPageStart = (ordered.Count - 1) / UsageCap * UsageCap;
+            builder.AppendLine($"  offset {offset} is past the end: {ordered.Count} usage(s) in total; the last page starts at offset {lastPageStart}.");
+        }
+
+        foreach (var user in page)
+        {
+            string location = firstReference.TryGetValue(user.Id, out var reference)
+                ? $"{reference.FilePath}:{lineResolver.LineOf(reference.FilePath, reference.SpanStart)}"
+                : user.FilePath is { } file
+                    ? $"{file}:{lineResolver.LineOf(file, user.Span?.Start ?? 0)}"
+                    : "(no source location)";
             string via = !directUsers.Contains(user.Id) && viaImplementation.TryGetValue(user.Id, out var through)
                 ? $" via {string.Join(", ", through)}"
                 : string.Empty;
             builder.AppendLine($"  [{user.Kind}] {user.Fqn} — {location}{via}");
         }
 
-        if (ordered.Count > UsageCap)
+        int remaining = ordered.Count - offset - page.Count;
+        if (page.Count > 0 && remaining > 0)
         {
-            builder.AppendLine($"  ...and {ordered.Count - UsageCap} more.");
+            builder.AppendLine($"  ...{remaining} more; pass offset={offset + page.Count} for the next page.");
+        }
+
+        // The inferred section is about the symbol, not about one page of its usages: it comes once,
+        // with the first page, after the list and its paging footer — never repeated on every page.
+        if (offset == 0)
+        {
+            builder.Append(await ConventionUsageSectionAsync(matches, cancellationToken).ConfigureAwait(false));
         }
 
         return builder.ToString().TrimEnd();
@@ -703,7 +778,7 @@ public sealed partial class SlnmapQueries
         string seed = LastSegment(fqn);
         var near = string.IsNullOrEmpty(seed)
             ? []
-            : await _store.FindNodesAsync($"%{seed}%", SuggestionCap, cancellationToken).ConfigureAwait(false);
+            : await _store.FindNodesAsync($"%{seed}%", SuggestionCap, cancellationToken: cancellationToken).ConfigureAwait(false);
         if (near.Count == 0)
         {
             return $"No symbol with FQN '{fqn}'. Use find_symbol to search by name.";

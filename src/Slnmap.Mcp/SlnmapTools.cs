@@ -20,8 +20,10 @@ public static class SlnmapTools
 
     [McpServerTool(Name = "find_symbol")]
     [Description(
-        "Search the code graph for symbols by name or fully qualified name (FQN). Returns up to 20 " +
-        "matches, each with its kind, FQN and file. An FQN alone does not reveal whether a member is " +
+        "Search the code graph for symbols by name or fully qualified name (FQN). Each match comes " +
+        "with its kind, FQN and file, shortest FQN first; the output states the exact total. Results " +
+        "come 20 per call (50 with a kind filter); when more exist the output says which offset " +
+        "fetches the next page. An FQN alone does not reveal whether a member is " +
         "an explicit interface implementation (those collapse to the Type.Member(params) form), so " +
         "when several symbols share an FQN all are returned — disambiguate by kind. " +
         "Example: {\"query\": \"IShape\", \"kind\": \"Interface\"}")]
@@ -29,8 +31,9 @@ public static class SlnmapTools
         IGraphStore store,
         [Description("Text matched against symbol name and FQN (case-insensitive substring).")] string query,
         [Description("Optional kind filter: Namespace, Class, Interface, Struct, Record, Enum, EnumMember, Delegate, Method, Constructor, Property, Field, Event, Endpoint.")] string? kind = null,
+        [Description("Zero-based position to start listing from; the previous page's output names it. Default 0.")] int offset = 0,
         CancellationToken cancellationToken = default)
-        => new SlnmapQueries(store).FindSymbolAsync(query, kind, cancellationToken);
+        => new SlnmapQueries(store).FindSymbolAsync(query, kind, offset, cancellationToken);
 
     [McpServerTool(Name = "get_dependencies")]
     [Description(
@@ -58,6 +61,8 @@ public static class SlnmapTools
         "the tool. On a C# handler method backing an HTTP endpoint (after `slnmap link` has run), " +
         "the walk continues through the endpoint to its frontend callers — \"what breaks in the " +
         "React app if I change this handler?\" is a real, checkable answer, not a separate query. " +
+        "On a property or field, a separate section lists the same-name DTO members a Mapster/AutoMapper " +
+        "mapping may fill by name — inferred, not counted as dependents. " +
         "Pass a fully qualified name. Example: {\"fqn\": \"Fixture.Lib.IShape.Area()\"}")]
     public static Task<string> ImpactAnalysis(
         IGraphStore store,
@@ -77,25 +82,34 @@ public static class SlnmapTools
 
     [McpServerTool(Name = "find_usages")]
     [Description(
-        "Find where a symbol is used (called or referenced). Returns the containing member, file and " +
-        "line for each usage, up to 50. Pass a fully qualified name. An FQN does not reveal " +
+        "Find where a symbol is used (called or referenced). Returns the containing member for each " +
+        "usage, with the file and line of its first reference to the symbol, 50 per call; when more " +
+        "exist the output says which offset fetches the next page. Pass a fully qualified name. " +
+        "An FQN does not reveal " +
         "explicit-interface-ness; if several symbols share the FQN, usages of all are reported. " +
         "By default only direct usages count; set includeImplementations to also count usages of " +
         "the types that implement/derive from the symbol, or of the matching member on each of them " +
-        "(each such usage says which implementation it came through). " +
+        "(each such usage says which implementation it came through). On a property or field, the first " +
+        "page adds a separate section listing the Mapster/AutoMapper mapping sites that may read it by " +
+        "name (inferred, not counted as usages). " +
         "Example: {\"fqn\": \"Fixture.Lib.IShape.Area()\", \"includeImplementations\": true}")]
     public static Task<string> FindUsages(
         IGraphStore store,
         [Description("Fully qualified name of the symbol.")] string fqn,
         [Description("Also count usages of the symbol's implementations/overrides. Default false.")] bool includeImplementations = false,
+        [Description("Zero-based position to start listing from; the previous page's output names it. Default 0.")] int offset = 0,
         CancellationToken cancellationToken = default)
-        => new SlnmapQueries(store).FindUsagesAsync(fqn, includeImplementations, cancellationToken);
+        => new SlnmapQueries(store).FindUsagesAsync(fqn, includeImplementations, offset, cancellationToken);
 
     [McpServerTool(Name = "find_implementations")]
     [Description(
         "List the concrete types that implement an interface / derive from a base type, or the members " +
         "that implement or override an interface member or virtual/abstract member. Transitive over " +
-        "Implements + Inherits, grouped by project with file:line. Pass a fully qualified name. Use " +
+        "Implements + Inherits, grouped by project with file:line. Pass a fully qualified name; an " +
+        "interface or base class from a package or the framework works too (e.g. " +
+        "\"System.IDisposable\", \"System.IComparable<T>\" or just \"System.IComparable\" for every " +
+        "construction, \"System.IComparable<Demo.Order>\" for one), listing the types that name it in " +
+        "their base list. Use " +
         "this for \"who are the concrete types/overrides\"; for the full blast radius of a change use " +
         "impact_analysis; for the inheritance shape as a tree use get_type_hierarchy; for which one the " +
         "DI container is actually wired with use get_di_registrations. " +
@@ -110,7 +124,10 @@ public static class SlnmapTools
     [Description(
         "Show the base and/or derived type tree for a type as an indented text tree, transitive over " +
         "Inherits + Implements, depth-capped. direction: 'up' = base types/interfaces, 'down' = " +
-        "derived types/implementers, 'both'. Pass a fully qualified name. For just the concrete " +
+        "derived types/implementers, 'both'. A base type or interface from outside the solution (a " +
+        "package or the framework) is shown as an [external] line, as the type uses it (e.g. " +
+        "System.IComparable<Demo.Order>); its own bases are not known. " +
+        "Pass a fully qualified name. For just the concrete " +
         "implementer list use find_implementations; for a mixed one-hop dependency list use " +
         "get_dependencies. Example: {\"fqn\": \"Fixture.Lib.ShapeBase\", \"direction\": \"down\"}")]
     public static Task<string> GetTypeHierarchy(
@@ -243,7 +260,10 @@ public static class SlnmapTools
     [Description(
         "Find the endpoint(s) matching a route — an exact template (\"/api/sellers/{id}\") or a " +
         "concrete path (\"/api/sellers/42\"), matched with the framework's own semantics: " +
-        "case-insensitive, {param}/{param:constraint} holes bind concrete segments. Returns each " +
+        "case-insensitive, {param}/{param:constraint} holes bind concrete segments the constraint " +
+        "accepts (\"/api/sellers/current\" does not bind {id:int}), an optional {id?} segment may be " +
+        "absent, a catch-all {*path} binds the rest of the path, and a complex segment such as " +
+        "{name}.{ext} binds its parts. Returns each " +
         "match with its handler method and registration file:line, plus (after `slnmap link` has " +
         "run) a \"Called from the frontend by:\" line naming its frontend callers; a miss suggests " +
         "near matches. Use impact_analysis on the handler to see an endpoint's blast radius, " +
@@ -277,13 +297,21 @@ public static class SlnmapTools
         "status: the endpoint(s) it hits, a set of endpoints for a truthful fan-out/ambiguity, or " +
         "its disclosed outcome (NoSkeletonMatch/VerbMismatch/UnknownVerb) when it doesn't link. " +
         "Optionally filter by verb and/or route prefix, same shape as list_endpoints. For just the " +
-        "unlinked ones use find_orphan_calls. Example: {\"verb\": \"POST\", \"prefix\": \"/sellers\"}")]
+        "unlinked ones use find_orphan_calls. Set unresolved (or pass a reason) to list instead the " +
+        "call sites whose URL could not be worked out statically, grouped by reason with a count per " +
+        "reason in the header — e.g. {\"unresolved\": true, \"reason\": \"runtime-computed-segment\"}. " +
+        "Results are paged; the output names the offset of the next page. " +
+        "Example: {\"verb\": \"POST\", \"prefix\": \"/sellers\"}")]
     public static Task<string> ListFrontendCallSites(
         IGraphStore store,
         [Description("Optional HTTP verb filter: GET, POST, PUT, DELETE, or PATCH.")] string? verb = null,
-        [Description("Optional route prefix filter, compared against the call site's resolved template.")] string? prefix = null,
+        [Description("Optional route prefix filter, compared against the call site's resolved template (resolved call sites only).")] string? prefix = null,
+        [Description("List the unresolved call sites instead of the resolved ones. Default false.")] bool unresolved = false,
+        [Description("Optional unresolved reason filter (implies unresolved): dynamic-base-url, runtime-computed-segment, " +
+            "non-constant-identifier, unrecognized-callee, dynamic-import-or-indirection, resolution-depth-exceeded, string-concatenation.")] string? reason = null,
+        [Description("Zero-based position to start listing from; the previous page's output names it. Default 0.")] int offset = 0,
         CancellationToken cancellationToken = default)
-        => new SlnmapQueries(store).ListFrontendCallSitesAsync(verb, prefix, cancellationToken);
+        => new SlnmapQueries(store).ListFrontendCallSitesAsync(verb, prefix, unresolved, reason, offset, cancellationToken);
 
     [McpServerTool(Name = "get_symbol_source")]
     [Description(

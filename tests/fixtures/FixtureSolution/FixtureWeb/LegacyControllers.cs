@@ -37,6 +37,18 @@ public class ReportsController : ControllerBase
 }
 
 /// <summary>
+/// Tokens after a parameter whose regex contains a '/': the '/' inside the parameter is not a
+/// segment boundary, so [controller]/[action] are the route's third and fourth segments.
+/// </summary>
+[Route("api/{seller:regex(^acme/\\w+$)}/[controller]/[action]")]
+public class SellerFilesController : ControllerBase
+{
+    /// <summary>GET /api/{seller:regex(^acme/\w+$)}/SellerFiles/Latest.</summary>
+    [HttpGet]
+    public string Latest() => "latest";
+}
+
+/// <summary>
 /// An action with a route template but NO verb attribute matches every HTTP verb — v1.1 refuses
 /// to pick one (counted as unresolved, never guessed).
 /// </summary>

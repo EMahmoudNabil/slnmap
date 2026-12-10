@@ -12,9 +12,11 @@ namespace Slnmap.Storage;
 /// <remarks>
 /// Connections are opened per operation with pooling disabled, so no handle lingers to block the
 /// atomic file swap in <see cref="SaveAsync"/>. Analysis is run-and-exit, so the per-open cost is
-/// negligible; the served read path issues few, small queries.
+/// negligible; the served read path issues few, small queries. The partial writers
+/// (<see cref="ReplaceEdgesAsync"/>, <see cref="ReplaceNodesAsync"/>) update the live file in one
+/// transaction instead of rebuilding it: WAL gives every reader the old or the new state, never a mix.
 /// </remarks>
-public sealed class SqliteGraphStore : IGraphStore
+public sealed partial class SqliteGraphStore : IGraphStore
 {
     private readonly string _databasePath;
 
@@ -73,6 +75,243 @@ public sealed class SqliteGraphStore : IGraphStore
         }
     }
 
+    public async Task ReplaceEdgesAsync(
+        RelationshipKind kind,
+        IEnumerable<RelationshipEdge> edges,
+        IReadOnlyDictionary<string, string> meta,
+        IReadOnlyCollection<string>? removedMetaKeys = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(edges);
+        ArgumentNullException.ThrowIfNull(meta);
+
+        // One edge per (source, target); a repeat keeps the earliest location, as CodeGraph.AddEdge does.
+        var wanted = new Dictionary<(string Source, string Target), EdgeLocation?>();
+        foreach (var edge in edges)
+        {
+            if (edge.Kind != kind)
+            {
+                throw new ArgumentException($"Every edge must be of kind {kind}; got {edge.Kind}.", nameof(edges));
+            }
+
+            var key = (edge.SourceId, edge.TargetId);
+            if (!wanted.TryGetValue(key, out var kept)
+                || (edge.Location is { } location && (kept is not { } earlier || location.CompareTo(earlier) < 0)))
+            {
+                wanted[key] = edge.Location;
+            }
+        }
+
+        string kindName = kind.ToString();
+        await using var connection = await OpenForPartialWriteAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await BeginPartialWriteAsync(connection, cancellationToken).ConfigureAwait(false);
+
+        // Only the difference is written: a re-link of an unchanged graph touches no edge row. A
+        // stored location is read as GetEdgesAsync reads it (a NULL file is the source node's file),
+        // so an edge whose reference moved is rewritten and one that did not is left alone.
+        var stored = new Dictionary<(string Source, string Target), EdgeLocation?>();
+        await using (var command = connection.CreateCommand())
+        {
+            command.Transaction = transaction;
+            command.CommandText = """
+                SELECT e.source_id, e.target_id, e.span_start,
+                       CASE WHEN e.span_start IS NULL THEN NULL
+                            ELSE COALESCE(e.file, (SELECT n.file FROM nodes n WHERE n.id = e.source_id)) END
+                FROM edges e WHERE e.kind = $kind;
+                """;
+            command.Parameters.AddWithValue("$kind", kindName);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                EdgeLocation? location = !reader.IsDBNull(2) && !reader.IsDBNull(3)
+                    ? new EdgeLocation(reader.GetString(3), reader.GetInt32(2))
+                    : null;
+                stored[(reader.GetString(0), reader.GetString(1))] = location;
+            }
+        }
+
+        await using (var command = connection.CreateCommand())
+        {
+            command.Transaction = transaction;
+            command.CommandText = "DELETE FROM edges WHERE source_id = $source AND target_id = $target AND kind = $kind;";
+            var source = command.Parameters.Add("$source", SqliteType.Text);
+            var target = command.Parameters.Add("$target", SqliteType.Text);
+            command.Parameters.AddWithValue("$kind", kindName);
+            await command.PrepareAsync(cancellationToken).ConfigureAwait(false);
+            foreach (var (sourceId, targetId) in stored.Keys.Where(e => !wanted.ContainsKey(e)))
+            {
+                source.Value = sourceId;
+                target.Value = targetId;
+                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        await using (var command = connection.CreateCommand())
+        {
+            // The edges were computed from nodes read before this transaction; one whose endpoint a
+            // concurrent writer has since removed is skipped rather than stored as a dangling row.
+            // The location is encoded as SaveAsync encodes it: the file only when it differs from
+            // the source node's.
+            command.Transaction = transaction;
+            command.CommandText = """
+                INSERT OR REPLACE INTO edges (source_id, target_id, kind, file, span_start)
+                SELECT $source, $target, $kind,
+                       CASE WHEN $file IS NULL OR $file = (SELECT n.file FROM nodes n WHERE n.id = $source) THEN NULL
+                            ELSE $file END,
+                       $start
+                WHERE EXISTS (SELECT 1 FROM nodes WHERE id = $source)
+                  AND EXISTS (SELECT 1 FROM nodes WHERE id = $target);
+                """;
+            var source = command.Parameters.Add("$source", SqliteType.Text);
+            var target = command.Parameters.Add("$target", SqliteType.Text);
+            command.Parameters.AddWithValue("$kind", kindName);
+            var file = command.Parameters.Add("$file", SqliteType.Text);
+            var start = command.Parameters.Add("$start", SqliteType.Integer);
+            await command.PrepareAsync(cancellationToken).ConfigureAwait(false);
+            foreach (var ((sourceId, targetId), location) in wanted.Where(e => !stored.TryGetValue(e.Key, out var old) || old != e.Value))
+            {
+                source.Value = sourceId;
+                target.Value = targetId;
+                file.Value = location is { } at ? at.FilePath : DBNull.Value;
+                start.Value = location is { } at2 ? at2.SpanStart : DBNull.Value;
+                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        await DeleteMetaAsync(connection, transaction, removedMetaKeys, cancellationToken).ConfigureAwait(false);
+        await UpsertMetaAsync(connection, transaction, meta, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task ReplaceNodesAsync(
+        IReadOnlyCollection<NodeKind> kinds,
+        IEnumerable<SymbolNode> nodes,
+        IReadOnlyDictionary<string, string> meta,
+        IReadOnlyCollection<string>? removedMetaKeys = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(kinds);
+        ArgumentNullException.ThrowIfNull(nodes);
+        ArgumentNullException.ThrowIfNull(meta);
+        if (kinds.Count == 0)
+        {
+            throw new ArgumentException("At least one node kind is required.", nameof(kinds));
+        }
+
+        // First occurrence of an id wins, as in CodeGraph.AddNode.
+        var wanted = new Dictionary<string, SymbolNode>(StringComparer.Ordinal);
+        foreach (var node in nodes)
+        {
+            if (!kinds.Contains(node.Kind))
+            {
+                throw new ArgumentException($"Node '{node.Fqn}' is of kind {node.Kind}, which is not being replaced.", nameof(nodes));
+            }
+
+            wanted.TryAdd(node.Id, node);
+        }
+
+        await using var connection = await OpenForPartialWriteAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await BeginPartialWriteAsync(connection, cancellationToken).ConfigureAwait(false);
+
+        var stored = new Dictionary<string, SymbolNode>(StringComparer.Ordinal);
+        var kindNames = kinds.Select(static k => k.ToString()).Distinct(StringComparer.Ordinal).ToList();
+        await using (var command = connection.CreateCommand())
+        {
+            command.Transaction = transaction;
+            string placeholders = string.Join(",", kindNames.Select((_, i) => $"$k{i}"));
+            command.CommandText = $"SELECT id, kind, name, fqn, file, span_start, span_end, accessibility, member_flags FROM nodes WHERE kind IN ({placeholders});";
+            for (int i = 0; i < kindNames.Count; i++)
+            {
+                command.Parameters.AddWithValue($"$k{i}", kindNames[i]);
+            }
+
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                var node = ReadNode(reader, hasV2Columns: true);
+                stored[node.Id] = node;
+            }
+        }
+
+        // A removed node takes every edge touching it along; a node that is still present keeps its
+        // edges (TsArtifactFacts.MergeIntoGraph's rule, applied to just the rows that change).
+        await using (var command = connection.CreateCommand())
+        {
+            command.Transaction = transaction;
+            command.CommandText = """
+                DELETE FROM nodes WHERE id = $id;
+                DELETE FROM edges WHERE source_id = $id;
+                DELETE FROM edges WHERE target_id = $id;
+                """;
+            var id = command.Parameters.Add("$id", SqliteType.Text);
+            foreach (string removedId in stored.Keys.Where(storedId => !wanted.ContainsKey(storedId)))
+            {
+                id.Value = removedId;
+                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        await using (var command = connection.CreateCommand())
+        {
+            command.Transaction = transaction;
+            command.CommandText = """
+                INSERT OR REPLACE INTO nodes (id, kind, name, fqn, file, span_start, span_end, accessibility, member_flags)
+                VALUES ($id, $kind, $name, $fqn, $file, $start, $end, $accessibility, $memberFlags);
+                """;
+            var id = command.Parameters.Add("$id", SqliteType.Text);
+            var kind = command.Parameters.Add("$kind", SqliteType.Text);
+            var name = command.Parameters.Add("$name", SqliteType.Text);
+            var fqn = command.Parameters.Add("$fqn", SqliteType.Text);
+            var file = command.Parameters.Add("$file", SqliteType.Text);
+            var start = command.Parameters.Add("$start", SqliteType.Integer);
+            var end = command.Parameters.Add("$end", SqliteType.Integer);
+            var accessibility = command.Parameters.Add("$accessibility", SqliteType.Text);
+            var memberFlags = command.Parameters.Add("$memberFlags", SqliteType.Text);
+            await command.PrepareAsync(cancellationToken).ConfigureAwait(false);
+
+            // An edge whose location file is NULL means "the source node's file" (BulkInsertAsync).
+            // A kept node whose file changes would silently move those locations with it, so they
+            // are pinned to the old file first — the in-memory merge keeps the edge's location as
+            // it was. With no old file such a location never resolved, so it is dropped as a reader
+            // drops it.
+            await using var pinLocations = connection.CreateCommand();
+            pinLocations.Transaction = transaction;
+            pinLocations.CommandText = """
+                UPDATE edges
+                SET file = $oldFile, span_start = CASE WHEN $oldFile IS NULL THEN NULL ELSE span_start END
+                WHERE source_id = $id AND file IS NULL AND span_start IS NOT NULL;
+                """;
+            var pinnedId = pinLocations.Parameters.Add("$id", SqliteType.Text);
+            var oldFile = pinLocations.Parameters.Add("$oldFile", SqliteType.Text);
+
+            // An unchanged node is not rewritten.
+            foreach (var node in wanted.Values.Where(n => !stored.TryGetValue(n.Id, out var old) || old != n))
+            {
+                if (stored.TryGetValue(node.Id, out var previous) && !string.Equals(previous.FilePath, node.FilePath, StringComparison.Ordinal))
+                {
+                    pinnedId.Value = node.Id;
+                    oldFile.Value = (object?)previous.FilePath ?? DBNull.Value;
+                    await pinLocations.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                id.Value = node.Id;
+                kind.Value = node.Kind.ToString();
+                name.Value = node.Name;
+                fqn.Value = node.Fqn;
+                file.Value = (object?)node.FilePath ?? DBNull.Value;
+                start.Value = node.Span is { } span ? span.Start : DBNull.Value;
+                end.Value = node.Span is { } span2 ? span2.End : DBNull.Value;
+                accessibility.Value = (object?)node.Accessibility ?? DBNull.Value;
+                memberFlags.Value = (object?)node.MemberFlags ?? DBNull.Value;
+                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        await DeleteMetaAsync(connection, transaction, removedMetaKeys, cancellationToken).ConfigureAwait(false);
+        await UpsertMetaAsync(connection, transaction, meta, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
     public async Task<CodeGraph> LoadGraphAsync(CancellationToken cancellationToken = default)
     {
         var graph = new CodeGraph();
@@ -105,16 +344,33 @@ public sealed class SqliteGraphStore : IGraphStore
 
         await LoadFactsAsync(connection, graph, cancellationToken).ConfigureAwait(false);
 
+        // A v2 database has no edge locations; its edges load without one.
+        bool hasEdgeLocations = await HasColumnAsync(connection, "edges", "span_start", cancellationToken).ConfigureAwait(false);
         await using (var command = connection.CreateCommand())
         {
-            command.CommandText = "SELECT source_id, target_id, kind FROM edges;";
+            command.CommandText = hasEdgeLocations
+                ? "SELECT source_id, target_id, kind, file, span_start FROM edges;"
+                : "SELECT source_id, target_id, kind FROM edges;";
             await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                graph.AddEdge(new RelationshipEdge(
+                var edge = new RelationshipEdge(
                     reader.GetString(0),
                     reader.GetString(1),
-                    ParseEnum<RelationshipKind>(reader.GetString(2))));
+                    ParseEnum<RelationshipKind>(reader.GetString(2)));
+                if (hasEdgeLocations && !reader.IsDBNull(4))
+                {
+                    // A NULL file means "the source node's file" (see BulkInsertAsync).
+                    string? file = !reader.IsDBNull(3)
+                        ? reader.GetString(3)
+                        : graph.TryGetNode(edge.SourceId, out var source) ? source.FilePath : null;
+                    if (file is not null)
+                    {
+                        edge = edge with { Location = new EdgeLocation(file, reader.GetInt32(4)) };
+                    }
+                }
+
+                graph.AddEdge(edge);
             }
         }
 
@@ -197,31 +453,35 @@ public sealed class SqliteGraphStore : IGraphStore
     public async Task<IReadOnlyList<SymbolNode>> FindNodesAsync(
         string pattern,
         int limit = 50,
+        int offset = 0,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(pattern);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
 
         await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
         bool hasV2Columns = await HasColumnAsync(connection, "nodes", "member_flags", cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
+        // id breaks ties (several nodes can share an FQN), so the order is total and pages are stable.
         command.CommandText = hasV2Columns
             ? """
               SELECT id, kind, name, fqn, file, span_start, span_end, accessibility, member_flags
               FROM nodes
               WHERE name LIKE $pattern OR fqn LIKE $pattern
-              ORDER BY length(fqn), fqn
-              LIMIT $limit;
+              ORDER BY length(fqn), fqn, id
+              LIMIT $limit OFFSET $offset;
               """
             : """
               SELECT id, kind, name, fqn, file, span_start, span_end
               FROM nodes
               WHERE name LIKE $pattern OR fqn LIKE $pattern
-              ORDER BY length(fqn), fqn
-              LIMIT $limit;
+              ORDER BY length(fqn), fqn, id
+              LIMIT $limit OFFSET $offset;
               """;
         command.Parameters.AddWithValue("$pattern", pattern);
         command.Parameters.AddWithValue("$limit", limit);
+        command.Parameters.AddWithValue("$offset", offset);
 
         var results = new List<SymbolNode>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -231,6 +491,17 @@ public sealed class SqliteGraphStore : IGraphStore
         }
 
         return results;
+    }
+
+    public async Task<int> CountNodesAsync(string pattern, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(pattern);
+
+        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT COUNT(*) FROM nodes WHERE name LIKE $pattern OR fqn LIKE $pattern;";
+        command.Parameters.AddWithValue("$pattern", pattern);
+        return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), CultureInfo.InvariantCulture);
     }
 
     public async Task<IReadOnlyList<RelationshipEdge>> GetEdgesAsync(
@@ -243,16 +514,27 @@ public sealed class SqliteGraphStore : IGraphStore
 
         string predicate = direction switch
         {
-            EdgeDirection.Outgoing => "source_id = $id",
-            EdgeDirection.Incoming => "target_id = $id",
-            EdgeDirection.Both => "source_id = $id OR target_id = $id",
+            EdgeDirection.Outgoing => "e.source_id = $id",
+            EdgeDirection.Incoming => "e.target_id = $id",
+            EdgeDirection.Both => "e.source_id = $id OR e.target_id = $id",
             _ => throw new ArgumentOutOfRangeException(nameof(direction)),
         };
 
         await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        bool hasEdgeLocations = await HasColumnAsync(connection, "edges", "span_start", cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
-        command.CommandText = $"SELECT source_id, target_id, kind FROM edges WHERE ({predicate})"
-            + (kind is null ? ";" : " AND kind = $kind;");
+
+        // A NULL edges.file means "the source node's file" (see BulkInsertAsync); the node lookup
+        // runs only for an edge that has a location at all.
+        string columns = hasEdgeLocations
+            ? """
+              e.source_id, e.target_id, e.kind, e.span_start,
+              CASE WHEN e.span_start IS NULL THEN NULL
+                   ELSE COALESCE(e.file, (SELECT n.file FROM nodes n WHERE n.id = e.source_id)) END
+              """
+            : "e.source_id, e.target_id, e.kind";
+        command.CommandText = $"SELECT {columns} FROM edges e WHERE ({predicate})"
+            + (kind is null ? ";" : " AND e.kind = $kind;");
         command.Parameters.AddWithValue("$id", nodeId);
         if (kind is { } k)
         {
@@ -263,10 +545,16 @@ public sealed class SqliteGraphStore : IGraphStore
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            results.Add(new RelationshipEdge(
+            var edge = new RelationshipEdge(
                 reader.GetString(0),
                 reader.GetString(1),
-                ParseEnum<RelationshipKind>(reader.GetString(2))));
+                ParseEnum<RelationshipKind>(reader.GetString(2)));
+            if (hasEdgeLocations && !reader.IsDBNull(3) && !reader.IsDBNull(4))
+            {
+                edge = edge with { Location = new EdgeLocation(reader.GetString(4), reader.GetInt32(3)) };
+            }
+
+            results.Add(edge);
         }
 
         return results;
@@ -448,12 +736,14 @@ public sealed class SqliteGraphStore : IGraphStore
         {
             command.Transaction = transaction;
             command.CommandText = """
-                INSERT OR IGNORE INTO edges (source_id, target_id, kind)
-                VALUES ($source, $target, $kind);
+                INSERT OR IGNORE INTO edges (source_id, target_id, kind, file, span_start)
+                VALUES ($source, $target, $kind, $file, $start);
                 """;
             var source = command.Parameters.Add("$source", SqliteType.Text);
             var target = command.Parameters.Add("$target", SqliteType.Text);
             var kind = command.Parameters.Add("$kind", SqliteType.Text);
+            var file = command.Parameters.Add("$file", SqliteType.Text);
+            var start = command.Parameters.Add("$start", SqliteType.Integer);
             await command.PrepareAsync(cancellationToken).ConfigureAwait(false);
 
             foreach (var edge in graph.Edges)
@@ -461,6 +751,16 @@ public sealed class SqliteGraphStore : IGraphStore
                 source.Value = edge.SourceId;
                 target.Value = edge.TargetId;
                 kind.Value = edge.Kind.ToString();
+
+                // The reference is nearly always in the file that declares its source member, so
+                // the file is stored only when it differs (a partial type's other part, an
+                // assembly-level attribute sourced from the project): the location then costs
+                // the offset alone, not a path per edge.
+                string? sourceFile = graph.TryGetNode(edge.SourceId, out var sourceNode) ? sourceNode.FilePath : null;
+                file.Value = edge.Location is { } location && !string.Equals(location.FilePath, sourceFile, StringComparison.Ordinal)
+                    ? location.FilePath
+                    : DBNull.Value;
+                start.Value = edge.Location is { } at ? at.SpanStart : DBNull.Value;
                 await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
         }
@@ -481,31 +781,124 @@ public sealed class SqliteGraphStore : IGraphStore
             }
         }
 
-        await using (var command = connection.CreateCommand())
+        await UpsertMetaAsync(connection, transaction, meta, cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task UpsertMetaAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        IReadOnlyDictionary<string, string> meta,
+        CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "INSERT OR REPLACE INTO meta (key, value) VALUES ($key, $value);";
+        var key = command.Parameters.Add("$key", SqliteType.Text);
+        var value = command.Parameters.Add("$value", SqliteType.Text);
+        await command.PrepareAsync(cancellationToken).ConfigureAwait(false);
+
+        foreach (var (metaKey, metaValue) in meta)
         {
-            command.Transaction = transaction;
-            command.CommandText = "INSERT OR REPLACE INTO meta (key, value) VALUES ($key, $value);";
-            var key = command.Parameters.Add("$key", SqliteType.Text);
-            var value = command.Parameters.Add("$value", SqliteType.Text);
-            await command.PrepareAsync(cancellationToken).ConfigureAwait(false);
-
-            foreach (var (metaKey, metaValue) in meta)
+            // The schema version describes the file itself, not anything a caller carried forward:
+            // callers copy the previous meta table wholesale to keep producer state, which would
+            // otherwise overwrite a freshly built file's version with the old one.
+            if (metaKey == MetaKeys.SchemaVersion)
             {
-                // The schema version describes the file this store just built, not anything a
-                // caller carried forward: callers copy the previous meta table wholesale to keep
-                // producer state, which would otherwise overwrite the fresh version with the old one.
-                if (metaKey == MetaKeys.SchemaVersion)
-                {
-                    continue;
-                }
-
-                key.Value = metaKey;
-                value.Value = metaValue;
-                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                continue;
             }
+
+            key.Value = metaKey;
+            value.Value = metaValue;
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Deletes the meta rows a partial writer's producer no longer has a value for — a full save
+    /// drops them by leaving them out of the rebuilt file, an in-place write has to say so. The
+    /// schema version is never deleted, for the same reason it is never upserted.
+    /// </summary>
+    private static async Task DeleteMetaAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        IReadOnlyCollection<string>? keys,
+        CancellationToken cancellationToken)
+    {
+        if (keys is not { Count: > 0 })
+        {
+            return;
         }
 
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "DELETE FROM meta WHERE key = $key;";
+        var key = command.Parameters.Add("$key", SqliteType.Text);
+        await command.PrepareAsync(cancellationToken).ConfigureAwait(false);
+
+        foreach (string metaKey in keys)
+        {
+            if (metaKey == MetaKeys.SchemaVersion)
+            {
+                continue;
+            }
+
+            key.Value = metaKey;
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Opens the live database for a partial write. The schema is applied first (idempotent), so a
+    /// missing file starts empty, as <see cref="SaveAsync"/> would make it.
+    /// </summary>
+    private async Task<SqliteConnection> OpenForPartialWriteAsync(CancellationToken cancellationToken)
+    {
+        EnsureDirectory(_databasePath);
+        var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await ApplySchemaAsync(connection, cancellationToken).ConfigureAwait(false);
+            return connection;
+        }
+        catch
+        {
+            await connection.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Begins a partial write's transaction. Microsoft.Data.Sqlite begins it IMMEDIATE, so the write
+    /// lock is held before the rows to compare are read: no other writer can commit in between
+    /// (a concurrent one waits out busy_timeout). A database of another schema version is refused —
+    /// a partial write cannot bring its other tables up to date; a full save rebuilds it.
+    /// </summary>
+    private async Task<SqliteTransaction> BeginPartialWriteAsync(SqliteConnection connection, CancellationToken cancellationToken)
+    {
+        var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = "SELECT value FROM meta WHERE key = $key;";
+            command.Parameters.AddWithValue("$key", MetaKeys.SchemaVersion);
+            string? stored = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
+            string current = SqliteSchema.Version.ToString(CultureInfo.InvariantCulture);
+            if (stored != current)
+            {
+                throw new InvalidOperationException(
+                    $"The graph at {_databasePath} is schema {stored ?? "(unknown)"}; this version writes {current}. "
+                    + "Rebuild it with a full save ('slnmap analyze') before updating it in place.");
+            }
+
+            return transaction;
+        }
+        catch
+        {
+            await transaction.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
     }
 
     private static async Task InsertFactsAsync(
@@ -514,6 +907,8 @@ public sealed class SqliteGraphStore : IGraphStore
         CodeGraph graph,
         CancellationToken cancellationToken)
     {
+        await InsertMappingPairsAsync(connection, transaction, graph, cancellationToken).ConfigureAwait(false);
+
         // External targets are stored once each and referenced by id: the same framework method
         // is called from hundreds of places, and its FQN/namespace/assembly strings dominated the
         // per-call row size (reports/v0140-gate7a-external-calls-budget.md).
@@ -528,19 +923,50 @@ public sealed class SqliteGraphStore : IGraphStore
             var assembly = command.Parameters.Add("$assembly", SqliteType.Text);
             await command.PrepareAsync(cancellationToken).ConfigureAwait(false);
 
-            foreach (var call in graph.ExternalCalls)
+            // External base types (schema v3) share the table: an interface such as a package's
+            // handler contract is named by hundreds of types, and is often called as well.
+            var targets = graph.ExternalCalls.Select(static c => (c.TargetFqn, c.TargetNamespace, c.TargetAssembly))
+                .Concat(graph.ExternalBases.Select(static b => (TargetFqn: b.BaseFqn, TargetNamespace: b.BaseNamespace, TargetAssembly: b.BaseAssembly)));
+            foreach (var (targetFqn, targetNamespace, targetAssembly) in targets)
             {
-                if (targetIds.ContainsKey(call.TargetFqn))
+                if (targetIds.ContainsKey(targetFqn))
                 {
                     continue;
                 }
 
                 long next = targetIds.Count + 1;
-                targetIds.Add(call.TargetFqn, next);
+                targetIds.Add(targetFqn, next);
                 id.Value = next;
-                fqn.Value = call.TargetFqn;
-                ns.Value = call.TargetNamespace;
-                assembly.Value = (object?)call.TargetAssembly ?? DBNull.Value;
+                fqn.Value = targetFqn;
+                ns.Value = targetNamespace;
+                assembly.Value = (object?)targetAssembly ?? DBNull.Value;
+                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        await using (var command = connection.CreateCommand())
+        {
+            command.Transaction = transaction;
+            command.CommandText = """
+                INSERT INTO external_bases (type_id, target_id, kind, file, span_start, constructed_fqn)
+                VALUES ($type, $target, $kind, $file, $start, $constructed);
+                """;
+            var type = command.Parameters.Add("$type", SqliteType.Text);
+            var target = command.Parameters.Add("$target", SqliteType.Integer);
+            var kind = command.Parameters.Add("$kind", SqliteType.Text);
+            var file = command.Parameters.Add("$file", SqliteType.Text);
+            var start = command.Parameters.Add("$start", SqliteType.Integer);
+            var constructed = command.Parameters.Add("$constructed", SqliteType.Text);
+            await command.PrepareAsync(cancellationToken).ConfigureAwait(false);
+
+            foreach (var externalBase in graph.ExternalBases)
+            {
+                type.Value = externalBase.TypeId;
+                target.Value = targetIds[externalBase.BaseFqn];
+                kind.Value = externalBase.Kind;
+                file.Value = externalBase.FilePath;
+                start.Value = externalBase.SpanStart;
+                constructed.Value = (object?)externalBase.ConstructedFqn ?? DBNull.Value;
                 await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
         }
@@ -648,6 +1074,8 @@ public sealed class SqliteGraphStore : IGraphStore
     /// <summary>Loads the fact tables into <paramref name="graph"/>; each one absent from a v1 database is skipped.</summary>
     private static async Task LoadFactsAsync(SqliteConnection connection, CodeGraph graph, CancellationToken cancellationToken)
     {
+        await LoadMappingPairsAsync(connection, graph, cancellationToken).ConfigureAwait(false);
+
         if (await HasTableAsync(connection, "external_targets", cancellationToken).ConfigureAwait(false))
         {
             await using var command = connection.CreateCommand();
@@ -707,6 +1135,93 @@ public sealed class SqliteGraphStore : IGraphStore
         {
             graph.AddDisclosure(disclosure);
         }
+
+        foreach (var externalBase in await ReadExternalBasesAsync(connection, where: null, static _ => { }, cancellationToken).ConfigureAwait(false))
+        {
+            graph.AddExternalBase(externalBase);
+        }
+    }
+
+    public async Task<IReadOnlyList<ExternalBase>> GetExternalBasesAsync(string typeId, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(typeId);
+        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        return await ReadExternalBasesAsync(
+            connection,
+            static _ => "b.type_id = $type",
+            parameters => parameters.AddWithValue("$type", typeId),
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<ExternalBase>> FindExternalBaseUsesAsync(string fqn, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(fqn);
+        string compact = fqn.Replace(" ", string.Empty, StringComparison.Ordinal);
+        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+
+        // external_bases is small (one row per external base-list entry), so this scans it and
+        // looks each target up by key; the generic-name form only applies to an input without '<'
+        // and only to the definition. A constructed form finds just the types that use it.
+        return await ReadExternalBasesAsync(
+            connection,
+            static constructed => $"""
+                REPLACE(t.fqn, ' ', '') = $compact
+                OR REPLACE({constructed}, ' ', '') = $compact
+                OR ($bare = 1 AND instr(t.fqn, '<') > 0 AND substr(t.fqn, 1, instr(t.fqn, '<') - 1) = $compact)
+                """,
+            parameters =>
+            {
+                parameters.AddWithValue("$compact", compact);
+                parameters.AddWithValue("$bare", compact.Contains('<', StringComparison.Ordinal) ? 0 : 1);
+            },
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Reads external bases matching <paramref name="where"/>, which is handed the SQL expression of
+    /// the constructed form: the <c>constructed_fqn</c> column, or NULL in a schema v3 file written
+    /// before that column existed (it reads as "same as the definition").
+    /// </summary>
+    private static async Task<IReadOnlyList<ExternalBase>> ReadExternalBasesAsync(
+        SqliteConnection connection,
+        Func<string, string>? where,
+        Action<SqliteParameterCollection> bind,
+        CancellationToken cancellationToken)
+    {
+        var results = new List<ExternalBase>();
+        if (!await HasTableAsync(connection, "external_bases", cancellationToken).ConfigureAwait(false))
+        {
+            return results;
+        }
+
+        string constructed = await HasColumnAsync(connection, "external_bases", "constructed_fqn", cancellationToken).ConfigureAwait(false)
+            ? "b.constructed_fqn"
+            : "NULL";
+        await using var command = connection.CreateCommand();
+        command.CommandText = $"""
+            SELECT b.type_id, t.fqn, t.namespace, t.assembly, b.kind, b.file, b.span_start, {constructed}
+            FROM external_bases b JOIN external_targets t ON t.id = b.target_id
+            {(where is null ? string.Empty : "WHERE " + where(constructed))}
+            ORDER BY b.file, b.span_start;
+            """;
+        bind(command.Parameters);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            results.Add(new ExternalBase(
+                reader.GetString(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.IsDBNull(3) ? null : reader.GetString(3),
+                reader.GetString(4),
+                reader.GetString(5),
+                reader.GetInt32(6))
+            {
+                ConstructedFqn = reader.IsDBNull(7) ? null : reader.GetString(7),
+            });
+        }
+
+        return results;
     }
 
     public async Task<IReadOnlyList<ExternalCall>> GetExternalCallsAsync(string prefix, CancellationToken cancellationToken = default)

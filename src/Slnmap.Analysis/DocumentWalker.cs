@@ -10,6 +10,9 @@ internal sealed record DocumentResult(
     IReadOnlyList<RelationshipEdge> Edges,
     IReadOnlyList<string> Warnings)
 {
+    /// <summary>Object-mapper calls pairing a source type with a destination type (schema v3).</summary>
+    public IReadOnlyList<MappingPair> MappingPairs { get; init; } = [];
+
     /// <summary>
     /// What this document's walk found but could not model. Counters are derived from these over
     /// the merged graph (never summed per run), so they survive incremental re-analysis.
@@ -21,6 +24,8 @@ internal sealed record DocumentResult(
     public IReadOnlyList<DiRegistration> DiRegistrations { get; init; } = [];
 
     public IReadOnlyList<AttributeUsage> AttributeUsages { get; init; } = [];
+
+    public IReadOnlyList<ExternalBase> ExternalBases { get; init; } = [];
 }
 
 /// <summary>
@@ -28,7 +33,7 @@ internal sealed record DocumentResult(
 /// containment/hierarchy edges; bodies produce call and reference edges via the semantic model.
 /// Nodes for edge endpoints in other files are emitted too — the graph deduplicates by id.
 /// </summary>
-internal sealed class DocumentWalker
+internal sealed partial class DocumentWalker
 {
     private readonly SemanticModel _model;
     private readonly string _projectNodeId;
@@ -44,6 +49,7 @@ internal sealed class DocumentWalker
     private readonly List<Disclosure> _disclosures = [];
     private readonly List<AttributeUsage> _attributeUsages = [];
     private readonly List<DiRegistration> _diRegistrations = [];
+    private readonly List<ExternalBase> _externalBases = [];
     private readonly Dictionary<(string Caller, string Target), ExternalCall> _externalCalls = [];
     private readonly Dictionary<IMethodSymbol, string> _externalTargetFqns = new(SymbolEqualityComparer.Default);
     private readonly string _projectName;
@@ -75,10 +81,12 @@ internal sealed class DocumentWalker
         walker.Visit(root);
         return new DocumentResult(walker._nodes, walker._edges, walker._warnings)
         {
+            MappingPairs = walker._mappingPairs,
             Disclosures = walker._disclosures,
             AttributeUsages = walker._attributeUsages,
             DiRegistrations = walker._diRegistrations,
             ExternalCalls = [.. walker._externalCalls.Values],
+            ExternalBases = walker._externalBases,
         };
     }
 
@@ -175,6 +183,61 @@ internal sealed class DocumentWalker
         foreach (var contract in symbol.Interfaces)
         {
             AddTypeEdge(node, contract, RelationshipKind.Implements);
+        }
+
+        RecordExternalBases(declaration, symbol, node);
+    }
+
+    /// <summary>
+    /// Schema v3 (get_type_hierarchy "up"): a base-list entry naming a type outside the solution
+    /// has no node to be an Inherits/Implements edge to, so it is recorded as a fact by FQN —
+    /// before, such a type's hierarchy read as if it had no base at all. Read from this
+    /// declaration's own base list, so each part of a partial type records what it writes, at the
+    /// place it is written. An entry that does not bind is recorded as "unresolved:{as written}"
+    /// rather than dropped; whether it is a class or an interface is then not claimed.
+    /// </summary>
+    private void RecordExternalBases(SyntaxNode declaration, INamedTypeSymbol symbol, SymbolNode node)
+    {
+        if (symbol.TypeKind == TypeKind.Enum || declaration is not BaseTypeDeclarationSyntax { BaseList: { } baseList })
+        {
+            return;
+        }
+
+        foreach (var entry in baseList.Types)
+        {
+            var type = _model.GetTypeInfo(entry.Type, _cancellationToken).Type as INamedTypeSymbol;
+            string file = entry.SyntaxTree.FilePath;
+            if (type is null || type.TypeKind == TypeKind.Error)
+            {
+                _externalBases.Add(new ExternalBase(
+                    node.Id, ExternalBaseKinds.UnresolvedPrefix + entry.Type.ToString(), string.Empty, null, ExternalBaseKinds.Unresolved, file, entry.SpanStart));
+                continue;
+            }
+
+            // Only what the base list writes is read, so a record's synthesized IEquatable<itself>
+            // (which SymbolFacts.MemberFlagsOf has to exclude by hand) never appears here.
+            var definition = type.OriginalDefinition;
+            if (SymbolFacts.IsInSource(definition))
+            {
+                continue;
+            }
+
+            // The definition is the lookup key (find_implementations by IComparable<T> finds every
+            // user); the constructed form is what this type actually derives from (IComparable<Order>),
+            // which is what a hierarchy should show. Kept only when it reads differently.
+            string definitionFqn = definition.ToDisplayString(SymbolFacts.FqnFormat);
+            string constructedFqn = type.ToDisplayString(SymbolFacts.FqnFormat);
+            _externalBases.Add(new ExternalBase(
+                node.Id,
+                definitionFqn,
+                definition.ContainingNamespace is { IsGlobalNamespace: false } ns ? ns.ToDisplayString() : string.Empty,
+                definition.ContainingAssembly?.Name,
+                type.TypeKind == TypeKind.Interface ? ExternalBaseKinds.Interface : ExternalBaseKinds.BaseClass,
+                file,
+                entry.SpanStart)
+            {
+                ConstructedFqn = string.Equals(constructedFqn, definitionFqn, StringComparison.Ordinal) ? null : constructedFqn,
+            });
         }
     }
 
@@ -277,6 +340,8 @@ internal sealed class DocumentWalker
                 _projectName));
         }
 
+        RecordMappingPair(invocation, method);
+
         // Minimal-API endpoint registrations (Map* calls) would otherwise die at the external-target
         // early return below — the framework Map* is not in source. Handled additively, before the
         // un-reduction: EndpointFacts maps arguments to parameters on the symbol exactly as resolved.
@@ -305,9 +370,23 @@ internal sealed class DocumentWalker
 
         if (GetEnclosingMemberNode(invocation) is { } source)
         {
-            _edges.Add(new RelationshipEdge(source.Id, target.Id, RelationshipKind.Calls));
+            _edges.Add(new RelationshipEdge(source.Id, target.Id, RelationshipKind.Calls) { Location = At(InvokedName(invocation)) });
         }
     }
+
+    /// <summary>
+    /// The syntax naming the invoked method — <c>Total</c> in <c>_totals.Total(id)</c> — so a call
+    /// in a fluent chain is placed on its own line, not on the line where the chain starts.
+    /// </summary>
+    private static SyntaxNode InvokedName(InvocationExpressionSyntax invocation) => invocation.Expression switch
+    {
+        MemberAccessExpressionSyntax access => access.Name,
+        MemberBindingExpressionSyntax binding => binding.Name,
+        var expression => expression,
+    };
+
+    /// <summary>The location an edge records for the reference written at <paramref name="syntax"/> (schema v3).</summary>
+    private static EdgeLocation At(SyntaxNode syntax) => new(syntax.SyntaxTree.FilePath, syntax.SpanStart);
 
     /// <summary>
     /// v0.14.0 (find_callers_of_external, docs/EXPANSION-SPECS.md §7): a call into a symbol
@@ -522,7 +601,7 @@ internal sealed class DocumentWalker
 
         if (GetEnclosingMemberNode(creation) is { } source)
         {
-            _edges.Add(new RelationshipEdge(source.Id, target.Id, RelationshipKind.References));
+            _edges.Add(new RelationshipEdge(source.Id, target.Id, RelationshipKind.References) { Location = At(creation) });
         }
     }
 
@@ -556,7 +635,7 @@ internal sealed class DocumentWalker
         {
             if (source.Id != target.Id)
             {
-                _edges.Add(new RelationshipEdge(source.Id, target.Id, RelationshipKind.References));
+                _edges.Add(new RelationshipEdge(source.Id, target.Id, RelationshipKind.References) { Location = At(name) });
             }
 
             return;
@@ -570,7 +649,7 @@ internal sealed class DocumentWalker
         // re-analysis — acceptable for a rare declaration shape, documented in the report.
         if (IsInsideAssemblyLevelAttribute(name))
         {
-            _edges.Add(new RelationshipEdge(_projectNodeId, target.Id, RelationshipKind.References));
+            _edges.Add(new RelationshipEdge(_projectNodeId, target.Id, RelationshipKind.References) { Location = At(name) });
         }
     }
 

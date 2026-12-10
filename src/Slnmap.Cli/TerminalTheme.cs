@@ -124,6 +124,34 @@ internal static class CliFormat
         return $"{utc.ToString("dd MMM yyyy, HH:mm", CultureInfo.InvariantCulture)} UTC — {Relative(utc)}";
     }
 
+    /// <summary>
+    /// A byte count as a memory figure is read: "2.1 GB" from 1 GB up (one decimal), "512 MB" below
+    /// it, "640 KB" below that. Binary units (1 KB = 1024 bytes), as task managers report memory.
+    /// </summary>
+    public static string Bytes(long bytes)
+    {
+        const long Kb = 1024;
+        const long Mb = Kb * 1024;
+        const long Gb = Mb * 1024;
+        bytes = Math.Max(bytes, 0);
+        return bytes switch
+        {
+            >= Gb => $"{((double)bytes / Gb).ToString("0.0", CultureInfo.InvariantCulture)} GB",
+            >= Mb => $"{(bytes / Mb).ToString(CultureInfo.InvariantCulture)} MB",
+            _ => $"{(bytes / Kb).ToString(CultureInfo.InvariantCulture)} KB",
+        };
+    }
+
+    /// <summary>
+    /// The "Memory:" summary value of a finished run — how much RAM it needed: the process's peak
+    /// working set ("2.1 GB peak"). Where the OS reports no peak (zero), the working set at the end
+    /// stands in and says so; null when neither is known, and the line is left out.
+    /// </summary>
+    public static string? PeakMemory(long peakWorkingSetBytes, long currentWorkingSetBytes) =>
+        peakWorkingSetBytes > 0 ? $"{Bytes(peakWorkingSetBytes)} peak"
+        : currentWorkingSetBytes > 0 ? $"{Bytes(currentWorkingSetBytes)} at the end (this OS reports no peak)"
+        : null;
+
     private static string Relative(DateTimeOffset utc)
     {
         var age = DateTimeOffset.UtcNow - utc;
