@@ -89,7 +89,9 @@ public static class SlnmapTools
         "explicit-interface-ness; if several symbols share the FQN, usages of all are reported. " +
         "By default only direct usages count; set includeImplementations to also count usages of " +
         "the types that implement/derive from the symbol, or of the matching member on each of them " +
-        "(each such usage says which implementation it came through). On a property or field, the first " +
+        "(each such usage says which implementation it came through). A type naming the symbol as its " +
+        "direct base is tagged [inherits] or [implements]; a member that never writes the name (var, " +
+        "target-typed new()) is tagged [implicit]. On a property or field, the first " +
         "page adds a separate section listing the Mapster/AutoMapper mapping sites that may read it by " +
         "name (inferred, not counted as usages). " +
         "Example: {\"fqn\": \"Fixture.Lib.IShape.Area()\", \"includeImplementations\": true}")]

@@ -245,12 +245,14 @@ public sealed class EdgeLocationAndExternalBaseAnalysisTests : IClassFixture<Ana
     }
 
     [Fact]
-    public void CallAndReferenceEdges_CarryALocation_StructuralEdgesDoNot()
+    public void CallReferenceAndBaseListEdges_CarryALocation_ContainmentDoesNot()
     {
-        Assert.All(Graph.Edges.Where(e => e.Kind is RelationshipKind.Contains or RelationshipKind.Inherits or RelationshipKind.Implements),
-            e => Assert.Null(e.Location));
+        Assert.All(Graph.Edges.Where(e => e.Kind is RelationshipKind.Contains), e => Assert.Null(e.Location));
         Assert.All(Graph.Edges.Where(e => e.Kind is RelationshipKind.Calls), e => Assert.NotNull(e.Location));
         Assert.All(Graph.Edges.Where(e => e.Kind is RelationshipKind.References), e => Assert.NotNull(e.Location));
+
+        // Inherits/Implements carry the base-list entry that writes them (find_usages prints it).
+        Assert.All(Graph.Edges.Where(e => e.Kind is RelationshipKind.Inherits or RelationshipKind.Implements), e => Assert.NotNull(e.Location));
     }
 }
 

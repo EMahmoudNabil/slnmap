@@ -174,18 +174,43 @@ internal sealed partial class DocumentWalker
 
         AddContainment(symbol, node);
 
+        // Inherits/Implements edges carry the base-list entry that writes them, so find_usages can
+        // print the line; a partial part that does not write the base adds the edge without one.
+        var written = WrittenBases(declaration, symbol);
+
         // SpecialType filters out object, ValueType, Enum, and Delegate base classes.
         if (symbol.BaseType is { SpecialType: SpecialType.None } baseType)
         {
-            AddTypeEdge(node, baseType, RelationshipKind.Inherits);
+            AddTypeEdge(node, baseType, RelationshipKind.Inherits, written);
         }
 
         foreach (var contract in symbol.Interfaces)
         {
-            AddTypeEdge(node, contract, RelationshipKind.Implements);
+            AddTypeEdge(node, contract, RelationshipKind.Implements, written);
         }
 
-        RecordExternalBases(declaration, symbol, node);
+        RecordExternalBases(symbol, node, written);
+    }
+
+    /// <summary>
+    /// This declaration's own base-list entries with the type each binds to (null when it does not
+    /// bind), in source order. Empty for an enum (its base list is the underlying integral type) and
+    /// for a declaration without a base list.
+    /// </summary>
+    private List<(BaseTypeSyntax Entry, INamedTypeSymbol? Type)> WrittenBases(SyntaxNode declaration, INamedTypeSymbol symbol)
+    {
+        var written = new List<(BaseTypeSyntax, INamedTypeSymbol?)>();
+        if (symbol.TypeKind == TypeKind.Enum || declaration is not BaseTypeDeclarationSyntax { BaseList: { } baseList })
+        {
+            return written;
+        }
+
+        foreach (var entry in baseList.Types)
+        {
+            written.Add((entry, _model.GetTypeInfo(entry.Type, _cancellationToken).Type as INamedTypeSymbol));
+        }
+
+        return written;
     }
 
     /// <summary>
@@ -196,16 +221,15 @@ internal sealed partial class DocumentWalker
     /// place it is written. An entry that does not bind is recorded as "unresolved:{as written}"
     /// rather than dropped; whether it is a class or an interface is then not claimed.
     /// </summary>
-    private void RecordExternalBases(SyntaxNode declaration, INamedTypeSymbol symbol, SymbolNode node)
+    private void RecordExternalBases(INamedTypeSymbol symbol, SymbolNode node, List<(BaseTypeSyntax Entry, INamedTypeSymbol? Type)> written)
     {
-        if (symbol.TypeKind == TypeKind.Enum || declaration is not BaseTypeDeclarationSyntax { BaseList: { } baseList })
+        if (symbol.TypeKind == TypeKind.Enum)
         {
             return;
         }
 
-        foreach (var entry in baseList.Types)
+        foreach (var (entry, type) in written)
         {
-            var type = _model.GetTypeInfo(entry.Type, _cancellationToken).Type as INamedTypeSymbol;
             string file = entry.SyntaxTree.FilePath;
             if (type is null || type.TypeKind == TypeKind.Error)
             {
@@ -241,12 +265,24 @@ internal sealed partial class DocumentWalker
         }
     }
 
-    private void AddTypeEdge(SymbolNode source, INamedTypeSymbol target, RelationshipKind kind)
+    private void AddTypeEdge(SymbolNode source, INamedTypeSymbol target, RelationshipKind kind, List<(BaseTypeSyntax Entry, INamedTypeSymbol? Type)> written)
     {
-        if (GetOrCreateNode(target) is { } targetNode)
+        if (GetOrCreateNode(target) is not { } targetNode)
         {
-            _edges.Add(new RelationshipEdge(source.Id, targetNode.Id, kind));
+            return;
         }
+
+        EdgeLocation? location = null;
+        foreach (var (entry, type) in written)
+        {
+            if (SymbolEqualityComparer.Default.Equals(type, target))
+            {
+                location = At(entry.Type);
+                break;
+            }
+        }
+
+        _edges.Add(new RelationshipEdge(source.Id, targetNode.Id, kind) { Location = location });
     }
 
     private void AddContainment(INamedTypeSymbol symbol, SymbolNode node)
@@ -601,13 +637,18 @@ internal sealed partial class DocumentWalker
 
         if (GetEnclosingMemberNode(creation) is { } source)
         {
-            _edges.Add(new RelationshipEdge(source.Id, target.Id, RelationshipKind.References) { Location = At(creation) });
+            // A target-typed new() does not write the type's name (schema v4).
+            _edges.Add(new RelationshipEdge(source.Id, target.Id, RelationshipKind.References)
+            {
+                Location = At(creation),
+                IsImplicit = creation is ImplicitObjectCreationExpressionSyntax,
+            });
         }
     }
 
     private void HandleNameReference(SimpleNameSyntax name)
     {
-        if (IsNonExpressionContext(name) || IsInvocationTarget(name))
+        if (IsNonExpressionContext(name) || IsInvocationTarget(name) || IsBaseListEntryType(name))
         {
             return;
         }
@@ -635,7 +676,12 @@ internal sealed partial class DocumentWalker
         {
             if (source.Id != target.Id)
             {
-                _edges.Add(new RelationshipEdge(source.Id, target.Id, RelationshipKind.References) { Location = At(name) });
+                // `var` binds to the inferred type but does not write its name (schema v4).
+                _edges.Add(new RelationshipEdge(source.Id, target.Id, RelationshipKind.References)
+                {
+                    Location = At(name),
+                    IsImplicit = name is IdentifierNameSyntax { IsVar: true } && symbol is INamedTypeSymbol { Name: not "var" },
+                });
             }
 
             return;
@@ -707,6 +753,23 @@ internal sealed partial class DocumentWalker
         };
     }
 
+    /// <summary>
+    /// The type a base-list entry names — <c>IRequestHandler</c> in
+    /// <c>: IRequestHandler&lt;PlaceOrderCommand, PlaceOrderResultDto&gt;</c> — is the declaring
+    /// type's Inherits/Implements edge, which carries the entry's location; it is not also a
+    /// References edge. The names nested inside it (its type arguments) are.
+    /// </summary>
+    private static bool IsBaseListEntryType(SimpleNameSyntax name)
+    {
+        SyntaxNode type = name;
+        while (type.Parent is QualifiedNameSyntax qualified && qualified.Right == type)
+        {
+            type = qualified;
+        }
+
+        return type.Parent is BaseTypeSyntax { Parent: BaseListSyntax } entry && entry.Type == type;
+    }
+
     private static bool IsInvocationTarget(SimpleNameSyntax name)
     {
         SyntaxNode expression = name;
@@ -741,6 +804,13 @@ internal sealed partial class DocumentWalker
     /// </remarks>
     private SymbolNode? GetEnclosingMemberNode(SyntaxNode syntax)
     {
+        if (DeclarationWhoseHeaderContains(syntax) is { } header)
+        {
+            return _model.GetDeclaredSymbol(header, _cancellationToken) is { } declaredType
+                ? GetOrCreateNode(declaredType)
+                : null;
+        }
+
         for (var ancestor = syntax.Parent; ancestor is not null; ancestor = ancestor.Parent)
         {
             if (ancestor is not (BaseMethodDeclarationSyntax or BasePropertyDeclarationSyntax))
@@ -802,6 +872,39 @@ internal sealed partial class DocumentWalker
             }
 
             symbol = symbol.ContainingSymbol;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// The type or delegate declaration whose HEADER holds <paramref name="syntax"/>: its base list,
+    /// a primary constructor's parameter list, its type-parameter constraints, or anywhere in a
+    /// delegate's signature. A reference written there belongs to that type, but
+    /// <see cref="SemanticModel.GetEnclosingSymbol"/> resolves such a position to what CONTAINS the
+    /// type — its namespace (the reference was dropped) or, for a nested type, the outer type (it
+    /// was pinned on the wrong one). Null anywhere else, including the arguments a primary
+    /// constructor passes to its base (<c>: OrderBase(clock)</c>): those are expressions, and keep
+    /// the semantic answer.
+    /// </summary>
+    private static SyntaxNode? DeclarationWhoseHeaderContains(SyntaxNode syntax)
+    {
+        for (var ancestor = syntax.Parent; ancestor is not null; ancestor = ancestor.Parent)
+        {
+            switch (ancestor)
+            {
+                case ArgumentListSyntax { Parent: PrimaryConstructorBaseTypeSyntax }:
+                    return null;
+                case DelegateDeclarationSyntax:
+                    return ancestor;
+                case TypeDeclarationSyntax type:
+                    bool inHeader = type.BaseList?.Span.Contains(syntax.Span) == true
+                        || type.ParameterList?.Span.Contains(syntax.Span) == true
+                        || type.ConstraintClauses.Any(clause => clause.Span.Contains(syntax.Span));
+                    return inHeader ? ancestor : null;
+                case MemberDeclarationSyntax:
+                    return null;
+            }
         }
 
         return null;
