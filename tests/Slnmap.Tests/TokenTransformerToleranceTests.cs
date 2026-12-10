@@ -186,6 +186,13 @@ public sealed class TokenTransformerToleranceTests : IDisposable
         Assert.Contains(
             DisclosureKinds.TokenSegmentsDetail("GET /api/Status", [1]),
             plain.Graph.Disclosures.Where(d => d.Kind == DisclosureKinds.TokenSegments).Select(d => d.Detail));
+        // A '/' inside a parameter before the tokens is not a segment boundary: the indexes are
+        // the skeleton's, where the regex parameter is one segment (it used to say [3, 4]).
+        const string sellerFiles = @"GET /api/{seller:regex(^acme/\w+$)}/SellerFiles/Latest";
+        Assert.Contains(
+            DisclosureKinds.TokenSegmentsDetail(sellerFiles, [2, 3]),
+            plain.Graph.Disclosures.Where(d => d.Kind == DisclosureKinds.TokenSegments).Select(d => d.Detail));
+        Assert.Equal("api/{x}/sellerfiles/latest", RouteTemplate.Normalize(sellerFiles["GET ".Length..]));
 
         var prefixed = await new RoslynSolutionAnalyzer(options: new Slnmap.Core.Analysis.AnalysisOptions("api/v2"))
             .AnalyzeAsync(TestPaths.FixtureSolution);

@@ -573,12 +573,14 @@ public static class CrossStackLinker
     /// applied. If the call site's own segment there is itself a hole, no concrete value is
     /// known and precedence has nothing to compare against — this deliberately returns null
     /// (the caller falls through to a set edge), the same outcome as true fan-out. This is NOT a
-    /// general ASP.NET route-precedence engine (no custom-constraint ranking) — the measured real
-    /// data never needed one (investigation §Q6).
+    /// general ASP.NET route-precedence engine (a custom or unknown constraint is never ranked on,
+    /// nor is a catch-all's constraint) — the measured real data never needed one (investigation §Q6).
     ///
     /// Candidates are compared by what binds each of the call's segments: a literal ranks before a
-    /// parameter, and a parameter before a catch-all (<c>{*path}</c>), as in ASP.NET's own route
-    /// precedence — so <c>/api/files/{id}</c> and <c>/api/files/readme</c> both win over
+    /// complex segment or a constrained parameter, those before an unconstrained parameter, and a
+    /// parameter before a catch-all (<c>{*path}</c>), as in ASP.NET's own route precedence
+    /// (<see cref="PrecedenceRank"/>) — so <c>/api/orders/{orderId:int}</c> wins over
+    /// <c>/api/orders/{slug}</c> for <c>/api/orders/42</c>, and <c>/api/files/{id}</c> and <c>/api/files/readme</c> both win over
     /// <c>/api/files/{*path}</c> for <c>/api/files/readme</c>. Past the call's last segment, a
     /// template that ends there ranks before one with an optional segment left out
     /// (<c>/api/orders</c> beats <c>/api/orders/{id?}</c> for <c>/api/orders</c>) — the call's
@@ -588,10 +590,20 @@ public static class CrossStackLinker
     {
         string[] callSegments = callSkeleton.Split('/');
         var withSegments = candidates
-            .Select(c => (Node: c, Segments: RouteTemplate.SegmentBindings(RouteTemplate.Normalize(c.Name), callSegments.Length)))
+            .Select(c =>
+            {
+                string[] bindings = RouteTemplate.SegmentBindings(RouteTemplate.Normalize(c.Name), callSegments.Length);
+                var constraints = RouteConstraints.Parse(c.Name);
+                string[] ranked = bindings
+                    .Select((binding, i) => binding + PrecedenceRank(binding, i, callSegments, constraints))
+                    .ToArray();
+                return (Node: c, Segments: ranked);
+            })
             .ToList();
         int width = withSegments.Max(c => c.Segments.Length);
 
+        // A position differs when what binds there differs — or only its rank does
+        // ({orderId:int} and {slug} share the skeleton token {x}).
         var diffPositions = Enumerable.Range(0, width)
             .Where(i => withSegments.Select(c => BindingAt(c.Segments, i)).Distinct().Count() > 1)
             .ToList();
@@ -612,7 +624,7 @@ public static class CrossStackLinker
         // Score each candidate at each differing position; the candidate with the
         // lexicographically smallest score wins IF it is the unique minimum.
         var scored = withSegments
-            .Select(c => (c.Node, ScoreKey: string.Concat(diffPositions.Select(i => PrecedenceRank(BindingAt(c.Segments, i))))))
+            .Select(c => (c.Node, ScoreKey: string.Concat(diffPositions.Select(i => RankAt(c.Segments, i)))))
             .OrderBy(c => c.ScoreKey, StringComparer.Ordinal)
             .ToList();
 
@@ -620,16 +632,31 @@ public static class CrossStackLinker
         return winners.Count == 1 ? winners[0].Node : null;
     }
 
-    /// <summary>What binds path position <paramref name="i"/> in a candidate; empty past the template's end.</summary>
-    private static string BindingAt(string[] bindings, int i) => i < bindings.Length ? bindings[i] : string.Empty;
+    /// <summary>What binds path position <paramref name="i"/> in a candidate, rank last; empty past the template's end.</summary>
+    private static string BindingAt(string[] rankedBindings, int i) => i < rankedBindings.Length ? rankedBindings[i] : string.Empty;
 
-    /// <summary>0: a literal (or the template's end), 1: a parameter, 2: a catch-all — lower wins.</summary>
-    private static char PrecedenceRank(string binding) => binding switch
+    /// <summary>The rank of what binds path position <paramref name="i"/>; past the template's end it ranks as a literal.</summary>
+    private static char RankAt(string[] rankedBindings, int i) => i < rankedBindings.Length ? rankedBindings[i][^1] : '0';
+
+    /// <summary>
+    /// ASP.NET Core's inbound route precedence for what binds the call's segment at
+    /// <paramref name="i"/> — lower wins: 0 a literal (or a position past the call's end, where
+    /// the template's own segment is left out), 1 a complex segment (<c>{name}.{ext}</c>) or a
+    /// parameter whose constraints were all checked against the call's value
+    /// (<c>{orderId:int}</c>), 2 any other parameter (an unknown or custom constraint might reject
+    /// the value at runtime, so it is not ranked on), 3 a catch-all.
+    /// </summary>
+    private static char PrecedenceRank(string binding, int i, string[] callSegments, RouteConstraints? constraints)
     {
-        RouteTemplate.CatchAllToken => '2',
-        RouteTemplate.ParameterToken or RouteTemplate.OptionalToken => '1',
-        _ => '0',
-    };
+        string? value = i < callSegments.Length ? callSegments[i] : null;
+        return binding switch
+        {
+            RouteTemplate.CatchAllToken => '3',
+            RouteTemplate.ParameterToken or RouteTemplate.OptionalToken =>
+                value is not null && constraints is not null && constraints.IsVerifiedConstrained(i, value) ? '1' : '2',
+            _ => value is not null && constraints is not null && constraints.ComplexSegmentAccepts(i, value) ? '1' : '0',
+        };
+    }
 
     /// <summary>
     /// When BOTH of a call site's candidate paths (as-is and with the base path applied or

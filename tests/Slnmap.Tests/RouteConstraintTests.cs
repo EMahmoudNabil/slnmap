@@ -124,10 +124,16 @@ public sealed class RouteConstraintTests : IAsyncLifetime
     [InlineData("/api/orders/status-options")]
     [InlineData("/api/orders/{*rest}")]
     [InlineData("/api/orders/{slug:storeCode}")]
-    [InlineData("/api/files/{fileId:int}.pdf")]
     [InlineData("")]
     public void Parse_IsNull_WhenNothingIsCheckable(string template) =>
         Assert.Null(RouteConstraints.Parse(template));
+
+    [Theory]
+    // A complex segment is checkable: its literals and its parameters' constraints are matched.
+    [InlineData("/api/files/{fileId:int}.pdf")]
+    [InlineData("/api/files/{name}.{ext}")]
+    public void Parse_IsNotNull_ForAComplexSegment(string template) =>
+        Assert.NotNull(RouteConstraints.Parse(template));
 
     [Fact]
     public void MatchesWithTokenTolerance_AppliesConstraintsToo()
