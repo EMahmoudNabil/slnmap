@@ -6,6 +6,11 @@
     "root": ".",
     "tsconfig": "tsconfig.json"
   },
+  "exclusions": {
+    "patterns": [],
+    "excludedFileCount": 0,
+    "unmatchedPatterns": []
+  },
   "stats": {
     "resolvedCount": 8,
     "unresolvedCount": 7,

@@ -1,5 +1,6 @@
 using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis;
+using Slnmap.Core.Routing;
 
 namespace Slnmap.Analysis;
 
@@ -388,10 +389,14 @@ internal static partial class ControllerEndpointFacts
     /// <summary>A character no route template or C# identifier contains.</summary>
     private const char TokenMarker = '';
 
-    /// <summary>Indexes of the '/'-separated segments of a marked, composed route that contain a token value.</summary>
+    /// <summary>
+    /// Indexes of the segments of a marked, composed route that contain a token value — split the
+    /// way the query side's skeleton splits them (<see cref="RouteTemplateText.PathSegments"/>),
+    /// so a <c>/</c> inside a parameter before the token (a regex constraint) does not shift them.
+    /// </summary>
     private static IReadOnlyList<int> TokenSegmentIndexes(string markedComposed)
     {
-        string[] segments = markedComposed.Trim('/').Split('/');
+        string[] segments = RouteTemplateText.PathSegments(markedComposed);
         var indexes = new List<int>();
         for (int i = 0; i < segments.Length; i++)
         {

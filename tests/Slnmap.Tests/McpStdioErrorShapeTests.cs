@@ -55,8 +55,8 @@ public sealed class McpStdioErrorShapeTests : IClassFixture<AnalyzedFixtureGraph
 
         // Rules 3/4: the offending parameter, the valid list, and a corrective sentence.
         Assert.Equal("symbol", payload.GetProperty("invalid_parameter").GetString());
-        // v0.16.0 added the optional includeImplementations; fqn is still the only required one.
-        Assert.Equal(["fqn", "includeImplementations"], payload.GetProperty("valid_parameters").EnumerateArray().Select(static p => p.GetString()!).ToArray());
+        // v0.16.0 added the optional includeImplementations, then offset (paging); fqn is still the only required one.
+        Assert.Equal(["fqn", "includeImplementations", "offset"], payload.GetProperty("valid_parameters").EnumerateArray().Select(static p => p.GetString()!).ToArray());
         Assert.Contains("unknown parameter 'symbol'", payload.GetProperty("message").GetString(), StringComparison.Ordinal);
         Assert.Contains("fqn (required", payload.GetProperty("message").GetString(), StringComparison.Ordinal);
     }
@@ -131,6 +131,82 @@ public sealed class McpStdioErrorShapeTests : IClassFixture<AnalyzedFixtureGraph
         var failure = await server.CallToolAsync("find_usages", "{\"symbol\": \"Fixture.Lib.Circle.Area()\"}");
         string failureText = failure.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
         McpFailureShapeTests.AssertFailureShape(failureText, ToolFailure.CodeInvalidParameter, ToolFailure.HintFixCall);
+    }
+
+    [Fact]
+    public async Task StaleGraph_HeadMovedOffTheRecordedCommit_PrefixesEverySuccess_AndLeavesFailurePayloadsParseable()
+    {
+        // A graph recorded at a commit this checkout is not on. Needs a real HEAD to
+        // compare against — the slnmap checkout the tests run from.
+        var head = await new Slnmap.Core.Provenance.GitCommandReader().ReadAsync(TestPaths.RepoRoot, includeDirty: false);
+        if (head is null)
+        {
+            return; // a source drop or no git here; StaleGraphNoteTests covers the logic without git
+        }
+
+        const string recorded = "1111111111111111111111111111111111111111";
+        string db = await CopyWithProvenanceAsync("stale.db", head.RepoRoot, recorded);
+        using var server = StartServer(db);
+        await server.InitializeAsync();
+
+        string expected = $"Warning: the graph was built at 111111111111 on feature/demo (dirty); HEAD is now {head.Describe()}";
+        var success = await server.CallToolAsync("find_symbol", "{\"query\": \"Circle\"}");
+        string text = success.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
+        Assert.StartsWith(expected, text, StringComparison.Ordinal);
+        Assert.Contains("Circle", text, StringComparison.Ordinal); // the answer itself follows the note
+
+        // The answers a stale graph gets most wrong — a negative — carry it too.
+        var negative = await server.CallToolAsync("find_symbol", "{\"query\": \"NoSuchSymbolAnywhere\"}");
+        string negativeText = negative.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
+        Assert.StartsWith(expected, negativeText, StringComparison.Ordinal);
+        Assert.Contains("No symbols match", negativeText, StringComparison.Ordinal);
+
+        var failure = await server.CallToolAsync("find_usages", "{\"symbol\": \"Fixture.Lib.Circle.Area()\"}");
+        string failureText = failure.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
+        McpFailureShapeTests.AssertFailureShape(failureText, ToolFailure.CodeInvalidParameter, ToolFailure.HintFixCall);
+    }
+
+    [Fact]
+    public async Task StaleGraph_HeadStillOnTheRecordedCommit_NoWarning()
+    {
+        var head = await new Slnmap.Core.Provenance.GitCommandReader().ReadAsync(TestPaths.RepoRoot, includeDirty: false);
+        if (head is null)
+        {
+            return;
+        }
+
+        string db = await CopyWithProvenanceAsync("fresh.db", head.RepoRoot, head.Commit);
+        using var server = StartServer(db);
+        await server.InitializeAsync();
+
+        var success = await server.CallToolAsync("find_symbol", "{\"query\": \"Circle\"}");
+        string text = success.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
+        Assert.DoesNotContain("Warning: the graph was built", text, StringComparison.Ordinal);
+        Assert.Contains("Circle", text, StringComparison.Ordinal);
+    }
+
+    /// <summary>A private copy of the analyzed fixture db whose meta says it was built at <paramref name="commit"/> in <paramref name="repoRoot"/>.</summary>
+    private async Task<string> CopyWithProvenanceAsync(string name, string repoRoot, string commit)
+    {
+        string db = Path.Combine(_directory, name);
+        File.Copy(_fixture.Store.DatabasePath, db);
+        var meta = new Dictionary<string, string>(StringComparer.Ordinal);
+        Slnmap.Core.Provenance.GraphProvenance.Write(
+            meta,
+            Slnmap.Core.Provenance.ProvenanceSide.Backend,
+            new Slnmap.Core.Provenance.GitProvenance(repoRoot, commit, "feature/demo", Dirty: true));
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={db};Pooling=False");
+        await connection.OpenAsync();
+        foreach (var (key, value) in meta)
+        {
+            await using var insert = connection.CreateCommand();
+            insert.CommandText = "INSERT OR REPLACE INTO meta (key, value) VALUES ($key, $value)";
+            insert.Parameters.AddWithValue("$key", key);
+            insert.Parameters.AddWithValue("$value", value);
+            await insert.ExecuteNonQueryAsync();
+        }
+
+        return db;
     }
 
     private static StdioServer StartServer(string databasePath)

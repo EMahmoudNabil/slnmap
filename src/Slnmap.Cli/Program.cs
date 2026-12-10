@@ -6,6 +6,7 @@ using System.Reflection;
 using Slnmap.Analysis;
 using Slnmap.Core.Analysis;
 using Slnmap.Core.Graph;
+using Slnmap.Core.Provenance;
 using Slnmap.Core.Storage;
 using Slnmap.Mcp;
 using Slnmap.Storage;
@@ -139,6 +140,12 @@ analyzeCommand.SetAction(async (parseResult, cancellationToken) =>
         [MetaKeys.ControllersRouteAttributesUnresolved] = snapshot.Stats.ControllersRouteAttributesUnresolved.ToString(CultureInfo.InvariantCulture),
     };
     SetRoutePrefixMeta(meta, routePrefix);
+
+    // The commit, branch and dirty state this graph was built from, so a stale graph
+    // can say so. No git, no repository or a failing git records nothing (and drops what an
+    // earlier run recorded) — never a failed analysis.
+    await GraphProvenance.RecordAsync(meta, ProvenanceSide.Backend, new GitCommandReader(), Path.GetDirectoryName(solution) ?? solution, cancellationToken)
+        .ConfigureAwait(false);
     await store.SaveAsync(snapshot.Graph, snapshot.Files, meta, cancellationToken).ConfigureAwait(false);
     stopwatch.Stop();
 
@@ -205,6 +212,14 @@ analyzeCommand.SetAction(async (parseResult, cancellationToken) =>
     Console.WriteLine(pal.Label("Files:     ") + pal.Number(snapshot.Files.Count.ToString(CultureInfo.InvariantCulture)) + pal.Label(" hashed"));
     Console.WriteLine(pal.Label("Warnings:  ") + warningsValue);
     Console.WriteLine(pal.Label("Elapsed:   ") + pal.Success($"{stopwatch.Elapsed.TotalSeconds.ToString("F1", CultureInfo.InvariantCulture)}s"));
+
+    // How much free RAM a full analysis of this solution needs: the process's peak working set.
+    var (peakMemory, currentMemory) = ProcessMemory();
+    if (CliFormat.PeakMemory(peakMemory, currentMemory) is { } memory)
+    {
+        Console.WriteLine(pal.Label("Memory:    ") + pal.Number(memory));
+    }
+
     Console.WriteLine(pal.Label("Saved:     ") + pal.Label(store.DatabasePath));
     if (BuildLinkerStalenessNote(existingMeta) is { } linkerNote)
     {
@@ -224,22 +239,42 @@ var tsconfigOption = new Option<string?>("--tsconfig")
     Description = "Path to the tsconfig.json to use (defaults to <frontend-root>/tsconfig.json).",
 };
 
+var excludeOption = new Option<string[]>("--exclude")
+{
+    Description = "A glob, relative to <frontend-root>, of files to leave out of the walk (e.g. \"**/__tests__/**\" " +
+        "or \"e2e\"); their call sites stay out of the graph. Repeatable. Quote it so your shell doesn't expand it.",
+};
+
+var excludeTestsOption = new Option<bool>("--exclude-tests")
+{
+    Description = "Leave common test code out of the walk: " + string.Join(", ", TsArtifactFacts.TestFileGlobs) +
+        ". Off by default — test code that calls the API is a real consumer of an endpoint.",
+};
+
 var analyzeTsCommand = new Command(
     "analyze-ts",
     "Analyze a frontend project's HTTP call sites (via slnmap-ts) and merge them into the code graph.")
 {
     frontendRootArgument,
     tsconfigOption,
+    excludeOption,
+    excludeTestsOption,
     dbOption,
     verboseOption,
 };
 analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
 {
+    // Elapsed covers the whole command — the extraction (often most of it) and the storage — as
+    // link's does.
+    var stopwatch = Stopwatch.StartNew();
     string frontendRoot = Path.GetFullPath(parseResult.GetRequiredValue(frontendRootArgument));
     string db = parseResult.GetRequiredValue(dbOption);
     bool verbose = parseResult.GetValue(verboseOption);
     string tsconfig = Path.GetFullPath(
         parseResult.GetValue(tsconfigOption) ?? Path.Combine(frontendRoot, "tsconfig.json"));
+    bool excludeTests = parseResult.GetValue(excludeTestsOption);
+    var userExcludeGlobs = TsArtifactFacts.ExcludeGlobs(parseResult.GetValue(excludeOption), excludeTests: false);
+    var excludeGlobs = TsArtifactFacts.ExcludeGlobs(userExcludeGlobs, excludeTests);
 
     // Step 1: validate the root + tsconfig presence — corrective, no stack traces
     // (ts-extractor-investigation.md §Q1.1 step 1; CliErrorHandlingTests.cs conventions).
@@ -279,12 +314,21 @@ analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
     {
         // Step 3: extraction. Absolute paths throughout (§7.4's lesson — never rely on a shared
         // CWD between this process and the spawned one).
-        var (exitCode, stdout, stderr) = await RunSlnmapTsExtractAsync(frontendRoot, tsconfig, tempArtifact, cancellationToken)
+        var (exitCode, stdout, stderr) = await RunSlnmapTsExtractAsync(frontendRoot, tsconfig, tempArtifact, excludeGlobs, cancellationToken)
             .ConfigureAwait(false);
         if (exitCode != 0)
         {
             Console.Error.WriteLine(Palette.Err.Error("slnmap-ts extraction failed."));
             Console.Error.WriteLine(string.IsNullOrWhiteSpace(stderr) ? stdout : stderr);
+            if (excludeGlobs.Count > 0 && $"{stderr}\n{stdout}".Contains("unknown option '--exclude'", StringComparison.Ordinal))
+            {
+                // Only reachable when the user asked for exclusion: with no globs, no --exclude is
+                // ever passed, so an older extractor keeps working unchanged.
+                Console.Error.WriteLine(Palette.Err.Label(
+                    "This slnmap-ts predates --exclude. Update it — a slnmap-ts on PATH is used first, otherwise npx runs the pinned " +
+                    $"slnmap-ts@{PinnedSlnmapTsVersion()} — or run analyze-ts without --exclude/--exclude-tests."));
+            }
+
             if (verbose)
             {
                 Console.Error.WriteLine();
@@ -315,9 +359,10 @@ analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
             return 1;
         }
 
-        // Step 5: ingest — kind-scoped prune-and-replace (§Q1.2), reusing LoadGraphAsync/
-        // SaveAsync unmodified; every existing meta/file row is preserved explicitly (SaveAsync
-        // is a full rebuild — anything not passed back in is lost).
+        // Step 5: ingest — kind-scoped prune-and-replace (§Q1.2), applied in place: only the
+        // frontend nodes, the edges of the ones that disappear, and this verb's meta keys are
+        // written, in one transaction. The rest of the graph is neither loaded nor rewritten
+        // (TsArtifactFacts.MergeIntoGraph is the in-memory statement of the same rule).
         await using var store = new SqliteGraphStore(db);
         await store.InitializeAsync(cancellationToken).ConfigureAwait(false);
         var existingMeta = await store.GetMetaAsync(cancellationToken).ConfigureAwait(false);
@@ -327,22 +372,42 @@ analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
             return 1;
         }
 
-        var existingGraph = await store.LoadGraphAsync(cancellationToken).ConfigureAwait(false);
-        var existingFiles = await store.GetFileHashesAsync(cancellationToken).ConfigureAwait(false);
-
         var newNodes = TsArtifactFacts.BuildNodes(artifact, frontendRoot);
-        var mergedGraph = TsArtifactFacts.MergeIntoGraph(existingGraph, newNodes);
-
         string? orderingNote = BuildOrderingNote(existingMeta);
 
-        var mergedMeta = new Dictionary<string, string>(existingMeta, StringComparer.Ordinal)
+        var metaUpdates = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             [MetaKeys.FrontendLastAnalyzed] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
             [MetaKeys.FrontendUnresolvedCallSites] = (artifact.Stats?.UnresolvedCount ?? 0).ToString(CultureInfo.InvariantCulture),
         };
-        var fileRecords = existingFiles.Select(pair => new FileRecord(pair.Key, pair.Value)).ToList();
 
-        await store.SaveAsync(mergedGraph, fileRecords, mergedMeta, cancellationToken).ConfigureAwait(false);
+        // The frontend's own repository state — it may be a different repository than the
+        // solution's. Recorded best-effort, exactly like analyze's.
+        await GraphProvenance.RecordAsync(metaUpdates, ProvenanceSide.Frontend, new GitCommandReader(), frontendRoot, cancellationToken)
+            .ConfigureAwait(false);
+
+        // Each run states its own exclusions: a run without --exclude clears the last run's, so
+        // the frontend listings never claim files were left out of a graph that has them all.
+        if (excludeGlobs.Count > 0)
+        {
+            metaUpdates[MetaKeys.FrontendExcludePatterns] = string.Join('\n', excludeGlobs);
+            if (artifact.Exclusions is { } reported)
+            {
+                metaUpdates[MetaKeys.FrontendExcludedFiles] = reported.ExcludedFileCount.ToString(CultureInfo.InvariantCulture);
+            }
+        }
+
+        // The meta is updated in place, not rebuilt, so a key this verb owns but has no value for
+        // this run — no git here, nothing excluded — is removed explicitly: an earlier run's commit
+        // or exclusions must not outlive it.
+        var metaRemovals = GraphProvenance.KeysOf(ProvenanceSide.Frontend)
+            .Append(MetaKeys.FrontendExcludePatterns)
+            .Append(MetaKeys.FrontendExcludedFiles)
+            .Where(key => !metaUpdates.ContainsKey(key))
+            .ToList();
+
+        await store.ReplaceNodesAsync(TsArtifactFacts.NodeKinds, newNodes, metaUpdates, metaRemovals, cancellationToken).ConfigureAwait(false);
+        stopwatch.Stop();
 
         // Step 6: summary, in the existing style.
         var pal = Palette.Out;
@@ -364,6 +429,40 @@ analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
             }
         }
 
+        if (excludeGlobs.Count > 0)
+        {
+            string source = (excludeTests, userExcludeGlobs.Count) switch
+            {
+                (true, 0) => "--exclude-tests",
+                (true, int n) => $"--exclude-tests + {n} --exclude glob(s)",
+                (false, int n) => $"{n} --exclude glob(s)",
+            };
+            Console.WriteLine(artifact.Exclusions is { } exclusions
+                ? pal.Label("Excluded:  ")
+                    + pal.Number(exclusions.ExcludedFileCount.ToString(CultureInfo.InvariantCulture))
+                    + pal.Label($" file(s) not walked ({source})")
+                : pal.Label($"Excluded:  unknown — this slnmap-ts did not report how many files {source} matched"));
+
+            if (verbose)
+            {
+                foreach (string glob in excludeGlobs)
+                {
+                    Console.WriteLine(pal.Label($"    {glob}"));
+                }
+            }
+
+            // A user glob that matched nothing is usually a typo or a path relative to the wrong
+            // root; say so. The built-in --exclude-tests globs are not reported — most projects
+            // use only one or two of those conventions.
+            foreach (string unmatched in artifact.Exclusions?.UnmatchedPatterns ?? [])
+            {
+                if (userExcludeGlobs.Contains(unmatched, StringComparer.Ordinal))
+                {
+                    Console.WriteLine(pal.Label($"Note: --exclude '{unmatched}' matched no files under {frontendRoot}."));
+                }
+            }
+        }
+
         if (orderingNote is not null)
         {
             Console.WriteLine(pal.Label(orderingNote));
@@ -374,6 +473,7 @@ analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
             Console.WriteLine(pal.Label(linkerNote));
         }
 
+        Console.WriteLine(pal.Label("Elapsed:   ") + pal.Success($"{stopwatch.Elapsed.TotalSeconds.ToString("F1", CultureInfo.InvariantCulture)}s"));
         Console.WriteLine(pal.Label("Saved:     ") + pal.Label(store.DatabasePath));
         return 0;
     }
@@ -415,6 +515,9 @@ linkCommand.SetAction(async (parseResult, cancellationToken) =>
         return 1;
     }
 
+    // Elapsed covers the whole command — reading the graph and writing the edges included, not
+    // just the in-memory linking (which is the smallest part on a large graph).
+    var stopwatch = Stopwatch.StartNew();
     await store.InitializeAsync(cancellationToken).ConfigureAwait(false);
     var existingMeta = await store.GetMetaAsync(cancellationToken).ConfigureAwait(false);
     if (OlderSchemaMessage(existingMeta, "link") is { } olderSchema)
@@ -423,52 +526,49 @@ linkCommand.SetAction(async (parseResult, cancellationToken) =>
         return 1;
     }
 
-    var graph = await store.LoadGraphAsync(cancellationToken).ConfigureAwait(false);
-    var existingFiles = await store.GetFileHashesAsync(cancellationToken).ConfigureAwait(false);
-
-    int endpointCount = graph.Nodes.Count(static n => n.Kind == NodeKind.Endpoint);
-    if (endpointCount == 0)
+    // The linker needs only the Endpoint and FrontendCallSite nodes and two disclosure kinds — the
+    // same minimal read the live MCP tools make (ComputeLiveLinkResultsAsync), not the whole graph.
+    var endpoints = await store.GetNodesByKindAsync(NodeKind.Endpoint, cancellationToken).ConfigureAwait(false);
+    if (endpoints.Count == 0)
     {
         Console.Error.WriteLine(Palette.Err.Error("The graph has no Endpoint nodes."));
         Console.Error.WriteLine(Palette.Err.Label("Run 'slnmap analyze <solution>' first."));
         return 1;
     }
 
-    int callSiteCount = graph.Nodes.Count(static n => n.Kind == NodeKind.FrontendCallSite);
-    if (callSiteCount == 0)
+    var callSites = await store.GetNodesByKindAsync(NodeKind.FrontendCallSite, cancellationToken).ConfigureAwait(false);
+    if (callSites.Count == 0)
     {
         Console.Error.WriteLine(Palette.Err.Error("The graph has no FrontendCallSite nodes."));
         Console.Error.WriteLine(Palette.Err.Label("Run 'slnmap analyze-ts <frontend-root>' first."));
         return 1;
     }
 
-    var stopwatch = Stopwatch.StartNew();
-
-    // Full recompute (investigation §Q3/§Q6): drop every existing CallsEndpoint edge — however
-    // it got there — and rebuild from the current node sets. Cheap at real scale (a few hundred
-    // thousand in-memory string comparisons), so there is no reason to attempt incremental edge
-    // maintenance and inherit its staleness bug surface for a cost this small.
-    var relinked = new CodeGraph();
-    foreach (var node in graph.Nodes)
+    var linkInput = new CodeGraph();
+    foreach (var node in endpoints.Concat(callSites))
     {
-        relinked.AddNode(node);
+        linkInput.AddNode(node);
     }
-
-    foreach (var edge in graph.Edges.Where(static e => e.Kind != RelationshipKind.CallsEndpoint))
-    {
-        relinked.AddEdge(edge);
-    }
-
-    relinked.CopyFactsFrom(graph);
 
     // v0.14.0 (B4): token tolerance is on only when a RouteTokenTransformerConvention is registered.
-    var tokenTolerance = CrossStackLinker.BuildTokenTolerance(graph.Disclosures, graph.Disclosures);
-    var results = CrossStackLinker.Link(relinked, basePath, tokenTolerance);
-    foreach (var edge in CrossStackLinker.ToEdges(results))
-    {
-        relinked.AddEdge(edge);
-    }
+    var tokenTolerance = CrossStackLinker.BuildTokenTolerance(
+        await store.GetDisclosuresAsync(DisclosureKinds.RouteConvention, cancellationToken).ConfigureAwait(false),
+        await store.GetDisclosuresAsync(DisclosureKinds.TokenSegments, cancellationToken).ConfigureAwait(false));
+    var results = CrossStackLinker.Link(linkInput, basePath, tokenTolerance);
 
+    // Full recompute (investigation §Q3/§Q6): every existing CallsEndpoint edge — however it got
+    // there — is replaced by the set computed from the current node sets. Cheap at real scale (a
+    // few hundred thousand in-memory string comparisons), so there is no reason to attempt
+    // incremental edge maintenance and inherit its staleness bug surface. The store applies it in
+    // place in one transaction; the rest of the graph is neither read nor rewritten. Both of
+    // link's meta keys have a value on every run, so it never removes one.
+    var meta = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        [MetaKeys.LinkerLastRun] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
+        [MetaKeys.LinkerBasePathPrefix] = basePath,
+    };
+    await store.ReplaceEdgesAsync(RelationshipKind.CallsEndpoint, CrossStackLinker.ToEdges(results), meta, cancellationToken: cancellationToken)
+        .ConfigureAwait(false);
     stopwatch.Stop();
 
     var byOutcome = results.ToLookup(r => r.Outcome);
@@ -492,14 +592,6 @@ linkCommand.SetAction(async (parseResult, cancellationToken) =>
     int viaTokenTolerance = results.Count(static r => r.ViaTokenTransformerTolerance);
     // v0.15.0: linked by the remainder after an unresolved leading hole — also inferred.
     int viaDynamicBase = results.Count(static r => r.ViaDynamicBase);
-
-    var meta = new Dictionary<string, string>(existingMeta, StringComparer.Ordinal)
-    {
-        [MetaKeys.LinkerLastRun] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
-        [MetaKeys.LinkerBasePathPrefix] = basePath,
-    };
-    var fileRecords = existingFiles.Select(static pair => new FileRecord(pair.Key, pair.Value)).ToList();
-    await store.SaveAsync(relinked, fileRecords, meta, cancellationToken).ConfigureAwait(false);
 
     var pal = Palette.Out;
     string prefixAmbiguousSuffix = prefixAmbiguous > 0
@@ -816,6 +908,18 @@ statusCommand.SetAction(async (parseResult, cancellationToken) =>
     if (meta.TryGetValue(MetaKeys.LastAnalyzed, out var lastAnalyzed))
     {
         Console.WriteLine(pal.Label("Last analyzed: ") + CliFormat.FriendlyTimestamp(lastAnalyzed));
+    }
+
+    // Which commit each producer ran on, flagged when the repository has moved since.
+    var git = new GitCommandReader();
+    if (await DescribeProvenanceAsync(GraphProvenance.Read(meta, ProvenanceSide.Backend), git, "analyze", pal, cancellationToken).ConfigureAwait(false) is { } backendCommit)
+    {
+        Console.WriteLine(pal.Label("Backend commit: ") + backendCommit);
+    }
+
+    if (await DescribeProvenanceAsync(GraphProvenance.Read(meta, ProvenanceSide.Frontend), git, "analyze-ts", pal, cancellationToken).ConfigureAwait(false) is { } frontendCommit)
+    {
+        Console.WriteLine(pal.Label("Frontend commit: ") + frontendCommit);
     }
 
     if (meta.TryGetValue(MetaKeys.RoutePrefix, out var routePrefix))
@@ -1315,6 +1419,28 @@ static IReadOnlyDictionary<string, string> BuildMeta(string solution, AnalysisSn
 }
 
 /// <summary>
+/// This process's peak and current working set in bytes. A figure the OS does not report (or a
+/// read that fails) is 0 — <see cref="CliFormat.PeakMemory"/> then falls back or leaves the line out.
+/// </summary>
+static (long Peak, long Current) ProcessMemory()
+{
+    using var self = Process.GetCurrentProcess();
+    return (Read(() => self.PeakWorkingSet64), Read(() => self.WorkingSet64));
+
+    static long Read(Func<long> value)
+    {
+        try
+        {
+            return value();
+        }
+        catch (Exception e) when (e is NotSupportedException or InvalidOperationException) // PlatformNotSupportedException included
+        {
+            return 0;
+        }
+    }
+}
+
+/// <summary>
 /// link and analyze-ts re-save the graph they load, and every save writes the CURRENT schema
 /// version — so running them on a graph an older slnmap built would stamp it current while it
 /// still lacks the newer data (accessibility, facts), and the newer tools would then answer
@@ -1345,14 +1471,15 @@ static void SetRoutePrefixMeta(Dictionary<string, string> meta, string? routePre
 /// <summary>
 /// Set equality over nodes, edges and facts — a whitespace-only touch produces an identical graph,
 /// and watch skips the save. Facts must be compared too: adding a framework attribute or an
-/// external call changes no node or edge at all.
+/// external call changes no node or edge at all. Edge locations too (schema v3): edge equality is
+/// the (source, target, kind) triple alone.
 /// </summary>
 static bool GraphsEqual(CodeGraph a, CodeGraph b) =>
     a.NodeCount == b.NodeCount
     && a.EdgeCount == b.EdgeCount
     && a.FactCount == b.FactCount
     && a.Nodes.ToHashSet().SetEquals(b.Nodes)
-    && a.Edges.ToHashSet().SetEquals(b.Edges)
+    && a.EdgesEqual(b)
     && a.FactsEqual(b);
 
 /// <summary>
@@ -1400,9 +1527,15 @@ static async Task<bool> IsNodeAvailableAsync(CancellationToken cancellationToken
 /// <see cref="Process.Start(ProcessStartInfo)"/> — see that method's own remarks for why.
 /// </summary>
 static async Task<(int ExitCode, string Stdout, string Stderr)> RunSlnmapTsExtractAsync(
-    string frontendRoot, string tsconfig, string outPath, CancellationToken cancellationToken)
+    string frontendRoot, string tsconfig, string outPath, IReadOnlyList<string> excludeGlobs, CancellationToken cancellationToken)
 {
-    string[] extractArgs = ["extract", frontendRoot, "--tsconfig", tsconfig, "--out", outPath];
+    // One `--exclude <glob>` pair per glob, and none at all when nothing is excluded — an
+    // extractor that predates the option rejects it as unknown, so it is never sent unasked.
+    string[] extractArgs =
+    [
+        "extract", frontendRoot, "--tsconfig", tsconfig, "--out", outPath,
+        .. excludeGlobs.SelectMany(static glob => new[] { "--exclude", glob }),
+    ];
 
     if (ResolveOnPath("slnmap-ts") is { } directPath)
     {
@@ -1535,6 +1668,25 @@ static string? BuildLinkerStalenessNote(IReadOnlyDictionary<string, string> exis
     existingMeta.ContainsKey(MetaKeys.LinkerLastRun)
         ? "Note: cross-stack links were computed before this analysis — run 'slnmap link' to refresh them."
         : null;
+
+/// <summary>
+/// The `status` value for one producer's recorded git provenance —
+/// "&lt;sha12&gt; on &lt;branch&gt; (dirty)" — with a warning appended when the repository's HEAD
+/// is on another commit now. Null when nothing was recorded; when HEAD can't be read now, the
+/// recorded value is shown alone.
+/// </summary>
+static async Task<string?> DescribeProvenanceAsync(GitProvenance? recorded, IGitReader git, string producer, Palette pal, CancellationToken cancellationToken)
+{
+    if (recorded is null)
+    {
+        return null;
+    }
+
+    var head = await git.ReadAsync(recorded.RepoRoot, includeDirty: false, cancellationToken).ConfigureAwait(false);
+    return head is null || head.SameCommitAs(recorded)
+        ? recorded.Describe()
+        : recorded.Describe() + pal.Warn($" — HEAD is now {head.Describe()}; results may be stale, re-run 'slnmap {producer}'");
+}
 
 /// <summary>
 /// Progress display on stderr that warnings can safely interleave with. Interactive terminals get

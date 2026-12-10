@@ -84,4 +84,24 @@ public sealed class TerminalThemeTests
     {
         Assert.Equal("test", CliFormat.FriendlyTimestamp("test"));
     }
+
+    [Theory]
+    [InlineData(2_254_857_830L, "2.1 GB")] // 2.1 GiB
+    [InlineData(1_073_741_824L, "1.0 GB")]
+    [InlineData(1_073_741_823L, "1023 MB")] // just under: whole MB, never "1024 MB" or "1.0 GB"
+    [InlineData(536_870_912L, "512 MB")]
+    [InlineData(1_048_576L, "1 MB")]
+    [InlineData(655_360L, "640 KB")]
+    [InlineData(0L, "0 KB")]
+    [InlineData(-5L, "0 KB")]
+    public void Bytes_ReadsLikeAMemoryFigure(long bytes, string expected) =>
+        Assert.Equal(expected, CliFormat.Bytes(bytes));
+
+    [Fact]
+    public void PeakMemory_ThePeak_ElseTheEndFigureSaidAsSuch_ElseNothing()
+    {
+        Assert.Equal("2.1 GB peak", CliFormat.PeakMemory(peakWorkingSetBytes: 2_254_857_830L, currentWorkingSetBytes: 600_000_000L));
+        Assert.Equal("572 MB at the end (this OS reports no peak)", CliFormat.PeakMemory(peakWorkingSetBytes: 0, currentWorkingSetBytes: 600_000_000L));
+        Assert.Null(CliFormat.PeakMemory(peakWorkingSetBytes: 0, currentWorkingSetBytes: 0));
+    }
 }

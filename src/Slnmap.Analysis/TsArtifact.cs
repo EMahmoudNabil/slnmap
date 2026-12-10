@@ -32,12 +32,23 @@ public sealed record TsArtifactStats(
     [property: JsonPropertyName("coveragePercent")] double CoveragePercent,
     [property: JsonPropertyName("byCategory")] Dictionary<string, int>? ByCategory);
 
+/// <summary>
+/// What `--exclude` left out of the extractor's walk. Additive to schemaVersion 2: an
+/// artifact from a slnmap-ts that predates it simply has no <c>exclusions</c> object, which reads
+/// as <see langword="null"/> here — never a parse failure.
+/// </summary>
+public sealed record TsArtifactExclusions(
+    [property: JsonPropertyName("patterns")] IReadOnlyList<string>? Patterns,
+    [property: JsonPropertyName("excludedFileCount")] int ExcludedFileCount,
+    [property: JsonPropertyName("unmatchedPatterns")] IReadOnlyList<string>? UnmatchedPatterns);
+
 public sealed record TsArtifact(
     [property: JsonPropertyName("schemaVersion")] int SchemaVersion,
     [property: JsonPropertyName("producer")] string? Producer,
     [property: JsonPropertyName("producerVersion")] string? ProducerVersion,
     [property: JsonPropertyName("stats")] TsArtifactStats? Stats,
-    [property: JsonPropertyName("callSites")] IReadOnlyList<TsArtifactCallSite>? CallSites);
+    [property: JsonPropertyName("callSites")] IReadOnlyList<TsArtifactCallSite>? CallSites,
+    [property: JsonPropertyName("exclusions")] TsArtifactExclusions? Exclusions = null);
 
 /// <summary>
 /// Parsing, validation, and graph-node construction for the `slnmap-ts` JSON artifact
@@ -49,6 +60,51 @@ public static class TsArtifactFacts
 {
     public const int SupportedSchemaVersion = 2;
     private const string ExpectedProducer = "slnmap-ts";
+
+    /// <summary>The node kinds frontend ingestion owns: each run replaces all of them (§Q1.2).</summary>
+    public static IReadOnlyList<NodeKind> NodeKinds { get; } = [NodeKind.FrontendCallSite, NodeKind.UnresolvedCallSite];
+
+    /// <summary>
+    /// The globs `analyze-ts --exclude-tests` adds: the file- and folder-name conventions
+    /// of Jest/Vitest (<c>__tests__</c>, <c>__mocks__</c>, <c>*.test.*</c>, <c>*.spec.*</c>),
+    /// Playwright (<c>e2e/</c>, <c>*.spec.*</c>) and Cypress (<c>cypress/</c>, <c>*.cy.*</c>) —
+    /// names that mean test code and nothing else. Deliberately NOT <c>test/</c> or
+    /// <c>tests/</c>: those also name app routes and features. Opt-in, never a default: test code
+    /// that calls the API (a Playwright <c>request.get</c>) is a real consumer of an endpoint, and
+    /// leaving it out silently would change existing graphs on upgrade.
+    /// </summary>
+    public static IReadOnlyList<string> TestFileGlobs { get; } =
+    [
+        "**/__tests__/**",
+        "**/__mocks__/**",
+        "**/*.test.*",
+        "**/*.spec.*",
+        "**/*.cy.*",
+        "**/e2e/**",
+        "**/cypress/**",
+    ];
+
+    /// <summary>
+    /// The globs `analyze-ts` passes to the extractor as <c>--exclude</c>: the user's own
+    /// (trimmed, empties dropped, duplicates removed, order kept), then <see cref="TestFileGlobs"/>
+    /// when <paramref name="excludeTests"/> is set. Empty when neither was asked for — and then
+    /// no <c>--exclude</c> reaches the extractor at all, so a slnmap-ts that predates the option
+    /// keeps working for everyone who doesn't use it.
+    /// </summary>
+    public static IReadOnlyList<string> ExcludeGlobs(IEnumerable<string>? userGlobs, bool excludeTests)
+    {
+        var globs = new List<string>();
+        foreach (string glob in (userGlobs ?? []).Concat(excludeTests ? TestFileGlobs : []))
+        {
+            string trimmed = glob.Trim();
+            if (trimmed.Length > 0 && !globs.Contains(trimmed, StringComparer.Ordinal))
+            {
+                globs.Add(trimmed);
+            }
+        }
+
+        return globs;
+    }
 
     /// <summary>
     /// Parses and fully validates the artifact — every call site is checked before any node is
@@ -203,13 +259,18 @@ public static class TsArtifactFacts
     /// FIRST, then edges are kept only when both endpoints are still present, mirroring
     /// <c>SolutionAnalysisEngine.PruneDanglingEdges</c>'s already-shipped, kind-agnostic
     /// existence check for the exact same reason.
+    ///
+    /// The in-memory reference for this rule. The `analyze-ts` verb applies it to the stored graph
+    /// in place (<c>IGraphStore.ReplaceNodesAsync</c> with <see cref="NodeKinds"/>) instead of
+    /// loading and rewriting the whole database. It checks only the edges of the nodes it removes;
+    /// a graph `analyze` saved has no other dangling edge (PruneDanglingEdges), so the result is the same.
     /// </summary>
     public static CodeGraph MergeIntoGraph(CodeGraph existing, IReadOnlyList<SymbolNode> newNodes)
     {
         var merged = new CodeGraph();
         foreach (var node in existing.Nodes)
         {
-            if (node.Kind is NodeKind.FrontendCallSite or NodeKind.UnresolvedCallSite)
+            if (NodeKinds.Contains(node.Kind))
             {
                 continue;
             }
