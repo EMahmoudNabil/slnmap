@@ -22,7 +22,19 @@ server pointed at a v2 graph keeps working without the new data.
   `#`, so `{id?}`, `{id:int?}` and regexes containing `?`, `#` or `{{ }}` never matched a concrete
   path and those endpoints were never linked. A trailing optional or defaulted segment may now be
   absent, and a last-segment `{*path}` takes zero or more segments, in `find_endpoint` and the
-  linker (precedence: literal > parameter > catch-all). Some orphan calls become linked.
+  linker. Some orphan calls become linked.
+- **Route precedence follows ASP.NET.** In the linker, literal > complex segment or constrained
+  parameter > parameter > catch-all, so `/api/orders/{orderId:int}` now beats
+  `/api/orders/{slug}` for `/orders/42` (it was a set edge to both). A parameter ranks as
+  constrained only when every constraint is a known one checked against the call's value; an
+  unknown constraint keeps the pair a set edge.
+- **Complex segments** (`{name}.{ext}`, `{name}.{ext?}`, `v{version}`, `{from}-{to}`) match a
+  concrete segment right to left, as ASP.NET does, with their inline constraints applied
+  (`v{version:int}` rejects `vnext`). Shapes that are not modelled keep the old answer.
+- **`list_endpoints` prefixes with a hole** (`/api/files/{path}`) match parameters of any kind,
+  including `{id?}` and `{*path}`; a catch-all endpoint matches every longer prefix.
+- **Controller token positions** (`[controller]`, `[action]`) no longer shift when a parameter before
+  them contains a `/` (a regex): analysis and queries split templates with one shared helper.
 - **`find_usages` prints the line of the reference**, not the line where the containing member
   starts (a call, a field's type, a constructor parameter). Edges without a stored position (an
   older graph) print the member's line as before.
