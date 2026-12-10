@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.RegularExpressions;
+using Slnmap.Core.Routing;
 
 namespace Slnmap.Mcp;
 
@@ -31,8 +32,7 @@ internal static partial class RouteTemplate
     /// <summary>Stands in for one route parameter while a template is split into segments; no template contains it.</summary>
     private const char ParameterSentinel = '\u0001';
 
-    [GeneratedRegex(@"/{2,}")]
-    private static partial Regex MultipleSlashes();
+    private static readonly string SentinelText = ParameterSentinel.ToString();
 
     /// <summary>Anchor-only check: does <c>route</c> START with a <c>scheme://</c> prefix at all?
     /// Deliberately narrower than "contains '://' anywhere" — a perfectly ordinary relative call
@@ -162,7 +162,7 @@ internal static partial class RouteTemplate
     /// keyed by that segment's index in <see cref="Normalize"/>'s skeleton. Same stripping, same
     /// parameter boundaries and same slash collapsing as Normalize, so an index here is an index
     /// there. A segment that mixes a parameter with literal text (<c>{fileId}.pdf</c>) is left
-    /// out: the skeleton compares it as a literal, so no concrete value ever binds to it. Case is
+    /// out: <see cref="ComplexSegments"/> reads those, parameters and literals together. Case is
     /// kept because a regex constraint's meaning depends on it (<c>\D</c> is not <c>\d</c>).
     /// </summary>
     internal static IReadOnlyDictionary<int, string> WholeSegmentParameters(string template)
@@ -191,6 +191,65 @@ internal static partial class RouteTemplate
     }
 
     /// <summary>
+    /// Every complex segment of <paramref name="template"/> — one that mixes parameters with
+    /// literal text (<c>{name}.{ext}</c>, <c>v{version}</c>) — keyed by its <see cref="Normalize"/>
+    /// skeleton index, as its parts in order: a literal's text (escaped braces unescaped,
+    /// lower-cased like the skeleton) or a parameter's text (braces removed, case kept).
+    /// </summary>
+    internal static IReadOnlyDictionary<int, IReadOnlyList<(string Text, bool IsParameter)>> ComplexSegments(string template)
+    {
+        var complex = new Dictionary<int, IReadOnlyList<(string Text, bool IsParameter)>>();
+        if (string.IsNullOrWhiteSpace(template))
+        {
+            return complex;
+        }
+
+        var parameters = new List<string>();
+        string[] segments = PathSegments(template, parameters);
+        int next = 0;
+        for (int i = 0; i < segments.Length; i++)
+        {
+            string segment = segments[i];
+            int count = segment.AsSpan().Count(ParameterSentinel);
+            if (count > 0 && segment is not [ParameterSentinel])
+            {
+                var parts = new List<(string Text, bool IsParameter)>();
+                int start = 0;
+                int parameter = next;
+                for (int c = 0; c <= segment.Length; c++)
+                {
+                    if (c < segment.Length && segment[c] != ParameterSentinel)
+                    {
+                        continue;
+                    }
+
+                    if (c > start)
+                    {
+                        string literal = segment[start..c]
+                            .Replace("{{", "{", StringComparison.Ordinal)
+                            .Replace("}}", "}", StringComparison.Ordinal)
+                            .ToLowerInvariant();
+                        parts.Add((literal, false));
+                    }
+
+                    if (c < segment.Length)
+                    {
+                        parts.Add((parameters[parameter++], true));
+                    }
+
+                    start = c + 1;
+                }
+
+                complex[i] = parts;
+            }
+
+            next += count;
+        }
+
+        return complex;
+    }
+
+    /// <summary>
     /// The path of <paramref name="route"/> — a cleanly separable <c>scheme://host</c> dropped,
     /// and everything from a query string or hash fragment on — split into segments (duplicate
     /// slashes collapsed, leading/trailing ones trimmed), each route parameter replaced by
@@ -208,79 +267,13 @@ internal static partial class RouteTemplate
             route = pathOnly;
         }
 
-        var path = new StringBuilder(route.Length);
-        int i = 0;
-        while (i < route.Length)
+        // The scan itself is shared with the analyzer (RouteTemplateText), so the segment indexes
+        // it records for [controller]/[action] tokens are the indexes of this skeleton.
+        return RouteTemplateText.PathSegments(route, parameter =>
         {
-            char c = route[i];
-            if (c is '?' or '#')
-            {
-                break;
-            }
-
-            if (c == '{')
-            {
-                if (i + 1 < route.Length && route[i + 1] == '{')
-                {
-                    // An escaped literal brace — text, not the start of a parameter.
-                    path.Append("{{");
-                    i += 2;
-                    continue;
-                }
-
-                int end = ParameterEnd(route, i);
-                if (end >= 0)
-                {
-                    parameters.Add(route[(i + 1)..end]);
-                    path.Append(ParameterSentinel);
-                    i = end + 1;
-                    continue;
-                }
-            }
-
-            path.Append(c);
-            i++;
-        }
-
-        return MultipleSlashes().Replace(path.ToString(), "/").Trim('/').Split('/');
-    }
-
-    /// <summary>
-    /// The index of the <c>}</c> that closes the parameter opening at <paramref name="open"/>,
-    /// by ASP.NET Core's RoutePatternParser rules: inside a parameter <c>{{</c> and <c>}}</c> are
-    /// escaped braces, and the first single <c>}</c> closes it. Text the framework would refuse
-    /// (an unescaped <c>{</c> inside, or no closing brace by those rules) keeps the earlier
-    /// reading — the first <c>}</c> closes it — and a <c>{</c> with no <c>}</c> after it at all
-    /// is plain text (-1).
-    /// </summary>
-    private static int ParameterEnd(string route, int open)
-    {
-        for (int j = open + 1; j < route.Length; j++)
-        {
-            if (route[j] == '{')
-            {
-                if (j + 1 < route.Length && route[j + 1] == '{')
-                {
-                    j++;
-                    continue;
-                }
-
-                break;
-            }
-
-            if (route[j] == '}')
-            {
-                if (j + 1 < route.Length && route[j + 1] == '}')
-                {
-                    j++;
-                    continue;
-                }
-
-                return j;
-            }
-        }
-
-        return route.IndexOf('}', open + 1);
+            parameters.Add(parameter);
+            return SentinelText;
+        });
     }
 
     /// <summary>
@@ -322,7 +315,11 @@ internal static partial class RouteTemplate
     /// <c>status-options</c>, so ASP.NET would never route that path there. A hole in the query,
     /// an unknown or custom constraint, and a null <paramref name="constraints"/> all keep the
     /// skeleton-only answer. An optional parameter's constraints apply when its segment is
-    /// present; a catch-all's are never checked (its value spans segments).
+    /// present; a catch-all's are never checked (its value spans segments). A complex template
+    /// segment (<c>{name}.{ext}</c>, <c>v{version}</c>) binds a concrete query segment when
+    /// <see cref="RouteConstraints.ComplexSegmentAccepts"/> says ASP.NET would bind it; without
+    /// <paramref name="constraints"/>, or for a shape that is not modelled, it matches only an
+    /// identical segment or a hole, as before.
     /// </summary>
     public static bool Matches(string normalizedTemplate, string normalizedQuery, RouteConstraints? constraints)
     {
@@ -366,6 +363,14 @@ internal static partial class RouteTemplate
 
             if (!templateIsHole && !queryIsHole)
             {
+                // A complex template segment ({name}.{ext}, v{version}) binds the query's
+                // concrete segment when ASP.NET's own complex-segment matching would.
+                if (constraints is not null && constraints.ComplexSegmentAccepts(i, querySegments[i]))
+                {
+                    templateHoleAbsorbedQueryLiteral = true;
+                    continue;
+                }
+
                 // Two different literal segments — never bind to each other, no matter what
                 // happens elsewhere in the route.
                 return false;
@@ -450,6 +455,53 @@ internal static partial class RouteTemplate
     internal static bool EndsWithCatchAll(string normalizedTemplate) =>
         normalizedTemplate.EndsWith(CatchAllToken, StringComparison.Ordinal)
         && (normalizedTemplate.Length == CatchAllToken.Length || normalizedTemplate[^(CatchAllToken.Length + 1)] == '/');
+
+    /// <summary>
+    /// list_endpoints' prefix filter: whether <paramref name="normalizedTemplate"/> starts with
+    /// <paramref name="normalizedPrefix"/> (both <see cref="Normalize"/>d). A prefix that is a
+    /// plain text prefix of the template matches as it always has — the last prefix segment may be
+    /// a partial word (<c>/api/ord</c> lists <c>/api/orders</c>). Beyond that, a hole in the prefix
+    /// matches the template's parameter of any kind at that segment (<c>/api/files/{path}</c> lists
+    /// <c>/api/files/{id?}</c> and <c>/api/files/{*path}</c>, whose skeleton tokens differ from
+    /// <see cref="ParameterToken"/>), and a template's last-segment catch-all matches every prefix
+    /// segment from its position on, as it would bind them (<c>/api/files/{*path}</c> is listed
+    /// under <c>/api/files/reports/2026</c>). A hole in the prefix never matches a literal segment.
+    /// </summary>
+    internal static bool StartsWithPrefix(string normalizedTemplate, string normalizedPrefix)
+    {
+        if (normalizedTemplate.StartsWith(normalizedPrefix, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        string[] template = normalizedTemplate.Split('/');
+        string[] prefix = normalizedPrefix.Split('/');
+        bool catchAll = EndsWithCatchAll(normalizedTemplate);
+        for (int i = 0; i < prefix.Length; i++)
+        {
+            if (catchAll && i == template.Length - 1)
+            {
+                return true;
+            }
+
+            if (i >= template.Length)
+            {
+                return false;
+            }
+
+            string t = template[i];
+            string p = prefix[i];
+            bool samePosition = t == p
+                || (IsHole(t) && IsHole(p))
+                || (i == prefix.Length - 1 && !IsHole(p) && t.StartsWith(p, StringComparison.Ordinal));
+            if (!samePosition)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     /// <summary>
     /// For route precedence: what binds each segment of a <paramref name="pathSegmentCount"/>-segment

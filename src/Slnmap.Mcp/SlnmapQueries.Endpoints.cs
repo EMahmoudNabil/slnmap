@@ -42,10 +42,10 @@ public sealed partial class SlnmapQueries
             return await NoEndpointsMessageAsync(cancellationToken).ConfigureAwait(false);
         }
 
+        string? normalizedPrefix = string.IsNullOrWhiteSpace(prefix) ? null : RouteTemplate.Normalize(prefix);
         var filtered = endpoints
             .Where(e => verbFilter is null || VerbOf(e).Equals(verbFilter, StringComparison.Ordinal))
-            .Where(e => prefix is null || string.IsNullOrWhiteSpace(prefix)
-                || RouteTemplate.Normalize(e.Name).StartsWith(RouteTemplate.Normalize(prefix), StringComparison.Ordinal))
+            .Where(e => normalizedPrefix is null || RouteTemplate.StartsWithPrefix(RouteTemplate.Normalize(e.Name), normalizedPrefix))
             .OrderBy(e => e.Name, StringComparer.Ordinal)
             .ThenBy(e => VerbOf(e), StringComparer.Ordinal)
             .ToList();
