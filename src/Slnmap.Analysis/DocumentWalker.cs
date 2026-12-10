@@ -866,11 +866,35 @@ internal sealed partial class DocumentWalker
             return;
         }
 
+        // MapMethods: a method outside the modeled verb set is one route ASP.NET registers but the
+        // graph does not model — counted with a reason, as controllers' [HttpHead] is.
+        foreach (string outOfSet in extraction.OutOfSetVerbs)
+        {
+            string reason = $"'{outOfSet}' is outside the modeled verb set ({string.Join('/', EndpointFacts.ModeledVerbs)}) — {extraction.Template}";
+            Disclose(DisclosureKinds.UnresolvedEndpoint, reason, invocation);
+            _warnings.Add($"Unresolved endpoint registration at {Location(invocation)}: {reason} (counted, not guessed).");
+        }
+
+        // One node per verb (a MapMethods registration can carry several), all at this call site.
+        ExpressionSyntax? handlerExpression = extraction.HandlerExpression;
+        IMethodSymbol? handler = handlerExpression is not null
+            && ResolveSymbol(handlerExpression) is IMethodSymbol resolved
+            && resolved.MethodKind is not (MethodKind.AnonymousFunction or MethodKind.LocalFunction)
+                ? resolved
+                : null;
+        foreach (string verb in extraction.Verbs)
+        {
+            AddEndpointNode(invocation, verb, extraction.Template, handler);
+        }
+    }
+
+    private void AddEndpointNode(InvocationExpressionSyntax invocation, string verb, string template, IMethodSymbol? handler)
+    {
         var location = invocation.GetLocation();
         var node = SymbolNode.Create(
             NodeKind.Endpoint,
-            name: extraction.Template,
-            fqn: $"{extraction.Verb} {extraction.Template}",
+            name: template,
+            fqn: $"{verb} {template}",
             filePath: location.SourceTree?.FilePath,
             span: new SourceSpan(location.SourceSpan.Start, location.SourceSpan.End));
         _nodes.Add(node);
@@ -882,10 +906,7 @@ internal sealed partial class DocumentWalker
             _edges.Add(new RelationshipEdge(registrar.Id, node.Id, RelationshipKind.Contains));
         }
 
-        if (extraction.HandlerExpression is { } handlerExpression
-            && ResolveSymbol(handlerExpression) is IMethodSymbol handler
-            && handler.MethodKind is not (MethodKind.AnonymousFunction or MethodKind.LocalFunction)
-            && GetOrCreateNode(handler) is { } handlerNode)
+        if (handler is not null && GetOrCreateNode(handler) is { } handlerNode)
         {
             _edges.Add(new RelationshipEdge(node.Id, handlerNode.Id, RelationshipKind.HandledBy));
         }

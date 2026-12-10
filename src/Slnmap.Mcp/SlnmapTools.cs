@@ -246,15 +246,17 @@ public static class SlnmapTools
         "attribute-routed controllers ([Route]/[HttpGet]...), grouped by project: " +
         "\"VERB /route/template → handler — file:line\". Endpoint identity is the composed route " +
         "template as authored ({param} names and :int constraints preserved). Optionally filter by " +
-        "verb and/or route prefix. Registrations that could not be resolved statically are counted " +
+        "verb and/or route prefix. Results come 100 per call; when more exist the output says which " +
+        "offset fetches the next page. Registrations that could not be resolved statically are counted " +
         "in a trailing note, never guessed; conventionally-routed controllers (no route attributes) " +
         "are disclosed but not modeled. Example: {\"verb\": \"GET\", \"prefix\": \"/api/sellers\"}")]
     public static Task<string> ListEndpoints(
         IGraphStore store,
         [Description("Optional HTTP verb filter: GET, POST, PUT, DELETE, or PATCH.")] string? verb = null,
         [Description("Optional route prefix filter, e.g. '/api/sellers' (case-insensitive, compared against the composed template).")] string? prefix = null,
+        [Description("Zero-based position to start listing from; the previous page's output names it. Default 0.")] int offset = 0,
         CancellationToken cancellationToken = default)
-        => new SlnmapQueries(store).ListEndpointsAsync(verb, prefix, cancellationToken);
+        => new SlnmapQueries(store).ListEndpointsAsync(verb, prefix, offset, cancellationToken);
 
     [McpServerTool(Name = "find_endpoint")]
     [Description(
@@ -263,7 +265,9 @@ public static class SlnmapTools
         "case-insensitive, {param}/{param:constraint} holes bind concrete segments the constraint " +
         "accepts (\"/api/sellers/current\" does not bind {id:int}), an optional {id?} segment may be " +
         "absent, a catch-all {*path} binds the rest of the path, and a complex segment such as " +
-        "{name}.{ext} binds its parts. Returns each " +
+        "{name}.{ext} binds its parts. A hole in a template query binds only a literal its own " +
+        "constraint accepts ({id:int} never matches \"/current\"); when a parameter route matches, " +
+        "literal sibling routes a {param} hole also matches are listed separately. Returns each " +
         "match with its handler method and registration file:line, plus (after `slnmap link` has " +
         "run) a \"Called from the frontend by:\" line naming its frontend callers; a miss suggests " +
         "near matches. Use impact_analysis on the handler to see an endpoint's blast radius, " +

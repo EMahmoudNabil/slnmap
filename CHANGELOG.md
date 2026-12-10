@@ -2,6 +2,39 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
+## Unreleased
+
+No schema change.
+
+### Fixed
+
+- **`MapMethods` registrations are extracted.** `group.MapMethods("files/{fileId:int}/preview",
+  new[] { HttpMethods.Get, HttpMethods.Head }, Preview)` was skipped, so the route was missing from
+  `list_endpoints`, `find_endpoint` and the linker. Each method in the modeled verb set
+  (GET/POST/PUT/DELETE/PATCH) now becomes its own endpoint with the same handler, location and
+  group prefix as `MapGet`. The methods may be string literals (any case), constants or
+  `HttpMethods.*` fields, in an array, a collection expression or a local. A method outside the set
+  (HEAD, OPTIONS, …) is counted as unresolved with that reason, as `[HttpHead]` on a controller is;
+  so is a method list that is not known at compile time.
+- **`find_endpoint` with a template applies the query's own constraints.**
+  `/api/assignments/{assignmentId:int}` also returned `/api/assignments/user-options`: the query's
+  `:int` hole bound any literal. It now binds only a literal the constraint accepts (`42` matches,
+  `user-options` does not); a hole against a hole matches as before, and concrete paths are
+  unchanged.
+- **`find_endpoint` with an unconstrained hole lists literal siblings apart.** For
+  `/api/orders/{id}`, when some endpoint has a parameter wherever the query has one, those are the
+  matches; an endpoint whose literal segment fills a query hole (`/api/orders/status-options`) is
+  listed after them under a label — it is a different route, and ASP.NET sends that literal path
+  to it first. The header counts both (`3 endpoint(s) match '/api/orders/{id}' (+1 literal route(s)
+  listed separately)`). When no endpoint has a parameter there, the literal routes are the matches,
+  as before.
+
+### Added
+
+- **Paging for `list_endpoints`.** An `offset` parameter, like `find_usages` and `find_symbol`:
+  endpoint 101 onwards was unreachable without a narrower filter. The header gives the exact total
+  and `showing 101-200 of 230`; the footer names the offset of the next page.
+
 ## 0.17.0
 
 Fixes and requests from running the tools on a large real codebase. **Graph schema v2 → v3**: the

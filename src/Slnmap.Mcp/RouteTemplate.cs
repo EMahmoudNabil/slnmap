@@ -321,7 +321,20 @@ internal static partial class RouteTemplate
     /// <paramref name="constraints"/>, or for a shape that is not modelled, it matches only an
     /// identical segment or a hole, as before.
     /// </summary>
-    public static bool Matches(string normalizedTemplate, string normalizedQuery, RouteConstraints? constraints)
+    public static bool Matches(string normalizedTemplate, string normalizedQuery, RouteConstraints? constraints) =>
+        Matches(normalizedTemplate, normalizedQuery, constraints, queryConstraints: null);
+
+    /// <summary>
+    /// <see cref="Matches(string, string, RouteConstraints?)"/>, plus the QUERY's own constraints —
+    /// find_endpoint given a template (<c>/api/assignments/{assignmentId:int}</c>): where the
+    /// query's hole would bind one of the template's literal segments, that literal must satisfy
+    /// the inline constraints <paramref name="queryConstraints"/> (the query's
+    /// <see cref="RouteConstraints.Parse"/>) holds for that segment, so <c>{assignmentId:int}</c>
+    /// never matches <c>user-options</c> but still matches <c>42</c>. The same conservative rules
+    /// apply as on the template side: an unknown or custom constraint, a catch-all, and a
+    /// non-literal value accept. A hole against a hole is not checked.
+    /// </summary>
+    public static bool Matches(string normalizedTemplate, string normalizedQuery, RouteConstraints? constraints, RouteConstraints? queryConstraints)
     {
         if (normalizedTemplate == normalizedQuery)
         {
@@ -389,6 +402,12 @@ internal static partial class RouteTemplate
 
             if (queryIsHole)
             {
+                // The template's literal here is the value the query's parameter would bind.
+                if (queryConstraints is not null && !queryConstraints.Accepts(i, templateSegments[i]))
+                {
+                    return false;
+                }
+
                 queryHoleAbsorbedTemplateLiteral = true;
             }
         }
@@ -418,11 +437,15 @@ internal static partial class RouteTemplate
     /// parameters, so the two never meet at one index).
     /// </summary>
     public static bool MatchesWithTokenTolerance(
-        string normalizedTemplate, string normalizedQuery, IReadOnlySet<int> tokenSegments, RouteConstraints? constraints = null)
+        string normalizedTemplate,
+        string normalizedQuery,
+        IReadOnlySet<int> tokenSegments,
+        RouteConstraints? constraints = null,
+        RouteConstraints? queryConstraints = null)
     {
         if (tokenSegments.Count == 0)
         {
-            return Matches(normalizedTemplate, normalizedQuery, constraints);
+            return Matches(normalizedTemplate, normalizedQuery, constraints, queryConstraints);
         }
 
         if (!SegmentCountFits(normalizedTemplate, normalizedQuery))
@@ -445,7 +468,32 @@ internal static partial class RouteTemplate
             querySegments[i] = StripSeparators(querySegments[i]);
         }
 
-        return Matches(string.Join('/', templateSegments), string.Join('/', querySegments), constraints);
+        return Matches(string.Join('/', templateSegments), string.Join('/', querySegments), constraints, queryConstraints);
+    }
+
+    /// <summary>
+    /// For find_endpoint given a template: whether, in a pair that <see cref="Matches(string, string)"/>
+    /// accepts, a hole in <paramref name="normalizedQuery"/> is paired with a LITERAL segment of
+    /// <paramref name="normalizedTemplate"/> — <c>/api/assignments/user-options</c> for the query
+    /// <c>/api/assignments/{id}</c>. Such a candidate is a literal sibling of the route the query
+    /// names, not that route: ASP.NET's precedence sends the literal path to the literal route.
+    /// A template segment holding a parameter (whole, optional, catch-all, or inside a complex
+    /// segment such as <c>v{version}</c>) is not a literal; neither is a position a catch-all binds.
+    /// </summary>
+    internal static bool QueryHoleBindsLiteral(string normalizedTemplate, string normalizedQuery)
+    {
+        string[] templateSegments = normalizedTemplate.Split('/');
+        string[] querySegments = normalizedQuery.Split('/');
+        int paired = Math.Min(querySegments.Length, EndsWithCatchAll(normalizedTemplate) ? templateSegments.Length - 1 : templateSegments.Length);
+        for (int i = 0; i < paired; i++)
+        {
+            if (IsHole(querySegments[i]) && !templateSegments[i].Contains(ParameterToken, StringComparison.Ordinal) && !IsHole(templateSegments[i]))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>Whether a skeleton segment is a whole-segment parameter: <see cref="ParameterToken"/>, <see cref="OptionalToken"/> or <see cref="CatchAllToken"/>.</summary>
