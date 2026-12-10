@@ -2,11 +2,14 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
-## Unreleased
+## 0.17.0
 
 Fixes and requests from running the tools on a large real codebase. **Graph schema v2 → v3**: the
 next `analyze` rebuilds the graph once; until then `link` and `analyze-ts` refuse a v2 graph, and a
 server pointed at a v2 graph keeps working without the new data.
+
+`analyze-ts` still uses slnmap-ts 0.3.1 in this release: `--exclude` / `--exclude-tests` need the
+next slnmap-ts and arrive with it (until then the extractor answers with an update hint).
 
 ### Fixed
 
