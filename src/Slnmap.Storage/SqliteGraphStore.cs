@@ -85,8 +85,8 @@ public sealed partial class SqliteGraphStore : IGraphStore
         ArgumentNullException.ThrowIfNull(edges);
         ArgumentNullException.ThrowIfNull(meta);
 
-        // One edge per (source, target); a repeat keeps the earliest location, as CodeGraph.AddEdge does.
-        var wanted = new Dictionary<(string Source, string Target), EdgeLocation?>();
+        // One edge per (source, target); a repeat merges as CodeGraph.AddEdge merges it.
+        var merged = new Dictionary<(string Source, string Target), RelationshipEdge>();
         foreach (var edge in edges)
         {
             if (edge.Kind != kind)
@@ -95,12 +95,10 @@ public sealed partial class SqliteGraphStore : IGraphStore
             }
 
             var key = (edge.SourceId, edge.TargetId);
-            if (!wanted.TryGetValue(key, out var kept)
-                || (edge.Location is { } location && (kept is not { } earlier || location.CompareTo(earlier) < 0)))
-            {
-                wanted[key] = edge.Location;
-            }
+            merged[key] = merged.TryGetValue(key, out var kept) ? RelationshipEdge.Merge(kept, edge) : edge;
         }
+
+        var wanted = merged.ToDictionary(static e => e.Key, static e => (e.Value.Location, e.Value.IsImplicit));
 
         string kindName = kind.ToString();
         await using var connection = await OpenForPartialWriteAsync(cancellationToken).ConfigureAwait(false);
@@ -109,14 +107,15 @@ public sealed partial class SqliteGraphStore : IGraphStore
         // Only the difference is written: a re-link of an unchanged graph touches no edge row. A
         // stored location is read as GetEdgesAsync reads it (a NULL file is the source node's file),
         // so an edge whose reference moved is rewritten and one that did not is left alone.
-        var stored = new Dictionary<(string Source, string Target), EdgeLocation?>();
+        var stored = new Dictionary<(string Source, string Target), (EdgeLocation? Location, bool IsImplicit)>();
         await using (var command = connection.CreateCommand())
         {
             command.Transaction = transaction;
             command.CommandText = """
                 SELECT e.source_id, e.target_id, e.span_start,
                        CASE WHEN e.span_start IS NULL THEN NULL
-                            ELSE COALESCE(e.file, (SELECT n.file FROM nodes n WHERE n.id = e.source_id)) END
+                            ELSE COALESCE(e.file, (SELECT n.file FROM nodes n WHERE n.id = e.source_id)) END,
+                       e.is_implicit
                 FROM edges e WHERE e.kind = $kind;
                 """;
             command.Parameters.AddWithValue("$kind", kindName);
@@ -126,7 +125,7 @@ public sealed partial class SqliteGraphStore : IGraphStore
                 EdgeLocation? location = !reader.IsDBNull(2) && !reader.IsDBNull(3)
                     ? new EdgeLocation(reader.GetString(3), reader.GetInt32(2))
                     : null;
-                stored[(reader.GetString(0), reader.GetString(1))] = location;
+                stored[(reader.GetString(0), reader.GetString(1))] = (location, IsImplicit(reader, 4));
             }
         }
 
@@ -154,11 +153,11 @@ public sealed partial class SqliteGraphStore : IGraphStore
             // the source node's.
             command.Transaction = transaction;
             command.CommandText = """
-                INSERT OR REPLACE INTO edges (source_id, target_id, kind, file, span_start)
+                INSERT OR REPLACE INTO edges (source_id, target_id, kind, file, span_start, is_implicit)
                 SELECT $source, $target, $kind,
                        CASE WHEN $file IS NULL OR $file = (SELECT n.file FROM nodes n WHERE n.id = $source) THEN NULL
                             ELSE $file END,
-                       $start
+                       $start, $implicit
                 WHERE EXISTS (SELECT 1 FROM nodes WHERE id = $source)
                   AND EXISTS (SELECT 1 FROM nodes WHERE id = $target);
                 """;
@@ -167,13 +166,15 @@ public sealed partial class SqliteGraphStore : IGraphStore
             command.Parameters.AddWithValue("$kind", kindName);
             var file = command.Parameters.Add("$file", SqliteType.Text);
             var start = command.Parameters.Add("$start", SqliteType.Integer);
+            var isImplicit = command.Parameters.Add("$implicit", SqliteType.Integer);
             await command.PrepareAsync(cancellationToken).ConfigureAwait(false);
-            foreach (var ((sourceId, targetId), location) in wanted.Where(e => !stored.TryGetValue(e.Key, out var old) || old != e.Value))
+            foreach (var ((sourceId, targetId), (location, implicitOnly)) in wanted.Where(e => !stored.TryGetValue(e.Key, out var old) || old != e.Value))
             {
                 source.Value = sourceId;
                 target.Value = targetId;
                 file.Value = location is { } at ? at.FilePath : DBNull.Value;
                 start.Value = location is { } at2 ? at2.SpanStart : DBNull.Value;
+                isImplicit.Value = ImplicitValue(implicitOnly);
                 await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
         }
@@ -344,12 +345,13 @@ public sealed partial class SqliteGraphStore : IGraphStore
 
         await LoadFactsAsync(connection, graph, cancellationToken).ConfigureAwait(false);
 
-        // A v2 database has no edge locations; its edges load without one.
+        // A v2 database has no edge locations, a v3 one no implicit marks; their edges load without.
         bool hasEdgeLocations = await HasColumnAsync(connection, "edges", "span_start", cancellationToken).ConfigureAwait(false);
+        bool hasImplicit = await HasColumnAsync(connection, "edges", "is_implicit", cancellationToken).ConfigureAwait(false);
         await using (var command = connection.CreateCommand())
         {
             command.CommandText = hasEdgeLocations
-                ? "SELECT source_id, target_id, kind, file, span_start FROM edges;"
+                ? $"SELECT source_id, target_id, kind, file, span_start{(hasImplicit ? ", is_implicit" : string.Empty)} FROM edges;"
                 : "SELECT source_id, target_id, kind FROM edges;";
             await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -357,7 +359,10 @@ public sealed partial class SqliteGraphStore : IGraphStore
                 var edge = new RelationshipEdge(
                     reader.GetString(0),
                     reader.GetString(1),
-                    ParseEnum<RelationshipKind>(reader.GetString(2)));
+                    ParseEnum<RelationshipKind>(reader.GetString(2)))
+                {
+                    IsImplicit = hasEdgeLocations && hasImplicit && IsImplicit(reader, 5),
+                };
                 if (hasEdgeLocations && !reader.IsDBNull(4))
                 {
                     // A NULL file means "the source node's file" (see BulkInsertAsync).
@@ -522,6 +527,7 @@ public sealed partial class SqliteGraphStore : IGraphStore
 
         await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
         bool hasEdgeLocations = await HasColumnAsync(connection, "edges", "span_start", cancellationToken).ConfigureAwait(false);
+        bool hasImplicit = hasEdgeLocations && await HasColumnAsync(connection, "edges", "is_implicit", cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
 
         // A NULL edges.file means "the source node's file" (see BulkInsertAsync); the node lookup
@@ -531,7 +537,7 @@ public sealed partial class SqliteGraphStore : IGraphStore
               e.source_id, e.target_id, e.kind, e.span_start,
               CASE WHEN e.span_start IS NULL THEN NULL
                    ELSE COALESCE(e.file, (SELECT n.file FROM nodes n WHERE n.id = e.source_id)) END
-              """
+              """ + (hasImplicit ? ", e.is_implicit" : string.Empty)
             : "e.source_id, e.target_id, e.kind";
         command.CommandText = $"SELECT {columns} FROM edges e WHERE ({predicate})"
             + (kind is null ? ";" : " AND e.kind = $kind;");
@@ -548,7 +554,10 @@ public sealed partial class SqliteGraphStore : IGraphStore
             var edge = new RelationshipEdge(
                 reader.GetString(0),
                 reader.GetString(1),
-                ParseEnum<RelationshipKind>(reader.GetString(2)));
+                ParseEnum<RelationshipKind>(reader.GetString(2)))
+            {
+                IsImplicit = hasImplicit && IsImplicit(reader, 5),
+            };
             if (hasEdgeLocations && !reader.IsDBNull(3) && !reader.IsDBNull(4))
             {
                 edge = edge with { Location = new EdgeLocation(reader.GetString(4), reader.GetInt32(3)) };
@@ -757,14 +766,15 @@ public sealed partial class SqliteGraphStore : IGraphStore
         {
             command.Transaction = transaction;
             command.CommandText = """
-                INSERT OR IGNORE INTO edges (source_id, target_id, kind, file, span_start)
-                VALUES ($source, $target, $kind, $file, $start);
+                INSERT OR IGNORE INTO edges (source_id, target_id, kind, file, span_start, is_implicit)
+                VALUES ($source, $target, $kind, $file, $start, $implicit);
                 """;
             var source = command.Parameters.Add("$source", SqliteType.Text);
             var target = command.Parameters.Add("$target", SqliteType.Text);
             var kind = command.Parameters.Add("$kind", SqliteType.Text);
             var file = command.Parameters.Add("$file", SqliteType.Text);
             var start = command.Parameters.Add("$start", SqliteType.Integer);
+            var isImplicit = command.Parameters.Add("$implicit", SqliteType.Integer);
             await command.PrepareAsync(cancellationToken).ConfigureAwait(false);
 
             foreach (var edge in graph.Edges)
@@ -782,6 +792,7 @@ public sealed partial class SqliteGraphStore : IGraphStore
                     ? location.FilePath
                     : DBNull.Value;
                 start.Value = edge.Location is { } at ? at.SpanStart : DBNull.Value;
+                isImplicit.Value = ImplicitValue(edge.IsImplicit);
                 await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
         }
@@ -1618,6 +1629,15 @@ public sealed partial class SqliteGraphStore : IGraphStore
             accessibility,
             memberFlags);
     }
+
+    /// <summary>
+    /// <c>edges.is_implicit</c> (schema v4) is 1 for an implicit-only edge and NULL otherwise, so
+    /// the common edge stores nothing.
+    /// </summary>
+    private static object ImplicitValue(bool isImplicit) => isImplicit ? 1 : DBNull.Value;
+
+    private static bool IsImplicit(SqliteDataReader reader, int ordinal) =>
+        !reader.IsDBNull(ordinal) && reader.GetInt64(ordinal) != 0;
 
     /// <summary>
     /// Kind names are written by whichever slnmap version built the database; a NEWER version may

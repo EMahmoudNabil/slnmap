@@ -44,7 +44,7 @@ public sealed class SqliteGraphStoreTests : IDisposable
         Assert.Equal(0, stats.EdgeCount);
 
         var meta = await store.GetMetaAsync();
-        Assert.Equal("3", meta[MetaKeys.SchemaVersion]); // schema v3: edge locations, external bases, mapping pairs
+        Assert.Equal("4", meta[MetaKeys.SchemaVersion]); // schema v4: implicit edge marks
     }
 
     [Fact]
@@ -85,7 +85,7 @@ public sealed class SqliteGraphStoreTests : IDisposable
 
         var readMeta = await store.GetMetaAsync();
         Assert.Equal("X.sln", readMeta[MetaKeys.SolutionPath]);
-        Assert.Equal("3", readMeta[MetaKeys.SchemaVersion]); // schema v3: edge locations, external bases, mapping pairs
+        Assert.Equal("4", readMeta[MetaKeys.SchemaVersion]); // schema v4: implicit edge marks
     }
 
     [Fact]
@@ -476,7 +476,7 @@ public sealed class SqliteGraphStoreTests : IDisposable
         var meta = await store.GetMetaAsync();
         Assert.Equal("new", meta[MetaKeys.LinkerLastRun]);
         Assert.Equal("Shop.sln", meta[MetaKeys.SolutionPath]);
-        Assert.Equal("3", meta[MetaKeys.SchemaVersion]); // never overwritten by a caller
+        Assert.Equal("4", meta[MetaKeys.SchemaVersion]); // never overwritten by a caller
         Assert.Equal("h1", (await store.GetFileHashesAsync())["OrdersHandler.cs"]);
     }
 

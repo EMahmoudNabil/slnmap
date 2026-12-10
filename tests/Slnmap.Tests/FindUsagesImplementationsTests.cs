@@ -80,11 +80,16 @@ public sealed class FindUsagesImplementationsTests
         string withoutImplementations = await graph.Queries.FindUsagesAsync("Fixture.Lib.IShape");
         string withImplementations = await graph.Queries.FindUsagesAsync("Fixture.Lib.IShape", includeImplementations: true);
 
-        Assert.StartsWith("No usages found for Fixture.Lib.IShape.", withoutImplementations, StringComparison.Ordinal);
+        // By default the direct implementer is a usage — it names IShape in its base list — and says so.
+        Assert.StartsWith("1 usage(s) of Fixture.Lib.IShape (", withoutImplementations, StringComparison.Ordinal);
+        Assert.EndsWith(" [implements]", Line(withoutImplementations, "[Class] Fixture.Lib.ShapeBase —"), StringComparison.Ordinal);
+        Assert.DoesNotContain("Fixture.Lib.Consumer._circle", withoutImplementations, StringComparison.Ordinal);
+
         Assert.Contains("1 usage(s) of Fixture.Lib.IShape", withImplementations, StringComparison.Ordinal);
         Assert.Contains("including 3 implementation(s): ", withImplementations, StringComparison.Ordinal);
         Assert.EndsWith(" via Fixture.Lib.Circle", Line(withImplementations, "Fixture.Lib.Consumer._circle"), StringComparison.Ordinal);
-        // The implementing types themselves (ShapeBase implements IShape) are not usages.
+        // Here the implementing types are listed as implementations instead (ShapeBase implements
+        // IShape), never also as usages.
         Assert.DoesNotContain("[Class] Fixture.Lib.ShapeBase", withImplementations, StringComparison.Ordinal);
     }
 

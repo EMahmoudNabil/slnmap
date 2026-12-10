@@ -4,8 +4,10 @@ All notable changes to Slnmap are documented here. Versions follow [SemVer](http
 
 ## Unreleased
 
-No schema change in this part. One analyzer fix changes edges (a field's type), so it shows after the next
-`analyze`, which rebuilds the graph once because the version changed.
+**Graph schema v3 → v4** (`edges.is_implicit`): the next `analyze` rebuilds the graph once; until
+then `link` and `analyze-ts` refuse a v3 graph, and a server pointed at a v3 graph keeps working
+without the new data (no `[implicit]` marks, no base-list, primary-constructor or field-type usages,
+no `MapMethods` endpoints).
 
 ### Fixed
 
@@ -53,12 +55,33 @@ No schema change in this part. One analyzer fix changes edges (a field's type), 
 - **`find_implementations` pages.** It stopped at "100+ implementation(s) … refine" with no way to
   see the rest (an external interface can have hundreds of implementers). It now states the exact
   total and takes an `offset`, 100 per page, for solution and external types alike.
+- **`find_usages` sees references in base lists.** A type argument of a base —
+  `PlaceOrderResultDto` in `record PlaceOrderCommand(...) : IRequest<PlaceOrderResultDto>`, `Order` in
+  `class OrderConfiguration : IEntityTypeConfiguration<Order>`, also nested
+  (`IComparer<IReadOnlyList<Order>>`) and inside a framework base — is now a usage by the deriving
+  type, at the base-list line. So is a type-parameter constraint (`where TRequest : IRequest<TResponse>`)
+  and a delegate's signature. The analyzer used to drop them: the position has no enclosing member,
+  and Roslyn answers with what contains the type. `impact_analysis` reaches these types too.
+- **`find_usages` lists a direct base.** `class AppDbContext : DbContext, IAppDbContext` is a usage of
+  `IAppDbContext` (tagged `[implements]`) and of `DbContext` (`[inherits]`), at the base-list line.
+  Inherits/Implements edges now carry that location. With `includeImplementations` such a type is
+  still counted as an implementation, not as a usage. `find_implementations` and
+  `get_type_hierarchy` are unchanged.
+- **`find_usages` sees primary-constructor parameters.** `class OrderExport(IAppDbContext context,
+  IClock clock)`, a record's positional parameters and a nested type's primary constructor are usages
+  by that type, at the parameter's line. A nested type's parameter used to be pinned on the outer
+  type, and a top-level one was dropped.
 
 ### Added
 
 - **Paging for `list_endpoints`.** An `offset` parameter, like `find_usages` and `find_symbol`:
   endpoint 101 onwards was unreachable without a narrower filter. The header gives the exact total
   and `showing 101-200 of 230`; the footer names the offset of the next page.
+- **`find_usages` marks implicit usages.** A member that reaches a type only through `var` (a local,
+  a `foreach` variable, an element read from a collection) or a target-typed `new()` is still listed,
+  tagged `[implicit]`, with a legend line: the name is not written on the line shown. When the member
+  also writes the name, that line is printed instead and the row is not tagged. Stored per edge
+  (`edges.is_implicit`).
 
 ### Changed
 

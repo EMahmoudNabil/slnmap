@@ -157,7 +157,7 @@ public sealed partial class CodeGraph
 
         foreach (var edge in _edges)
         {
-            if (!other._edges.TryGetValue(edge, out var match) || match.Location != edge.Location)
+            if (!other._edges.TryGetValue(edge, out var match) || match.Location != edge.Location || match.IsImplicit != edge.IsImplicit)
             {
                 return false;
             }
@@ -196,14 +196,14 @@ public sealed partial class CodeGraph
 
         if (!_edges.Add(edge))
         {
-            if (edge.Location is { } location
-                && _edges.TryGetValue(edge, out var existing)
-                && (existing.Location is not { } kept || location.CompareTo(kept) < 0))
+            if (_edges.TryGetValue(edge, out var existing)
+                && RelationshipEdge.Merge(existing, edge) is var merged
+                && !ReferenceEquals(merged, existing))
             {
                 _edges.Remove(existing);
-                _edges.Add(edge);
-                ReplaceInList(_outgoing[edge.SourceId], existing, edge);
-                ReplaceInList(_incoming[edge.TargetId], existing, edge);
+                _edges.Add(merged);
+                ReplaceInList(_outgoing[edge.SourceId], existing, merged);
+                ReplaceInList(_incoming[edge.TargetId], existing, merged);
             }
 
             return false;
