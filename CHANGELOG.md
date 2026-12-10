@@ -2,7 +2,7 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
-## Unreleased
+## 0.18.0
 
 **Graph schema v3 → v4** (`edges.is_implicit`): the next `analyze` rebuilds the graph once; until
 then `link` and `analyze-ts` refuse a v3 graph, and a server pointed at a v3 graph keeps working
