@@ -105,7 +105,9 @@ public static class SlnmapTools
     [Description(
         "List the concrete types that implement an interface / derive from a base type, or the members " +
         "that implement or override an interface member or virtual/abstract member. Transitive over " +
-        "Implements + Inherits, grouped by project with file:line. Pass a fully qualified name; an " +
+        "Implements + Inherits, grouped by project with file:line; the output states the exact total. " +
+        "Results come 100 per call; when more exist the output says which offset fetches the next " +
+        "page. Pass a fully qualified name; an " +
         "interface or base class from a package or the framework works too (e.g. " +
         "\"System.IDisposable\", \"System.IComparable<T>\" or just \"System.IComparable\" for every " +
         "construction, \"System.IComparable<Demo.Order>\" for one), listing the types that name it in " +
@@ -117,8 +119,9 @@ public static class SlnmapTools
     public static Task<string> FindImplementations(
         IGraphStore store,
         [Description("Fully qualified name of an interface, base type, or interface/virtual member.")] string fqn,
+        [Description("Zero-based position to start listing from; the previous page's output names it. Default 0.")] int offset = 0,
         CancellationToken cancellationToken = default)
-        => new SlnmapQueries(store).FindImplementationsAsync(fqn, cancellationToken);
+        => new SlnmapQueries(store).FindImplementationsAsync(fqn, offset, cancellationToken);
 
     [McpServerTool(Name = "get_type_hierarchy")]
     [Description(
@@ -140,17 +143,22 @@ public static class SlnmapTools
 
     [McpServerTool(Name = "find_tests_for_symbol")]
     [Description(
-        "Find the test members that transitively exercise a symbol: incoming callers (depth 5) filtered " +
-        "to test projects, grouped by project with file:line. Heuristic: a project is a test project " +
-        "when its name contains \"Test\" (there is no package data to detect a framework directly) — the " +
-        "output states this. Pass a fully qualified name. For all usages (not just tests) use " +
-        "find_usages; for the full set of dependents use impact_analysis. " +
+        "Find the tests that transitively exercise a symbol: test methods ([Fact]/[Theory], " +
+        "[Test]/[TestCase]/[TestCaseSource], [TestMethod]/[DataTestMethod]) among its incoming callers " +
+        "(up to 5 hops), nearest first, each with its hop count, file:line and the helpers it goes " +
+        "through (\"via\"); helpers and test-class constructors are never listed as tests. On a type, a " +
+        "test that calls its members or reads a field/property of that type counts. The output states " +
+        "the exact total; results come 60 per call and the output says which offset fetches the next " +
+        "page. A graph with no test attributes falls back to every member of a project whose name " +
+        "contains \"Test\", and says so. Pass a fully qualified name. For all usages (not just tests) " +
+        "use find_usages; for the full set of dependents use impact_analysis. " +
         "Example: {\"fqn\": \"Fixture.Lib.Circle.Area()\"}")]
     public static Task<string> FindTestsForSymbol(
         IGraphStore store,
         [Description("Fully qualified name of the symbol under test.")] string fqn,
+        [Description("Zero-based position to start listing from; the previous page's output names it. Default 0.")] int offset = 0,
         CancellationToken cancellationToken = default)
-        => new SlnmapQueries(store).FindTestsForSymbolAsync(fqn, cancellationToken);
+        => new SlnmapQueries(store).FindTestsForSymbolAsync(fqn, offset, cancellationToken);
 
     [McpServerTool(Name = "get_project_dependencies")]
     [Description(

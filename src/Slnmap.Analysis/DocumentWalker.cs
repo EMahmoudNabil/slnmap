@@ -631,6 +631,22 @@ internal sealed partial class DocumentWalker
             return;
         }
 
+        // A field's (or field-style event's) declared type is a dependency OF THAT FIELD, as a
+        // property's type is of the property. GetEnclosingSymbol puts the type syntax of
+        // `private readonly OrderValidator _validator;` on the containing type, so the field had
+        // no edge to its type and nothing that reads the field could be traced back to it (a test
+        // using a validator assigned in the test-class constructor was invisible to
+        // find_tests_for_symbol). One declaration can declare several fields: each gets the edge.
+        if (FieldsDeclaredWithType(name) is { Count: > 0 } fields)
+        {
+            foreach (var field in fields.Where(f => f.Id != target.Id))
+            {
+                _edges.Add(new RelationshipEdge(field.Id, target.Id, RelationshipKind.References) { Location = At(name) });
+            }
+
+            return;
+        }
+
         if (GetEnclosingMemberNode(name) is { } source)
         {
             if (source.Id != target.Id)
@@ -651,6 +667,44 @@ internal sealed partial class DocumentWalker
         {
             _edges.Add(new RelationshipEdge(_projectNodeId, target.Id, RelationshipKind.References) { Location = At(name) });
         }
+    }
+
+    /// <summary>
+    /// The field (or field-style event) nodes whose declared type <paramref name="name"/> is part
+    /// of — <c>OrderValidator</c> in <c>private OrderValidator _a, _b;</c>, or a type argument of
+    /// it — or an empty list when <paramref name="name"/> is anywhere else (an initializer, an
+    /// attribute, a member body). Purely syntactic until a match.
+    /// </summary>
+    private List<SymbolNode> FieldsDeclaredWithType(SimpleNameSyntax name)
+    {
+        for (SyntaxNode? ancestor = name.Parent; ancestor is not null; ancestor = ancestor.Parent)
+        {
+            if (ancestor is VariableDeclarationSyntax { Parent: BaseFieldDeclarationSyntax } declaration)
+            {
+                if (!declaration.Type.Span.Contains(name.Span))
+                {
+                    return [];
+                }
+
+                var fields = new List<SymbolNode>(declaration.Variables.Count);
+                foreach (var declarator in declaration.Variables)
+                {
+                    if (GetOrCreateNode(_model.GetDeclaredSymbol(declarator, _cancellationToken)) is { } field)
+                    {
+                        fields.Add(field);
+                    }
+                }
+
+                return fields;
+            }
+
+            if (ancestor is StatementSyntax or MemberDeclarationSyntax or AttributeListSyntax)
+            {
+                return [];
+            }
+        }
+
+        return [];
     }
 
     private static bool IsInsideAssemblyLevelAttribute(SyntaxNode name)

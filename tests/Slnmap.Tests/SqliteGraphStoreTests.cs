@@ -265,6 +265,14 @@ public sealed class SqliteGraphStoreTests : IDisposable
         var dependencies = await store.TraverseAsync(chain[0].Id, EdgeDirection.Outgoing, maxDepth: 4, maxResults: 500);
         Assert.Equal(4, dependencies.Count);
         Assert.Equal(chain[1].Id, dependencies[0].Node.Id);
+
+        // Several starts in one walk: each node at its shortest depth from ANY start, and no start
+        // is returned — M8 is a start, so M7 is 1 hop away (not 3 from M10) and M8 is not listed.
+        var fromMany = await store.TraverseAsync([chain[10].Id, chain[8].Id], EdgeDirection.Incoming, maxDepth: 2, maxResults: 500);
+        Assert.Equal(
+            new[] { (chain[7].Id, 1), (chain[9].Id, 1), (chain[6].Id, 2) },
+            fromMany.Select(static r => (r.Node.Id, r.Depth)).ToList());
+        Assert.Empty(await store.TraverseAsync(Array.Empty<string>(), EdgeDirection.Incoming));
     }
 
     [Fact]

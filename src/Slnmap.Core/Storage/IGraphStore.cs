@@ -118,6 +118,20 @@ public partial interface IGraphStore : IAsyncDisposable
         int maxResults = 500,
         CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// <see cref="TraverseAsync(string, EdgeDirection, int, int, CancellationToken)"/> from several
+    /// start nodes at once, in one recursive query: each reached node is tagged with its shortest
+    /// depth from ANY start, the starts themselves are never returned, and
+    /// <paramref name="maxResults"/> bounds the combined result (nearest first, then by FQN). One
+    /// walk instead of one per start — a type and all of its members, for example.
+    /// </summary>
+    Task<IReadOnlyList<ReachableNode>> TraverseAsync(
+        IReadOnlyCollection<string> startIds,
+        EdgeDirection direction,
+        int maxDepth = 5,
+        int maxResults = 500,
+        CancellationToken cancellationToken = default);
+
     /// <summary>Counts-first summary of the stored graph.</summary>
     Task<GraphStatistics> GetStatisticsAsync(CancellationToken cancellationToken = default);
 
