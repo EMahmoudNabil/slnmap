@@ -2,6 +2,44 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
+## Unreleased
+
+No schema change. One analyzer fix changes edges (a field's type), so it shows after the next
+`analyze`, which rebuilds the graph once because the version changed.
+
+### Fixed
+
+- **`find_tests_for_symbol` lists tests only.** A result is a method marked `[Fact]`/`[Theory]`
+  (xUnit), `[Test]`/`[TestCase]`/`[TestCaseSource]` (NUnit) or `[TestMethod]`/`[DataTestMethod]`
+  (MSTest) — or an attribute named like them (`[SkippableFact]`, `[UITestMethod]`), unresolved
+  ones included — in a project of any name. Helpers (`ListAsync(...)`) and test-class constructors
+  were listed as tests; they now appear only as the path a test takes (`— via
+  OrderServiceTests.ArrangeAsync() → OrderServiceTests.AssignAsync(int, string)`). A graph that
+  records no test attribute falls back to the old rule (every member of a project whose name
+  contains "Test") and says so.
+- **`find_tests_for_symbol` is nearest first, with the exact total and paging.** Results are
+  ordered by hops, then name, each with its hop count (`[1 hop]`, `[3 hops]`), after a count per
+  distance. Over 60, the header said "70 test member(s)" and the cap kept the first 60 by project
+  and name — a test calling the symbol directly could be dropped while tests three calls away
+  were shown. It now pages 60 at a time with an `offset` parameter, like `find_usages`.
+- **`find_tests_for_symbol` on a type finds tests that use it through a field.** A test class
+  holding `private readonly PlaceOrderValidator _validator;` (assigned in the constructor) and
+  calling `_validator.TestValidateAsync(...)` in its tests returned only the constructor. The
+  analyzer attributed a field's declared type to the containing class, not to the field, so
+  nothing reading the field reached the type; it is now an edge from the field (from each field,
+  for `private A _a, _b;`). `find_usages` and `get_dependencies` on a type list such a field as the
+  user instead of its class. The walk also starts from the type's members, so a test that only
+  calls a member reaches the type (`— via OrderBook.Place(string)`), in one query for all of them.
+- **`find_implementations` pages.** It stopped at "100+ implementation(s) … refine" with no way to
+  see the rest (an external interface can have hundreds of implementers). It now states the exact
+  total and takes an `offset`, 100 per page, for solution and external types alike.
+
+### Changed
+
+- `IGraphStore`: new `TraverseAsync` overload taking several start ids (one recursive walk, each
+  node at its shortest depth from any start). Code outside this repository implementing the
+  interface needs updating.
+
 ## 0.17.0
 
 Fixes and requests from running the tools on a large real codebase. **Graph schema v2 → v3**: the

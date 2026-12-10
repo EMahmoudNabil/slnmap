@@ -62,6 +62,16 @@ public sealed class McpErrorBehaviorTests : IClassFixture<AnalyzedFixtureGraphSt
         Assert.Equal(["fqn", "direction", "depth", "offset"], ValidParameters(payload));
     }
 
+    /// <summary>
+    /// find_implementations and find_tests_for_symbol page like find_usages: offset is part of
+    /// their advertised schema, so a call passing it validates and a failure lists it.
+    /// </summary>
+    [Theory]
+    [InlineData("find_implementations")]
+    [InlineData("find_tests_for_symbol")]
+    public void PagedTools_AdvertiseOffset(string tool) =>
+        Assert.Equal(["fqn", "offset"], McpFailureShapeTests.AdvertisedParameters(tool));
+
     /// <summary>Every in-handler value guard of every tool, each with an argument it rejects.</summary>
     public static TheoryData<string, string> ValueGuards() => new()
     {

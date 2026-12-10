@@ -568,8 +568,24 @@ public sealed partial class SqliteGraphStore : IGraphStore
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(startId);
+        return await TraverseAsync([startId], direction, maxDepth, maxResults, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<ReachableNode>> TraverseAsync(
+        IReadOnlyCollection<string> startIds,
+        EdgeDirection direction,
+        int maxDepth = 5,
+        int maxResults = 500,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(startIds);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxDepth);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxResults);
+        var starts = startIds.Distinct(StringComparer.Ordinal).ToList();
+        if (starts.Count == 0)
+        {
+            return [];
+        }
 
         // Incoming = dependents (walk edges from target back to source); Outgoing = dependencies.
         // `next` is the column we step to; `prev` is the one we match the current frontier against.
@@ -582,6 +598,7 @@ public sealed partial class SqliteGraphStore : IGraphStore
                 nameof(direction), "Traversal supports Incoming (dependents) or Outgoing (dependencies)."),
         };
         string containment = RelationshipKind.Contains.ToString();
+        string placeholders = string.Join(",", starts.Select((_, i) => $"$s{i}"));
 
         await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
@@ -589,7 +606,7 @@ public sealed partial class SqliteGraphStore : IGraphStore
             WITH RECURSIVE reach(id, depth) AS (
                 SELECT {next}, 1
                 FROM edges
-                WHERE {prev} = $start AND kind <> $containment
+                WHERE {prev} IN ({placeholders}) AND kind <> $containment
                 UNION
                 SELECT e.{next}, r.depth + 1
                 FROM edges e
@@ -599,12 +616,16 @@ public sealed partial class SqliteGraphStore : IGraphStore
             SELECT n.id, n.kind, n.name, n.fqn, n.file, n.span_start, n.span_end, MIN(r.depth) AS depth
             FROM reach r
             JOIN nodes n ON n.id = r.id
-            WHERE n.id <> $start
+            WHERE n.id NOT IN ({placeholders})
             GROUP BY n.id
             ORDER BY depth, n.fqn
             LIMIT $maxResults;
             """;
-        command.Parameters.AddWithValue("$start", startId);
+        for (int i = 0; i < starts.Count; i++)
+        {
+            command.Parameters.AddWithValue($"$s{i}", starts[i]);
+        }
+
         command.Parameters.AddWithValue("$containment", containment);
         command.Parameters.AddWithValue("$maxDepth", maxDepth);
         command.Parameters.AddWithValue("$maxResults", maxResults);
