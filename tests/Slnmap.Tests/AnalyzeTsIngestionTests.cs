@@ -198,7 +198,7 @@ public sealed class AnalyzeTsIngestionTests
             }
 
             string fixtureDir = Path.Combine(TestPaths.RepoRoot, "tests", "fixtures-ts", "frontend-fixture");
-            var (exit, stdout, stderr) = RunCli("analyze-ts", fixtureDir, "--db", db);
+            var (exit, stdout, stderr) = RunCli("analyze-ts", fixtureDir, "--no-structure", "--db", db);
             Assert.True(exit == 0, $"analyze-ts failed: exit={exit}\n{stdout}\n{stderr}");
 
             await using var store = new SqliteGraphStore(db);
@@ -240,13 +240,13 @@ public sealed class AnalyzeTsIngestionTests
         {
             string fixtureDir = Path.Combine(TestPaths.RepoRoot, "tests", "fixtures-ts", "frontend-fixture");
 
-            var first = RunCli("analyze-ts", fixtureDir, "--db", db);
+            var first = RunCli("analyze-ts", fixtureDir, "--no-structure", "--db", db);
             Assert.True(first.ExitCode == 0, $"First run failed: {first.Stdout}\n{first.Stderr}");
 
             await using var storeAfterFirst = new SqliteGraphStore(db);
             var graphAfterFirst = await storeAfterFirst.LoadGraphAsync();
 
-            var second = RunCli("analyze-ts", fixtureDir, "--db", db);
+            var second = RunCli("analyze-ts", fixtureDir, "--no-structure", "--db", db);
             Assert.True(second.ExitCode == 0, $"Second run failed: {second.Stdout}\n{second.Stderr}");
 
             await using var storeAfterSecond = new SqliteGraphStore(db);
@@ -294,7 +294,7 @@ public sealed class AnalyzeTsIngestionTests
             await PragmaAsync(db, "PRAGMA user_version = 7;");
 
             string fixtureDir = Path.Combine(TestPaths.RepoRoot, "tests", "fixtures-ts", "frontend-fixture");
-            var (exit, stdout, stderr) = RunCli("analyze-ts", fixtureDir, "--db", db);
+            var (exit, stdout, stderr) = RunCli("analyze-ts", fixtureDir, "--no-structure", "--db", db);
             Assert.True(exit == 0, $"analyze-ts failed: exit={exit}\n{stdout}\n{stderr}");
 
             Assert.Equal(7, await PragmaAsync(db, "PRAGMA user_version;"));
