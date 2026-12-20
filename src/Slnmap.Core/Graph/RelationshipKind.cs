@@ -41,4 +41,16 @@ public enum RelationshipKind
     /// an irreducible ambiguity route precedence can't resolve statically — §Q1/§Q2.2).
     /// </summary>
     CallsEndpoint = 7,
+
+    /// <summary>Source frontend module imports target module (<c>import</c>, <c>import()</c>, <c>require</c>, <c>import type</c>), resolved with the project's tsconfig (paths aliases included).</summary>
+    Imports = 8,
+
+    /// <summary>Source frontend module re-exports target module (<c>export * from</c>, <c>export { x } from</c>) — a barrel.</summary>
+    ReExports = 9,
+
+    /// <summary>Source component (or module) renders target component as a JSX element, resolved to its declaration through any barrel or alias.</summary>
+    Renders = 10,
+
+    /// <summary>Source component, hook (or module) calls target hook, resolved to its declaration.</summary>
+    UsesHook = 11,
 }

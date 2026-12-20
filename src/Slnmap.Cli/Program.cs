@@ -251,14 +251,21 @@ var excludeTestsOption = new Option<bool>("--exclude-tests")
         ". Off by default — test code that calls the API is a real consumer of an endpoint.",
 };
 
+var noStructureOption = new Option<bool>("--no-structure")
+{
+    Description = "Skip the React/TypeScript structure (module imports, hook usage, component renders) and add only HTTP call sites. " +
+        "Structure already in the graph is left as it is.",
+};
+
 var analyzeTsCommand = new Command(
     "analyze-ts",
-    "Analyze a frontend project's HTTP call sites (via slnmap-ts) and merge them into the code graph.")
+    "Analyze a frontend project (via slnmap-ts) — HTTP call sites, plus the module import, hook and component-render structure — and merge it into the code graph.")
 {
     frontendRootArgument,
     tsconfigOption,
     excludeOption,
     excludeTestsOption,
+    noStructureOption,
     dbOption,
     verboseOption,
 };
@@ -273,6 +280,7 @@ analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
     string tsconfig = Path.GetFullPath(
         parseResult.GetValue(tsconfigOption) ?? Path.Combine(frontendRoot, "tsconfig.json"));
     bool excludeTests = parseResult.GetValue(excludeTestsOption);
+    bool noStructure = parseResult.GetValue(noStructureOption);
     var userExcludeGlobs = TsArtifactFacts.ExcludeGlobs(parseResult.GetValue(excludeOption), excludeTests: false);
     var excludeGlobs = TsArtifactFacts.ExcludeGlobs(userExcludeGlobs, excludeTests);
 
@@ -314,7 +322,7 @@ analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
     {
         // Step 3: extraction. Absolute paths throughout (§7.4's lesson — never rely on a shared
         // CWD between this process and the spawned one).
-        var (exitCode, stdout, stderr) = await RunSlnmapTsExtractAsync(frontendRoot, tsconfig, tempArtifact, excludeGlobs, cancellationToken)
+        var (exitCode, stdout, stderr) = await RunSlnmapTsExtractAsync(frontendRoot, tsconfig, tempArtifact, excludeGlobs, noStructure, cancellationToken)
             .ConfigureAwait(false);
         if (exitCode != 0)
         {
@@ -406,7 +414,23 @@ analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
             .Where(key => !metaUpdates.ContainsKey(key))
             .ToList();
 
-        await store.ReplaceNodesAsync(TsArtifactFacts.NodeKinds, newNodes, metaUpdates, metaRemovals, cancellationToken).ConfigureAwait(false);
+        // An artifact without a structure section (--no-structure, or an older extractor) replaces
+        // the call-site kinds only; whatever structure the graph holds stays as it was.
+        if (artifact.Structure is not null)
+        {
+            metaUpdates[MetaKeys.FrontendStructureUnresolved] = artifact.Structure.Unresolved!.Count.ToString(CultureInfo.InvariantCulture);
+        }
+
+        await store.ReplaceNodesAsync(TsArtifactFacts.NodeKindsFor(artifact), newNodes, metaUpdates, metaRemovals, cancellationToken).ConfigureAwait(false);
+        var structureEdges = TsArtifactFacts.BuildStructureEdges(artifact, frontendRoot);
+        if (artifact.Structure is not null)
+        {
+            foreach (var (edgeKind, edgeList) in structureEdges)
+            {
+                await store.ReplaceEdgesAsync(edgeKind, edgeList, new Dictionary<string, string>(StringComparer.Ordinal), cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
+        }
+
         stopwatch.Stop();
 
         // Step 6: summary, in the existing style.
@@ -426,6 +450,34 @@ analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
             foreach (var (category, count) in byCategory.OrderByDescending(pair => pair.Value))
             {
                 Console.WriteLine(pal.Label($"    {category}: ") + pal.Number(count.ToString(CultureInfo.InvariantCulture)));
+            }
+        }
+
+        if (artifact.Structure is { } structure)
+        {
+            int Count(RelationshipKind kind) => structureEdges[kind].Count;
+            Console.WriteLine(
+                pal.Label("Structure: ")
+                + pal.Number(structure.Modules!.Count.ToString(CultureInfo.InvariantCulture))
+                + pal.Label(" modules, ")
+                + pal.Number(structure.Symbols!.Count(s => s.Kind == "component").ToString(CultureInfo.InvariantCulture))
+                + pal.Label(" components, ")
+                + pal.Number(structure.Symbols!.Count(s => s.Kind == "hook").ToString(CultureInfo.InvariantCulture))
+                + pal.Label(" hooks; ")
+                + pal.Number((Count(RelationshipKind.Imports) + Count(RelationshipKind.ReExports)).ToString(CultureInfo.InvariantCulture))
+                + pal.Label(" import, ")
+                + pal.Number(Count(RelationshipKind.Renders).ToString(CultureInfo.InvariantCulture))
+                + pal.Label(" render, ")
+                + pal.Number(Count(RelationshipKind.UsesHook).ToString(CultureInfo.InvariantCulture))
+                + pal.Label(" hook-use edges, ")
+                + pal.Number(structure.Unresolved!.Count.ToString(CultureInfo.InvariantCulture))
+                + pal.Label(" unresolved"));
+            if (verbose)
+            {
+                foreach (var (category, count) in structure.Unresolved!.GroupBy(u => u.Category!).Select(g => (g.Key, g.Count())).OrderByDescending(p => p.Item2))
+                {
+                    Console.WriteLine(pal.Label($"    {category}: ") + pal.Number(count.ToString(CultureInfo.InvariantCulture)));
+                }
             }
         }
 
@@ -1527,14 +1579,17 @@ static async Task<bool> IsNodeAvailableAsync(CancellationToken cancellationToken
 /// <see cref="Process.Start(ProcessStartInfo)"/> — see that method's own remarks for why.
 /// </summary>
 static async Task<(int ExitCode, string Stdout, string Stderr)> RunSlnmapTsExtractAsync(
-    string frontendRoot, string tsconfig, string outPath, IReadOnlyList<string> excludeGlobs, CancellationToken cancellationToken)
+    string frontendRoot, string tsconfig, string outPath, IReadOnlyList<string> excludeGlobs, bool noStructure, CancellationToken cancellationToken)
 {
     // One `--exclude <glob>` pair per glob, and none at all when nothing is excluded — an
     // extractor that predates the option rejects it as unknown, so it is never sent unasked.
+    // Likewise `--no-structure`: an extractor that predates the structure section does not take it
+    // (and emits no structure anyway).
     string[] extractArgs =
     [
         "extract", frontendRoot, "--tsconfig", tsconfig, "--out", outPath,
         .. excludeGlobs.SelectMany(static glob => new[] { "--exclude", glob }),
+        .. noStructure ? new[] { "--no-structure" } : [],
     ];
 
     if (ResolveOnPath("slnmap-ts") is { } directPath)

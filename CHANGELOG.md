@@ -2,6 +2,38 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
+## Unreleased
+
+No graph schema change (kinds are stored as text): an existing database keeps working, and an
+artifact from an older `slnmap-ts` (no `structure` section) still loads.
+
+### Added
+
+- **React/TypeScript structure in the graph.** `analyze-ts` now also maps module imports, hook use
+  and component renders, resolved by the type checker with the project's tsconfig paths aliases.
+  New node kinds `FrontendModule` (fqn = relative path), `FrontendComponent` and `FrontendHook`
+  (fqn = `src/path/File.tsx#Name`), `UnresolvedReference`; new edge kinds `Imports`, `ReExports`
+  (a barrel's `export * from` / `export { x } from`), `Renders` and `UsesHook`. A JSX tag or hook
+  call resolves to the declaration through barrels, aliases, `lazy()`/`dynamic()` and
+  `await import()`, never to the barrel. What cannot be resolved (a component taken from a map, a
+  prop used as a tag, `import(variable)`, an import that does not resolve) is an
+  `UnresolvedReference` with its category and reason; packages are not nodes.
+- **No new tools — the existing ones answer.** `find_symbol` finds components, hooks and files
+  (kind filter `FrontendComponent`, `FrontendHook`, `FrontendModule`); `find_usages` lists the
+  rendering/hook-using/importing members with file:line, tagged `[renders]`, `[uses-hook]`,
+  `[imports]`, `[re-exports]`; `get_dependencies` and `impact_analysis` follow the new edges
+  (impact groups them under `(frontend)`).
+- **`slnmap-ts extract --no-structure`** and **`analyze-ts --no-structure`** skip the structure.
+  An artifact without it (or a run with the flag) leaves the structure already in the graph alone.
+- `slnmap-ts`: the artifact's additive `structure` section (`schemaVersion` stays 2).
+
+### Known limits
+
+- Not edges in this version: `React.createElement(Foo)` and a component passed as a prop
+  (`component={Foo}`) — a reference, not a render; a component or hook declared inside another
+  function (counted as `skippedLocal`); a hook defined as an object member.
+- `slnmap viz` does not draw the frontend structure.
+
 ## 0.18.0
 
 **Graph schema v3 → v4** (`edges.is_implicit`): the next `analyze` rebuilds the graph once; until

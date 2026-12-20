@@ -112,6 +112,14 @@ public static class MetaKeys
     public const string FrontendUnresolvedCallSites = "frontend_unresolved_call_sites";
 
     /// <summary>
+    /// Count of imports, JSX tags and hook calls the last `analyze-ts` run could not resolve to a
+    /// declaration (the <see cref="Graph.NodeKind.UnresolvedReference"/> nodes). Absent when that
+    /// run produced no structure section (<c>--no-structure</c>, an older extractor), or when
+    /// `analyze-ts` has never run.
+    /// </summary>
+    public const string FrontendStructureUnresolved = "frontend_structure_unresolved";
+
+    /// <summary>
     /// How many frontend source files the last `analyze-ts` run left out of the walk because an
     /// <c>--exclude</c>/<c>--exclude-tests</c> glob matched them — their call sites are not
     /// in the graph, and the frontend listings say so. Absent when that run excluded nothing

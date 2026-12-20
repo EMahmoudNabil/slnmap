@@ -42,13 +42,63 @@ public sealed record TsArtifactExclusions(
     [property: JsonPropertyName("excludedFileCount")] int ExcludedFileCount,
     [property: JsonPropertyName("unmatchedPatterns")] IReadOnlyList<string>? UnmatchedPatterns);
 
+/// <summary>A component or hook the structure section declares (<c>kind</c> is <c>component</c> or <c>hook</c>).</summary>
+public sealed record TsStructureSymbol(
+    [property: JsonPropertyName("kind")] string? Kind,
+    [property: JsonPropertyName("name")] string? Name,
+    [property: JsonPropertyName("fqn")] string? Fqn,
+    [property: JsonPropertyName("file")] string? File,
+    [property: JsonPropertyName("line")] int Line,
+    [property: JsonPropertyName("column")] int Column,
+    [property: JsonPropertyName("spanStart")] int SpanStart,
+    [property: JsonPropertyName("spanEnd")] int SpanEnd,
+    [property: JsonPropertyName("exported")] bool Exported);
+
+/// <summary>One structural edge: <c>kind</c> is imports, reExports, renders or usesHook; <c>from</c>/<c>to</c> are fqns.</summary>
+public sealed record TsStructureEdge(
+    [property: JsonPropertyName("kind")] string? Kind,
+    [property: JsonPropertyName("from")] string? From,
+    [property: JsonPropertyName("to")] string? To,
+    [property: JsonPropertyName("file")] string? File,
+    [property: JsonPropertyName("line")] int Line,
+    [property: JsonPropertyName("spanStart")] int SpanStart);
+
+public sealed record TsStructureUnresolved(
+    [property: JsonPropertyName("category")] string? Category,
+    [property: JsonPropertyName("reason")] string? Reason,
+    [property: JsonPropertyName("file")] string? File,
+    [property: JsonPropertyName("line")] int Line,
+    [property: JsonPropertyName("column")] int Column,
+    [property: JsonPropertyName("spanStart")] int SpanStart,
+    [property: JsonPropertyName("spanEnd")] int SpanEnd);
+
+public sealed record TsStructureStats(
+    [property: JsonPropertyName("modules")] int Modules,
+    [property: JsonPropertyName("components")] int Components,
+    [property: JsonPropertyName("hooks")] int Hooks,
+    [property: JsonPropertyName("unresolvedCount")] int UnresolvedCount,
+    [property: JsonPropertyName("byCategory")] Dictionary<string, int>? ByCategory);
+
+/// <summary>
+/// The structural React/TypeScript graph (imports, hook usage, component renders). Additive to
+/// schemaVersion 2: an artifact from a slnmap-ts that predates it, or that ran with
+/// <c>--no-structure</c>, has no <c>structure</c> object, which reads as <see langword="null"/>.
+/// </summary>
+public sealed record TsStructure(
+    [property: JsonPropertyName("modules")] IReadOnlyList<string>? Modules,
+    [property: JsonPropertyName("symbols")] IReadOnlyList<TsStructureSymbol>? Symbols,
+    [property: JsonPropertyName("edges")] IReadOnlyList<TsStructureEdge>? Edges,
+    [property: JsonPropertyName("unresolved")] IReadOnlyList<TsStructureUnresolved>? Unresolved,
+    [property: JsonPropertyName("stats")] TsStructureStats? Stats);
+
 public sealed record TsArtifact(
     [property: JsonPropertyName("schemaVersion")] int SchemaVersion,
     [property: JsonPropertyName("producer")] string? Producer,
     [property: JsonPropertyName("producerVersion")] string? ProducerVersion,
     [property: JsonPropertyName("stats")] TsArtifactStats? Stats,
     [property: JsonPropertyName("callSites")] IReadOnlyList<TsArtifactCallSite>? CallSites,
-    [property: JsonPropertyName("exclusions")] TsArtifactExclusions? Exclusions = null);
+    [property: JsonPropertyName("exclusions")] TsArtifactExclusions? Exclusions = null,
+    [property: JsonPropertyName("structure")] TsStructure? Structure = null);
 
 /// <summary>
 /// Parsing, validation, and graph-node construction for the `slnmap-ts` JSON artifact
@@ -63,6 +113,21 @@ public static class TsArtifactFacts
 
     /// <summary>The node kinds frontend ingestion owns: each run replaces all of them (§Q1.2).</summary>
     public static IReadOnlyList<NodeKind> NodeKinds { get; } = [NodeKind.FrontendCallSite, NodeKind.UnresolvedCallSite];
+
+    /// <summary>
+    /// The node kinds the structure section owns. Replaced as a set when (and only when) the
+    /// artifact has a structure section: an artifact without one leaves the stored structure alone.
+    /// </summary>
+    public static IReadOnlyList<NodeKind> StructureNodeKinds { get; } =
+        [NodeKind.FrontendModule, NodeKind.FrontendComponent, NodeKind.FrontendHook, NodeKind.UnresolvedReference];
+
+    /// <summary>The edge kinds the structure section owns, each replaced as a whole on ingestion.</summary>
+    public static IReadOnlyList<RelationshipKind> StructureEdgeKinds { get; } =
+        [RelationshipKind.Imports, RelationshipKind.ReExports, RelationshipKind.Renders, RelationshipKind.UsesHook];
+
+    /// <summary>The node kinds an ingestion of <paramref name="artifact"/> replaces.</summary>
+    public static IReadOnlyList<NodeKind> NodeKindsFor(TsArtifact artifact) =>
+        artifact.Structure is null ? NodeKinds : [.. NodeKinds, .. StructureNodeKinds];
 
     /// <summary>
     /// The globs `analyze-ts --exclude-tests` adds: the file- and folder-name conventions
@@ -162,6 +227,63 @@ public static class TsArtifactFacts
         {
             ValidateCallSite(artifact.CallSites[i], i);
         }
+
+        if (artifact.Structure is { } structure)
+        {
+            ValidateStructure(structure);
+        }
+    }
+
+    private static void ValidateStructure(TsStructure structure)
+    {
+        if (structure.Modules is null || structure.Symbols is null || structure.Edges is null || structure.Unresolved is null)
+        {
+            throw new TsArtifactException(
+                "Malformed slnmap-ts artifact: 'structure' must have 'modules', 'symbols', 'edges' and 'unresolved'.");
+        }
+
+        for (int i = 0; i < structure.Modules.Count; i++)
+        {
+            if (string.IsNullOrEmpty(structure.Modules[i]))
+            {
+                throw new TsArtifactException($"Malformed slnmap-ts artifact: structure.modules[{i}] is empty.");
+            }
+        }
+
+        for (int i = 0; i < structure.Symbols.Count; i++)
+        {
+            var symbol = structure.Symbols[i];
+            if (string.IsNullOrEmpty(symbol.Fqn) || string.IsNullOrEmpty(symbol.Name) || string.IsNullOrEmpty(symbol.File))
+            {
+                throw new TsArtifactException($"Malformed slnmap-ts artifact: structure.symbols[{i}] is missing 'fqn', 'name' or 'file'.");
+            }
+
+            if (symbol.Kind is not ("component" or "hook"))
+            {
+                throw new TsArtifactException(
+                    $"Malformed slnmap-ts artifact: structure.symbols[{i}] has unrecognized kind '{symbol.Kind ?? "(none)"}'.");
+            }
+        }
+
+        // An edge of a kind this slnmap does not know is skipped when the edges are built (a newer
+        // extractor may add kinds); one missing its endpoints is malformed whatever its kind.
+        for (int i = 0; i < structure.Edges.Count; i++)
+        {
+            var edge = structure.Edges[i];
+            if (string.IsNullOrEmpty(edge.Kind) || string.IsNullOrEmpty(edge.From) || string.IsNullOrEmpty(edge.To) || string.IsNullOrEmpty(edge.File))
+            {
+                throw new TsArtifactException($"Malformed slnmap-ts artifact: structure.edges[{i}] is missing 'kind', 'from', 'to' or 'file'.");
+            }
+        }
+
+        for (int i = 0; i < structure.Unresolved.Count; i++)
+        {
+            var item = structure.Unresolved[i];
+            if (string.IsNullOrEmpty(item.Category) || string.IsNullOrEmpty(item.Reason) || string.IsNullOrEmpty(item.File))
+            {
+                throw new TsArtifactException($"Malformed slnmap-ts artifact: structure.unresolved[{i}] is missing 'category', 'reason' or 'file'.");
+            }
+        }
     }
 
     private static void ValidateCallSite(TsArtifactCallSite site, int index)
@@ -240,7 +362,108 @@ public static class TsArtifactFacts
             nodes.Add(node);
         }
 
+        if (artifact.Structure is { } structure)
+        {
+            nodes.AddRange(BuildStructureNodes(structure, frontendRoot));
+        }
+
         return nodes;
+    }
+
+    private static string AbsolutePath(string frontendRoot, string relativeFile) =>
+        Path.GetFullPath(Path.Combine(frontendRoot, relativeFile.Replace('/', Path.DirectorySeparatorChar)));
+
+    /// <summary>
+    /// Nodes of the structure section: a <see cref="NodeKind.FrontendModule"/> per file
+    /// (fqn = relative path), a component/hook per declaration (fqn = <c>file#Name</c>, member flag
+    /// <c>exported</c>), and an <see cref="NodeKind.UnresolvedReference"/> per reference the
+    /// extractor could not resolve. As with call sites, identity is project-relative (portable) and
+    /// the file column is absolute (navigable).
+    /// </summary>
+    private static List<SymbolNode> BuildStructureNodes(TsStructure structure, string frontendRoot)
+    {
+        var nodes = new List<SymbolNode>();
+        foreach (string module in structure.Modules!)
+        {
+            nodes.Add(SymbolNode.Create(
+                NodeKind.FrontendModule,
+                name: Path.GetFileName(module),
+                fqn: module,
+                filePath: AbsolutePath(frontendRoot, module)));
+        }
+
+        foreach (var symbol in structure.Symbols!)
+        {
+            nodes.Add(SymbolNode.Create(
+                symbol.Kind == "hook" ? NodeKind.FrontendHook : NodeKind.FrontendComponent,
+                name: symbol.Name!,
+                fqn: symbol.Fqn!,
+                filePath: AbsolutePath(frontendRoot, symbol.File!),
+                span: new SourceSpan(symbol.SpanStart, symbol.SpanEnd),
+                memberFlags: symbol.Exported ? "exported" : null));
+        }
+
+        foreach (var item in structure.Unresolved!)
+        {
+            nodes.Add(SymbolNode.Create(
+                NodeKind.UnresolvedReference,
+                name: $"{item.Category}: {item.Reason}",
+                fqn: $"{item.Category} {item.File}:{item.Line}:{item.Column}",
+                filePath: AbsolutePath(frontendRoot, item.File!),
+                span: new SourceSpan(item.SpanStart, item.SpanEnd)));
+        }
+
+        return nodes;
+    }
+
+    /// <summary>
+    /// The edges of the structure section, one list per kind (what <c>ReplaceEdgesAsync</c>
+    /// takes), each located at the first reference written in the source file. An edge whose
+    /// endpoint is not a node of the section, or of a kind this slnmap does not know, is skipped.
+    /// Every kind in <see cref="StructureEdgeKinds"/> has an entry, empty when there are none, so
+    /// the stored edges of a kind the new artifact no longer has are removed.
+    /// </summary>
+    public static IReadOnlyDictionary<RelationshipKind, IReadOnlyList<RelationshipEdge>> BuildStructureEdges(TsArtifact artifact, string frontendRoot)
+    {
+        var result = StructureEdgeKinds.ToDictionary(static kind => kind, static _ => new List<RelationshipEdge>());
+        if (artifact.Structure is not { } structure)
+        {
+            return result.ToDictionary(static e => e.Key, static e => (IReadOnlyList<RelationshipEdge>)e.Value);
+        }
+
+        var ids = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (string module in structure.Modules!)
+        {
+            ids[module] = SymbolNode.CreateId(NodeKind.FrontendModule, module);
+        }
+
+        foreach (var symbol in structure.Symbols!)
+        {
+            ids[symbol.Fqn!] = SymbolNode.CreateId(symbol.Kind == "hook" ? NodeKind.FrontendHook : NodeKind.FrontendComponent, symbol.Fqn!);
+        }
+
+        foreach (var edge in structure.Edges!)
+        {
+            RelationshipKind? kind = edge.Kind switch
+            {
+                "imports" => RelationshipKind.Imports,
+                "reExports" => RelationshipKind.ReExports,
+                "renders" => RelationshipKind.Renders,
+                "usesHook" => RelationshipKind.UsesHook,
+                _ => null,
+            };
+            if (kind is null || !ids.TryGetValue(edge.From!, out string? sourceId) || !ids.TryGetValue(edge.To!, out string? targetId))
+            {
+                continue;
+            }
+
+            result[kind.Value].Add(new RelationshipEdge(sourceId, targetId, kind.Value)
+            {
+                Location = new EdgeLocation(AbsolutePath(frontendRoot, edge.File!), edge.SpanStart),
+            });
+        }
+
+        return result.ToDictionary(static e => e.Key, static e => (IReadOnlyList<RelationshipEdge>)e.Value);
     }
 
     /// <summary>
@@ -268,9 +491,12 @@ public static class TsArtifactFacts
     public static CodeGraph MergeIntoGraph(CodeGraph existing, IReadOnlyList<SymbolNode> newNodes)
     {
         var merged = new CodeGraph();
+        // The structure kinds are replaced only by an artifact that carries a structure section
+        // (its nodes are among newNodes); structural edges are written separately, per kind.
+        bool replacesStructure = newNodes.Any(static n => StructureNodeKinds.Contains(n.Kind));
         foreach (var node in existing.Nodes)
         {
-            if (NodeKinds.Contains(node.Kind))
+            if (NodeKinds.Contains(node.Kind) || (replacesStructure && StructureNodeKinds.Contains(node.Kind)))
             {
                 continue;
             }

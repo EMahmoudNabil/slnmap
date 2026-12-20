@@ -224,7 +224,11 @@ internal static class VizExporter
 
         for (int i = 0; i < source.Count; i++)
         {
-            if (source[i].Kind is not (NodeKind.Project or NodeKind.Namespace))
+            // The frontend structure (modules, components, hooks) is not drawn: it has no
+            // project or namespace to sit under, and thousands of unattributed nodes would bury
+            // the C# picture.
+            if (source[i].Kind is not (NodeKind.Project or NodeKind.Namespace
+                or NodeKind.FrontendModule or NodeKind.FrontendComponent or NodeKind.FrontendHook or NodeKind.UnresolvedReference))
             {
                 Place(i);
             }

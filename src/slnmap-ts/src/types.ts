@@ -71,6 +71,78 @@ export interface ExtractionExclusions {
   unmatchedPatterns: string[];
 }
 
+/** The structural React/TypeScript graph (new after 0.3.1; additive, schemaVersion stays 2 — a
+ * consumer that predates it ignores the field, and an artifact without it still loads).
+ * Identity: a module's `fqn` is its project-root-relative file path; a component's or hook's is
+ * `<file>#<Name>` (`default` for an anonymous default export). */
+export type StructureEdgeKind = 'imports' | 'reExports' | 'renders' | 'usesHook';
+
+/** Closed set, like the call-site categories: nothing the structure walk could not resolve is
+ * dropped without being counted under one of these. */
+export type StructureUnresolvedCategory =
+  | 'unresolved-module'
+  | 'dynamic-import'
+  | 'unresolved-symbol'
+  | 'dynamic-component'
+  | 'dynamic-hook';
+
+export interface StructureSymbol {
+  kind: 'component' | 'hook';
+  name: string;
+  fqn: string;
+  file: string;
+  line: number;
+  column: number;
+  spanStart: number;
+  spanEnd: number;
+  /** True when the module exports it (directly, as default, or through `export { x }`). */
+  exported: boolean;
+}
+
+export interface StructureEdge {
+  kind: StructureEdgeKind;
+  /** fqn of the importing module / the rendering or hook-calling component, hook or module. */
+  from: string;
+  /** fqn of the imported module / the rendered component / the hook. */
+  to: string;
+  /** Where the reference is written (the FIRST one in the file, when there are several). */
+  file: string;
+  line: number;
+  spanStart: number;
+}
+
+export interface StructureUnresolved {
+  category: StructureUnresolvedCategory;
+  reason: string;
+  file: string;
+  line: number;
+  column: number;
+  spanStart: number;
+  spanEnd: number;
+}
+
+export interface StructureStats {
+  modules: number;
+  components: number;
+  hooks: number;
+  edges: { imports: number; reExports: number; renders: number; usesHook: number };
+  unresolvedCount: number;
+  byCategory: Record<string, number>;
+  /** References that resolved to code outside the analyzed source (packages, excluded files,
+   * declaration files) — counted, not unresolved, never edges. */
+  external: { imports: number; renders: number; hookCalls: number };
+  /** Tags/calls resolved to a declaration nested inside another function — no node for those. */
+  skippedLocal: number;
+}
+
+export interface StructureSection {
+  modules: string[];
+  symbols: StructureSymbol[];
+  edges: StructureEdge[];
+  unresolved: StructureUnresolved[];
+  stats: StructureStats;
+}
+
 export interface ExtractionArtifact {
   schemaVersion: 2;
   producer: 'slnmap-ts';
@@ -82,4 +154,6 @@ export interface ExtractionArtifact {
   exclusions: ExtractionExclusions;
   stats: ExtractionStats;
   callSites: CallSiteRecord[];
+  /** Absent when extraction ran with `--no-structure`. */
+  structure?: StructureSection;
 }

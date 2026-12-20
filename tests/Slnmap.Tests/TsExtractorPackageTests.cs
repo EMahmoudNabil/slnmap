@@ -39,6 +39,9 @@ public sealed class TsExtractorPackageTests
         psi.ArgumentList.Add(Path.Combine(fixtureDir, "tsconfig.json"));
         psi.ArgumentList.Add("--out");
         psi.ArgumentList.Add(outPath);
+        // The golden pins the call sites; the React structure section has its own tests
+        // (slnmap-ts test/structure.test.ts, FrontendStructureTests).
+        psi.ArgumentList.Add("--no-structure");
 
         using var process = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start node.");
         string stdout = process.StandardOutput.ReadToEnd();
