@@ -53,4 +53,29 @@ public enum NodeKind
     /// in ts-extractor-investigation.md §Q3.3.
     /// </summary>
     UnresolvedCallSite = 17,
+
+    /// <summary>
+    /// A frontend source file (the `slnmap-ts` structure section, `analyze-ts`): fqn = the
+    /// project-root-relative path (<c>src/features/orders/index.ts</c>), name = the file name.
+    /// The endpoint of <see cref="RelationshipKind.Imports"/> / <see cref="RelationshipKind.ReExports"/>
+    /// edges, and the source of a render or hook call made outside any component or hook.
+    /// </summary>
+    FrontendModule = 18,
+
+    /// <summary>
+    /// A React component declared at a module's top level (function, arrow, class, or
+    /// <c>memo</c>/<c>forwardRef</c>-wrapped): fqn = "relativeFile#Name" (<c>default</c> for an
+    /// anonymous default export), member_flags = <c>exported</c> when the module exports it.
+    /// </summary>
+    FrontendComponent = 19,
+
+    /// <summary>A React hook (<c>useXxx</c>) declared at a module's top level; fqn as <see cref="FrontendComponent"/>.</summary>
+    FrontendHook = 20,
+
+    /// <summary>
+    /// An import, JSX tag or hook call the extractor could not resolve to a declaration: fqn =
+    /// "category relativeFile:line:column", name = "category: reason". Like
+    /// <see cref="UnresolvedCallSite"/>, a first-class node so coverage is queryable.
+    /// </summary>
+    UnresolvedReference = 21,
 }

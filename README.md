@@ -226,6 +226,33 @@ call site is disclosed as `string-concatenation` rather than partially folded th
 literal's holes are. Deliberate, not a gap: partial concatenation folding would need the same
 per-segment machinery template-literal holes already have, and this hasn't been built yet.
 
+### React structure: imports, hooks, renders
+
+The same run also maps the frontend's structure, resolved by the TypeScript type checker (the
+project's own `tsconfig` paths aliases included), so "who renders this component?", "who uses this
+hook?" and "who imports this file?" no longer need a grep:
+
+- `FrontendModule` — a source file; FQN = its project-relative path (`src/features/orders/index.ts`).
+- `FrontendComponent` / `FrontendHook` — a component (function, arrow, class, `memo`/`forwardRef`-
+  wrapped) or a `useXxx` hook declared at a module's top level; FQN = `src/path/File.tsx#Name`
+  (`#default` for an anonymous default export).
+- Edges `Imports` and `ReExports` (module to module; a barrel's `export * from` / `export { x } from`),
+  `Renders` (a JSX tag, resolved to the component's declaration — through a barrel, an alias, `lazy()`
+  or `next/dynamic` — never to the barrel) and `UsesHook` (a `useXxx()` call, resolved to its declaration).
+- `UnresolvedReference` — an import, tag or hook call it cannot pin to a declaration (a component
+  picked from a map at run time, a prop used as a tag, `import(variable)`), each with its category
+  and reason, the way `UnresolvedCallSite` works. Packages (React itself, MUI, ...) are not nodes.
+
+No new tools: `find_symbol` (kind `FrontendComponent`, `FrontendHook`, `FrontendModule`),
+`find_usages` (file:line of the JSX tag, call or import, tagged `[renders]`, `[uses-hook]`,
+`[imports]`, `[re-exports]`), `get_dependencies` and `impact_analysis` (a hook's components and
+their parents; a file's importers through any barrel) work on them as they do on C# symbols.
+`--no-structure` skips it. Rendering or hook use inside a component defined within another function,
+and `React.createElement(Foo)` / `component={Foo}` references (a component passed, not rendered),
+are not edges in this version. Like call sites, structure is dropped by the next `analyze`; re-run
+`analyze-ts`. On a large app the structure roughly doubles the extractor's time; `--exclude-tests`
+leaves test helpers out of the component list.
+
 ## Cross-stack linking (`link`)
 
 Joins every frontend call site to the C# `Endpoint` it actually hits — the reason both halves of

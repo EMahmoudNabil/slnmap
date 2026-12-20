@@ -32,7 +32,23 @@ public sealed partial class SlnmapQueries
     [
         RelationshipKind.Calls, RelationshipKind.References, RelationshipKind.HandledBy, RelationshipKind.CallsEndpoint,
         RelationshipKind.Inherits, RelationshipKind.Implements,
+        // Frontend structure: a module that imports/re-exports a module, a component that renders
+        // a component, a component or hook that calls a hook (tagged in the row, like [inherits]).
+        RelationshipKind.Imports, RelationshipKind.ReExports, RelationshipKind.Renders, RelationshipKind.UsesHook,
     ];
+
+    /// <summary>Nodes of the frontend producer: they belong to no C# project, so impact_analysis groups them apart.</summary>
+    private static bool IsFrontendKind(NodeKind kind) =>
+        kind is NodeKind.FrontendCallSite or NodeKind.FrontendModule or NodeKind.FrontendComponent or NodeKind.FrontendHook;
+
+    private static string? FrontendUsageTag(RelationshipKind kind) => kind switch
+    {
+        RelationshipKind.Imports => " [imports]",
+        RelationshipKind.ReExports => " [re-exports]",
+        RelationshipKind.Renders => " [renders]",
+        RelationshipKind.UsesHook => " [uses-hook]",
+        _ => null,
+    };
 
     private readonly IGraphStore _store;
 
@@ -343,7 +359,7 @@ public sealed partial class SlnmapQueries
 
         builder.AppendLine("By project:");
         foreach (var group in all
-            .GroupBy(r => attributor.ProjectOf(r.Node.FilePath) ?? "(unknown)")
+            .GroupBy(r => attributor.ProjectOf(r.Node.FilePath) ?? (IsFrontendKind(r.Node.Kind) ? "(frontend)" : "(unknown)"))
             .OrderByDescending(g => g.Count())
             .ThenBy(g => g.Key, StringComparer.Ordinal))
         {
@@ -536,6 +552,7 @@ public sealed partial class SlnmapQueries
 
         // A type that derives from or implements the symbol directly: the row says so.
         var baseOf = new Dictionary<string, RelationshipKind>(StringComparer.Ordinal);
+        var frontendTag = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var target in matches.Concat(implementations))
         {
             bool isImplementation = !matches.Contains(target);
@@ -544,6 +561,11 @@ public sealed partial class SlnmapQueries
                 foreach (var edge in await _store.GetEdgesAsync(target.Id, EdgeDirection.Incoming, kind, cancellationToken).ConfigureAwait(false))
                 {
                     userIds.Add(edge.SourceId);
+                    if (FrontendUsageTag(kind) is { } tag)
+                    {
+                        frontendTag.TryAdd(edge.SourceId, tag);
+                    }
+
                     if (!isImplementation && kind is RelationshipKind.Inherits or RelationshipKind.Implements)
                     {
                         baseOf[edge.SourceId] = kind;
@@ -631,7 +653,7 @@ public sealed partial class SlnmapQueries
                 : string.Empty;
             string baseTag = baseOf.TryGetValue(user.Id, out var baseKind)
                 ? baseKind == RelationshipKind.Inherits ? " [inherits]" : " [implements]"
-                : string.Empty;
+                : frontendTag.GetValueOrDefault(user.Id, string.Empty);
             builder.AppendLine($"  [{user.Kind}] {user.Fqn} — {location}{implicitTag}{baseTag}{via}");
         }
 

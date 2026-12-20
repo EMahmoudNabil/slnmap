@@ -26,11 +26,14 @@ public static class SlnmapTools
         "fetches the next page. An FQN alone does not reveal whether a member is " +
         "an explicit interface implementation (those collapse to the Type.Member(params) form), so " +
         "when several symbols share an FQN all are returned — disambiguate by kind. " +
+        "After `analyze-ts`, React components, hooks and source files are symbols too (kinds " +
+        "FrontendComponent, FrontendHook, FrontendModule; FQN \"src/path/File.tsx#Name\" for the first " +
+        "two, the relative path for a module). " +
         "Example: {\"query\": \"IShape\", \"kind\": \"Interface\"}")]
     public static Task<string> FindSymbol(
         IGraphStore store,
         [Description("Text matched against symbol name and FQN (case-insensitive substring).")] string query,
-        [Description("Optional kind filter: Namespace, Class, Interface, Struct, Record, Enum, EnumMember, Delegate, Method, Constructor, Property, Field, Event, Endpoint.")] string? kind = null,
+        [Description("Optional kind filter: Namespace, Class, Interface, Struct, Record, Enum, EnumMember, Delegate, Method, Constructor, Property, Field, Event, Endpoint, FrontendModule, FrontendComponent, FrontendHook, UnresolvedReference.")] string? kind = null,
         [Description("Zero-based position to start listing from; the previous page's output names it. Default 0.")] int offset = 0,
         CancellationToken cancellationToken = default)
         => new SlnmapQueries(store).FindSymbolAsync(query, kind, offset, cancellationToken);
@@ -38,7 +41,8 @@ public static class SlnmapTools
     [McpServerTool(Name = "get_dependencies")]
     [Description(
         "List a symbol's dependencies grouped by relationship kind (Calls, Implements, Inherits, " +
-        "References), with optional transitive depth. Pass the symbol's fully qualified name. " +
+        "References; for frontend code Imports, ReExports, Renders, UsesHook), with optional " +
+        "transitive depth. Pass the symbol's fully qualified name. " +
         "direction 'outgoing' = what this symbol depends on; 'incoming' = what depends on this symbol. " +
         "depth is 1-3. Results come 50 per call; when more exist the output says which offset " +
         "fetches the next page. " +
@@ -63,6 +67,9 @@ public static class SlnmapTools
         "React app if I change this handler?\" is a real, checkable answer, not a separate query. " +
         "On a property or field, a separate section lists the same-name DTO members a Mapster/AutoMapper " +
         "mapping may fill by name — inferred, not counted as dependents. " +
+        "On a React hook or component (after `analyze-ts`), it walks the render and hook-use edges " +
+        "(a hook's components, their parent components); on a source file, its importers through any " +
+        "barrel. " +
         "Pass a fully qualified name. Example: {\"fqn\": \"Fixture.Lib.IShape.Area()\"}")]
     public static Task<string> ImpactAnalysis(
         IGraphStore store,
@@ -91,7 +98,11 @@ public static class SlnmapTools
         "the types that implement/derive from the symbol, or of the matching member on each of them " +
         "(each such usage says which implementation it came through). A type naming the symbol as its " +
         "direct base is tagged [inherits] or [implements]; a member that never writes the name (var, " +
-        "target-typed new()) is tagged [implicit]. On a property or field, the first " +
+        "target-typed new()) is tagged [implicit]. For a React component, hook or source file " +
+        "(\"src/path/File.tsx#Name\", or the relative path), the users are the components that render " +
+        "it [renders], the components/hooks that call it [uses-hook] and the modules that import or " +
+        "re-export it [imports]/[re-exports], with the file and line of the JSX tag, call or import. " +
+        "On a property or field, the first " +
         "page adds a separate section listing the Mapster/AutoMapper mapping sites that may read it by " +
         "name (inferred, not counted as usages). " +
         "Example: {\"fqn\": \"Fixture.Lib.IShape.Area()\", \"includeImplementations\": true}")]

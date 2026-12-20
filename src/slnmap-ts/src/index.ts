@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { loadProgram, type LoadedProgram } from './program.js';
 import { extractCallSites } from './walk.js';
+import { extractStructure } from './structure.js';
 import { buildArtifact } from './artifact.js';
 import { createExcludeMatcher } from './exclude.js';
 import type { ExtractionArtifact, ExtractionExclusions } from './types.js';
@@ -11,6 +12,7 @@ export type {
   ExtractionArtifact,
   ExtractionExclusions,
   ResolutionTier,
+  StructureSection,
   UnresolvedCategory,
 } from './types.js';
 
@@ -22,6 +24,9 @@ export interface ExtractOptions {
   /** Globs (relative to `projectRoot`) whose matching files are not walked — see exclude.ts for
    * the dialect. Excluded files stay in the program, so imports through them still resolve. */
   exclude?: readonly string[];
+  /** Emit the structural React/TypeScript graph (imports, hook usage, component renders).
+   * Default true; `false` (CLI: `--no-structure`) leaves the `structure` section out. */
+  structure?: boolean;
 }
 
 /**
@@ -73,5 +78,6 @@ export function extract(options: ExtractOptions): ExtractionArtifact {
   const callSites = extractCallSites(walked);
   const tsconfigRelative =
     path.relative(loaded.projectRoot, path.resolve(tsconfigPath)).replace(/\\/g, '/') || 'tsconfig.json';
-  return buildArtifact(tsconfigRelative, callSites, exclusions);
+  const structure = options.structure === false ? undefined : extractStructure(walked);
+  return buildArtifact(tsconfigRelative, callSites, exclusions, structure);
 }

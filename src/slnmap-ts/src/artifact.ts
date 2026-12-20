@@ -1,4 +1,4 @@
-import type { CallSiteRecord, ExtractionArtifact, ExtractionExclusions } from './types.js';
+import type { CallSiteRecord, ExtractionArtifact, ExtractionExclusions, StructureSection } from './types.js';
 
 /** Bump alongside package.json's version; kept separate so the emitted artifact records exactly
  * which extractor build produced it even if the schema itself hasn't changed. */
@@ -10,6 +10,7 @@ export function buildArtifact(
   tsconfigRelative: string,
   callSites: CallSiteRecord[],
   exclusions: ExtractionExclusions = NO_EXCLUSIONS,
+  structure?: StructureSection,
 ): ExtractionArtifact {
   const resolvedCount = callSites.filter((c) => c.kind === 'FrontendCallSite').length;
   const unresolvedCount = callSites.length - resolvedCount;
@@ -36,5 +37,6 @@ export function buildArtifact(
     },
     stats: { resolvedCount, unresolvedCount, coveragePercent, byCategory },
     callSites,
+    ...(structure ? { structure } : {}),
   };
 }
