@@ -32,7 +32,7 @@ internal static partial class AnswerCompactor
     public static string Compact(string answer, string toolName, string? solutionPath)
     {
         string text = ToolsListingSymbols.Contains(toolName) ? ShortenParameterTypes(answer) : answer;
-        return solutionPath is null ? text : MakePathsRelative(text, Path.GetDirectoryName(solutionPath));
+        return solutionPath is null ? text : MakePathsRelative(text, DirectoryOf(solutionPath));
     }
 
     /// <summary>"Get(Ns.Order, System.Threading.CancellationToken)" → "Get(Order, CancellationToken)", on every line but the first.</summary>
@@ -45,15 +45,22 @@ internal static partial class AnswerCompactor
                 answer[firstRow..], static list => Qualifier().Replace(list.Value, string.Empty));
     }
 
-    private static string MakePathsRelative(string answer, string? root)
+    /// <summary>Path.GetDirectoryName for a path of either system: a graph can be read on another one than it was made on.</summary>
+    private static string DirectoryOf(string path) => path[..Math.Max(path.LastIndexOfAny(['/', '\\']), 0)].TrimEnd('/', '\\');
+
+    private static string MakePathsRelative(string answer, string root)
     {
-        if (string.IsNullOrEmpty(root) || root.Length <= 3)
+        // "/api" or "/app", as in a container, is also how a route starts, and saves next to nothing.
+        bool windows = root.Length > 1 && root[1] == ':';
+        if (root.Length <= 3 || (!windows && root.LastIndexOf('/') <= 0))
         {
             return answer;
         }
 
-        root = root.TrimEnd('/', '\\');
-        var underRoot = new Regex(Regex.Escape(root) + @"[/\\](?<path>[^\r\n:]*)", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+        // Not in the middle of a longer path: "/home/me/work/repo/A.cs" is not under "/work/repo".
+        var underRoot = new Regex(
+            @"(?<![\w.\-/\\])" + Regex.Escape(root) + @"[/\\](?<path>[^\r\n:]*)",
+            RegexOptions.CultureInvariant | (windows ? RegexOptions.IgnoreCase : RegexOptions.None));
         int count = 0;
         string text = underRoot.Replace(answer, match =>
         {

@@ -346,6 +346,35 @@ public sealed class KnownIssues020Tests : IDisposable
     }
 
     [Fact]
+    public void Compactor_ShortensUnixPaths_ButNotAPathThatOnlyContainsTheRoot()
+    {
+        const string answer = "3 usage(s) of App.X:\n"
+            + "  [Method] App.A.Run() — /work/repo/src/A.cs:12\n"
+            + "  [Method] App.B.Run() — /work/repo/src/B.cs:3\n"
+            + "  [Method] App.C.Run() — /home/me/work/repo/C.cs:3\n"
+            + "  [Method] App.D.Run() — /Work/Repo/D.cs:3";
+
+        string text = AnswerCompactor.Compact(answer, "find_usages", "/work/repo/App.sln").Replace("\r", string.Empty, StringComparison.Ordinal);
+
+        Assert.Equal(
+            "3 usage(s) of App.X:\n"
+            + "  [Method] App.A.Run() — src/A.cs:12\n"
+            + "  [Method] App.B.Run() — src/B.cs:3\n"
+            + "  [Method] App.C.Run() — /home/me/work/repo/C.cs:3\n"
+            + "  [Method] App.D.Run() — /Work/Repo/D.cs:3\n"
+            + "(paths are relative to /work/repo)",
+            text);
+    }
+
+    [Fact]
+    public void Compactor_KeepsRoutes_WhenTheSolutionFolderIsNamedLikeTheirFirstSegment()
+    {
+        const string answer = "2 endpoint(s):\n  GET /api/orders — /api/Orders.cs:3\n  GET /api/users — /api/Users.cs:9";
+
+        Assert.Equal(answer, AnswerCompactor.Compact(answer, "list_endpoints", "/api/App.sln"));
+    }
+
+    [Fact]
     public void Compactor_LeavesSourceCodeAlone()
     {
         const string answer = "App.A.Run()\nC:\\repo\\A.cs:1 (Method, +/-0 context lines)\n1 | Go(System.Math.Max(1, 2), App.X.Y);";
