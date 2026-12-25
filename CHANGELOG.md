@@ -2,6 +2,32 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
+## Unreleased
+
+### Fixed
+
+- **`impact_analysis` on a method that implements an interface** answered "nothing else in the graph
+  depends on it" when every caller holds the interface. It now includes the callers of the interface
+  member, also when the implementing method is met in the middle of the chain.
+- **`impact_analysis` stopped at a mediator handler.** A handler is called through its request type,
+  never directly, so a service or a handler never reached an endpoint. The walk now continues from the
+  handler to its request and to whatever sends it. The request is read from the handler's generic base
+  (`IRequestHandler<TRequest, …>` and the command / query / stream / notification variants), not from
+  a naming convention.
+- **`impact_analysis` on a React component or hook missed most route pages.** A shared component is
+  often 8 to 11 renders away from its page and the walk stopped at 5 without saying so. It now walks
+  30 levels for components and hooks, and says when any answer stops at the depth limit.
+
+### Added
+
+- `impact_analysis` lists the Next.js route pages it reaches (`app/**/page.tsx`), and the endpoints
+  when there are more dependents than the list shows.
+
+### Known limits
+
+- A member that only uses a static member or a constant declared on a request type is taken for a
+  sender: the graph has the same reference edge for both.
+
 ## 0.19.0
 
 Ships with **slnmap-ts 0.4.0**, which `analyze-ts` now pins: the React structure below and

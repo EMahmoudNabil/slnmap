@@ -59,16 +59,20 @@ public static class SlnmapTools
     [McpServerTool(Name = "impact_analysis")]
     [Description(
         "Answer \"what breaks if I change this symbol?\". Returns every symbol that transitively " +
-        "depends on the given FQN (depth 5): counts first (totals by project and by kind), then the " +
+        "depends on the given FQN (depth 5; 30 for a React component or hook, and the answer says when it " +
+        "stops at the limit): counts first (totals by project and by kind), then the " +
         "dependent list nearest-first. When the target is an interface or an interface member, its " +
         "concrete implementations/overrides and their dependents are included — that is the point of " +
-        "the tool. On a C# handler method backing an HTTP endpoint (after `slnmap link` has run), " +
+        "the tool. A class member also counts the callers of the interface member it implements, and a " +
+        "mediator handler (MediatR / Mediator) continues from its request type to whatever sends it, so a " +
+        "service or a handler reaches its endpoints. On a C# handler method backing an HTTP endpoint (after `slnmap link` has run), " +
         "the walk continues through the endpoint to its frontend callers — \"what breaks in the " +
         "React app if I change this handler?\" is a real, checkable answer, not a separate query. " +
         "On a property or field, a separate section lists the same-name DTO members a Mapster/AutoMapper " +
         "mapping may fill by name — inferred, not counted as dependents. " +
         "On a React hook or component (after `analyze-ts`), it walks the render and hook-use edges " +
-        "(a hook's components, their parent components); on a source file, its importers through any " +
+        "(a hook's components, their parent components) up to the Next.js route pages, listed on their own; " +
+        "on a source file, its importers through any " +
         "barrel. " +
         "Pass a fully qualified name. Example: {\"fqn\": \"Fixture.Lib.IShape.Area()\"}")]
     public static Task<string> ImpactAnalysis(

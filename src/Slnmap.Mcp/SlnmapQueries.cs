@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using System.Text;
 using Slnmap.Core.Graph;
 using Slnmap.Core.Storage;
@@ -21,6 +22,11 @@ public sealed partial class SlnmapQueries
     private const int DependencyCap = 50;
     private const int ImpactListCap = 100;
     private const int ImpactTraversalCap = 10_000;
+    private const int ImpactDepth = 5;
+    private const int FrontendImpactDepth = 30; // a shared component is often 8-11 renders away from its page
+    private const int MaxIndirectRounds = 4;
+    private const int IndirectExpansionCap = 2_000;
+    private const int RequestSenderDepth = 3; // request <- endpoint method <- Endpoint <- FrontendCallSite
     private const int UsageCap = 50;
     private const int SuggestionCap = 5;
     private const int NamespaceListCap = 15;
@@ -292,7 +298,9 @@ public sealed partial class SlnmapQueries
         // being modified (it is the change, not something impacted by it) and is removed at the end.
         var seeds = matches.ToDictionary(n => n.Id, n => n, StringComparer.Ordinal);
         var changing = new HashSet<string>(matches.Select(m => m.Id), StringComparer.Ordinal);
+        int impactDepth = matches.All(m => m.Kind is NodeKind.FrontendComponent or NodeKind.FrontendHook) ? FrontendImpactDepth : ImpactDepth;
         var implementers = new List<SymbolNode>();
+        var contracts = new List<SymbolNode>();
         foreach (var target in matches)
         {
             if (target.Kind == NodeKind.Interface)
@@ -303,6 +311,7 @@ public sealed partial class SlnmapQueries
             {
                 // An interface member: its concrete implementations/overrides also break on a change.
                 await ExpandInterfaceMembersAsync(target, seeds, implementers, cancellationToken).ConfigureAwait(false);
+                contracts.AddRange(await SeedImplementedMembersAsync(target, seeds, cancellationToken).ConfigureAwait(false));
             }
         }
 
@@ -310,7 +319,7 @@ public sealed partial class SlnmapQueries
         bool capped = false;
         foreach (var seedId in seeds.Keys.ToList())
         {
-            var reached = await _store.TraverseAsync(seedId, EdgeDirection.Incoming, 5, ImpactTraversalCap, cancellationToken).ConfigureAwait(false);
+            var reached = await _store.TraverseAsync(seedId, EdgeDirection.Incoming, impactDepth, ImpactTraversalCap, cancellationToken).ConfigureAwait(false);
             if (reached.Count >= ImpactTraversalCap)
             {
                 capped = true; // a single seed saturated the traversal — totals below are a lower bound.
@@ -329,6 +338,23 @@ public sealed partial class SlnmapQueries
         foreach (var member in implementers)
         {
             impacted.TryAdd(member.Id, new ReachableNode(member, 1));
+        }
+
+        // A mediator handler is called through its request type, never directly: continue from the request.
+        // The same holds for a class member reached on the way whose callers hold its interface. Each hop can
+        // expose the next one, so repeat until nothing new appears (bounded: a huge blast radius needs no more).
+        int viaRequests = 0;
+        var checkedForRequests = new HashSet<string>(StringComparer.Ordinal);
+        var checkedForContracts = new HashSet<string>(StringComparer.Ordinal);
+        for (int round = 0; round < MaxIndirectRounds && impacted.Count <= IndirectExpansionCap; round++)
+        {
+            int before = impacted.Count;
+            viaRequests += await FollowMediatorRequestsAsync(matches, impacted, checkedForRequests, cancellationToken).ConfigureAwait(false);
+            await FollowImplementedMembersAsync(impacted, changing, checkedForContracts, cancellationToken).ConfigureAwait(false);
+            if (impacted.Count == before)
+            {
+                break;
+            }
         }
 
         // The symbols under change (the interface and its own members) are not their own dependents.
@@ -357,6 +383,22 @@ public sealed partial class SlnmapQueries
             builder.AppendLine($"Includes {implementers.Count} interface implementation(s)/override(s).");
         }
 
+        foreach (var contract in contracts)
+        {
+            builder.AppendLine($"Includes callers through the interface member it implements: {contract.Fqn}");
+        }
+
+        if (viaRequests > 0)
+        {
+            builder.AppendLine($"Continues through {viaRequests} mediator request type(s): handler -> request -> its senders (by the handler's IRequestHandler<TRequest> base).");
+        }
+
+        int atLimit = all.Count(r => r.Depth == impactDepth);
+        if (atLimit > 0)
+        {
+            builder.AppendLine($"Stops at depth {impactDepth}: {atLimit} symbol(s) sit at the limit, so dependents further out may exist - run impact_analysis on one of them to go on.");
+        }
+
         builder.AppendLine("By project:");
         foreach (var group in all
             .GroupBy(r => attributor.ProjectOf(r.Node.FilePath) ?? (IsFrontendKind(r.Node.Kind) ? "(frontend)" : "(unknown)"))
@@ -370,6 +412,33 @@ public sealed partial class SlnmapQueries
         foreach (var group in all.GroupBy(r => r.Node.Kind).OrderByDescending(g => g.Count()).ThenBy(g => g.Key.ToString(), StringComparer.Ordinal))
         {
             builder.AppendLine($"  {group.Key}: {group.Count()}");
+        }
+
+        // Endpoints are the far end of the chain, so a long list of nearer symbols (often tests) hides them.
+        var endpoints = all.Where(r => r.Node.Kind == NodeKind.Endpoint).ToList();
+        if (endpoints.Count > 0 && all.Count > ImpactListCap)
+        {
+            builder.AppendLine($"Endpoints reached ({endpoints.Count}): {string.Join(", ", endpoints.Take(ImpactListCap).Select(e => e.Node.Fqn))}");
+        }
+
+        // The same for the route pages of a Next.js app: what the user of a shared component wants to know.
+        var pages = all.Where(r => r.Node.Kind == NodeKind.FrontendComponent)
+            .Select(r => r.Node.Fqn.Split('#')[0])
+            .Where(file => NextRoutePage().IsMatch(file))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        if (pages.Count > 0)
+        {
+            builder.AppendLine($"Route pages reached ({pages.Count}):");
+            foreach (string page in pages.Take(ImpactListCap))
+            {
+                builder.AppendLine($"  {page}");
+            }
+
+            if (pages.Count > ImpactListCap)
+            {
+                builder.AppendLine($"  ...and {pages.Count - ImpactListCap} more.");
+            }
         }
 
         // An inferred frontend link is marked here too, never shown like a literal one.
@@ -780,6 +849,218 @@ public sealed partial class SlnmapQueries
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// If <paramref name="target"/> is a member of a class/record/struct, seeds the interface member(s) it
+    /// implements: callers hold the interface, so their edges point there. Returns the interface members.
+    /// </summary>
+    private async Task<IReadOnlyList<SymbolNode>> SeedImplementedMembersAsync(
+        SymbolNode target,
+        Dictionary<string, SymbolNode> seeds,
+        CancellationToken cancellationToken)
+    {
+        if (target.Kind is not (NodeKind.Method or NodeKind.Property or NodeKind.Event))
+        {
+            return [];
+        }
+
+        var containerEdges = await _store.GetEdgesAsync(target.Id, EdgeDirection.Incoming, RelationshipKind.Contains, cancellationToken).ConfigureAwait(false);
+        var containers = await _store.GetNodesByIdsAsync(containerEdges.Select(e => e.SourceId), cancellationToken).ConfigureAwait(false);
+        var type = containers.FirstOrDefault(c => c.Kind is NodeKind.Class or NodeKind.Record or NodeKind.Struct);
+        if (type is null || !target.Fqn.StartsWith(type.Fqn, StringComparison.Ordinal))
+        {
+            return [];
+        }
+
+        string memberSuffix = target.Fqn[type.Fqn.Length..];
+        var found = new List<SymbolNode>();
+        var seen = new HashSet<string>(StringComparer.Ordinal) { type.Id };
+        var queue = new Queue<string>(seen);
+        while (queue.Count > 0)
+        {
+            string current = queue.Dequeue();
+            foreach (var kind in new[] { RelationshipKind.Implements, RelationshipKind.Inherits })
+            {
+                var edges = await _store.GetEdgesAsync(current, EdgeDirection.Outgoing, kind, cancellationToken).ConfigureAwait(false);
+                foreach (var baseType in await _store.GetNodesByIdsAsync(edges.Select(e => e.TargetId), cancellationToken).ConfigureAwait(false))
+                {
+                    if (!seen.Add(baseType.Id))
+                    {
+                        continue;
+                    }
+
+                    queue.Enqueue(baseType.Id);
+                    if (baseType.Kind != NodeKind.Interface)
+                    {
+                        continue;
+                    }
+
+                    // By id, not by FQN: nodes.fqn has no index, and this runs once per impacted method.
+                    string memberId = SymbolNode.CreateId(target.Kind, baseType.Fqn + memberSuffix);
+                    foreach (var member in await _store.GetNodesByIdsAsync([memberId], cancellationToken).ConfigureAwait(false))
+                    {
+                        if (seeds.TryAdd(member.Id, member))
+                        {
+                            found.Add(member);
+                        }
+                    }
+                }
+            }
+        }
+
+        return found;
+    }
+
+    /// <summary>Adds the callers of the interface members that impacted class methods implement.</summary>
+    private async Task FollowImplementedMembersAsync(
+        Dictionary<string, ReachableNode> impacted,
+        HashSet<string> changing,
+        HashSet<string> expanded,
+        CancellationToken cancellationToken)
+    {
+        var methods = impacted.Values.Where(r => r.Node.Kind == NodeKind.Method && expanded.Add(r.Node.Id)).OrderBy(r => r.Depth).ToList();
+        foreach (var reached in await KeepFlaggedAsync(methods, "interface-impl", cancellationToken).ConfigureAwait(false))
+        {
+            foreach (var member in await SeedImplementedMembersAsync(reached.Node, [], cancellationToken).ConfigureAwait(false))
+            {
+                impacted.TryAdd(member.Id, new ReachableNode(member, reached.Depth));
+                foreach (var caller in await _store.TraverseAsync(member.Id, EdgeDirection.Incoming, RequestSenderDepth, ImpactTraversalCap, cancellationToken).ConfigureAwait(false))
+                {
+                    if (!changing.Contains(caller.Node.Id))
+                    {
+                        impacted.TryAdd(caller.Node.Id, new ReachableNode(caller.Node, reached.Depth + caller.Depth));
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Keeps the nodes the analyzer marked with <paramref name="flag"/>, read in one query: a traversal does not
+    /// return <see cref="SymbolNode.MemberFlags"/>. When none of them has any flag (a graph from before schema v2,
+    /// or simply none here) all are kept, so the caller checks each one - slower, never wrong.
+    /// </summary>
+    private async Task<IReadOnlyList<ReachableNode>> KeepFlaggedAsync(
+        IReadOnlyList<ReachableNode> nodes,
+        string flag,
+        CancellationToken cancellationToken)
+    {
+        var flags = (await _store.GetNodesByIdsAsync(nodes.Select(r => r.Node.Id), cancellationToken).ConfigureAwait(false))
+            .Where(n => n.MemberFlags is not null)
+            .ToDictionary(n => n.Id, n => n.MemberFlags!.Split(','), StringComparer.Ordinal);
+        return flags.Count == 0
+            ? nodes
+            : [.. nodes.Where(r => flags.TryGetValue(r.Node.Id, out string[]? own) && own.Contains(flag, StringComparer.Ordinal))];
+    }
+
+    [GeneratedRegex(@"(^|/)app/(.+/)?page\.[jt]sx?$")]
+    private static partial Regex NextRoutePage();
+
+    private static readonly NodeKind[] RequestKinds = [NodeKind.Record, NodeKind.Class, NodeKind.Struct];
+
+    private static readonly string[] MediatorHandlerInterfaces =
+        ["IRequestHandler", "ICommandHandler", "IQueryHandler", "IStreamRequestHandler", "INotificationHandler"];
+
+    /// <summary>
+    /// For every mediator handler among the targets and the impacted symbols, adds its request type and what
+    /// sends that request. The request type is the first type argument of the handler's external base
+    /// (<c>Mediator.IRequestHandler&lt;TRequest, TResponse&gt;</c>), so no naming convention is assumed.
+    /// Over-reports in one rare case: a member that only uses a static member or constant declared on the request
+    /// type is taken for a sender, because the graph has the same reference edge for both.
+    /// </summary>
+    private async Task<int> FollowMediatorRequestsAsync(
+        IReadOnlyList<SymbolNode> targets,
+        Dictionary<string, ReachableNode> impacted,
+        HashSet<string> handledTypes,
+        CancellationToken cancellationToken)
+    {
+        var ownIds = new HashSet<string>(targets.Select(t => t.Id), StringComparer.Ordinal);
+        int followed = 0;
+        var reachedNodes = targets.Select(t => new ReachableNode(t, 0)).Concat(impacted.Values).Where(r => !handledTypes.Contains(r.Node.Id)).ToList();
+        var classes = await KeepFlaggedAsync([.. reachedNodes.Where(r => r.Node.Kind == NodeKind.Class)], "external-base", cancellationToken).ConfigureAwait(false);
+        var handles = reachedNodes.Where(r => r.Node.Kind == NodeKind.Method && string.Equals(r.Node.Name, "Handle", StringComparison.Ordinal) && handledTypes.Add(r.Node.Id));
+        foreach (var reached in classes.Concat(handles).OrderBy(r => r.Depth).ToList())
+        {
+            string? typeId = null;
+            if (reached.Node.Kind == NodeKind.Class)
+            {
+                typeId = reached.Node.Id;
+            }
+            else
+            {
+                var contains = await _store.GetEdgesAsync(reached.Node.Id, EdgeDirection.Incoming, RelationshipKind.Contains, cancellationToken).ConfigureAwait(false);
+                typeId = contains.FirstOrDefault()?.SourceId;
+            }
+
+            if (typeId is null || !handledTypes.Add(typeId))
+            {
+                continue;
+            }
+
+            foreach (var externalBase in await _store.GetExternalBasesAsync(typeId, cancellationToken).ConfigureAwait(false))
+            {
+                if (FirstTypeArgumentOfHandler(externalBase.ConstructedFqn ?? externalBase.BaseFqn) is not { } requestFqn)
+                {
+                    continue;
+                }
+
+                string[] requestIds = [.. RequestKinds.Select(kind => SymbolNode.CreateId(kind, requestFqn))];
+                foreach (var request in await _store.GetNodesByIdsAsync(requestIds, cancellationToken).ConfigureAwait(false))
+                {
+                    followed++;
+                    if (!ownIds.Contains(request.Id))
+                    {
+                        impacted.TryAdd(request.Id, new ReachableNode(request, reached.Depth + 1));
+                    }
+
+                    foreach (var sender in await _store.TraverseAsync(request.Id, EdgeDirection.Incoming, RequestSenderDepth, ImpactTraversalCap, cancellationToken).ConfigureAwait(false))
+                    {
+                        if (!ownIds.Contains(sender.Node.Id))
+                        {
+                            impacted.TryAdd(sender.Node.Id, new ReachableNode(sender.Node, reached.Depth + 1 + sender.Depth));
+                        }
+                    }
+                }
+            }
+        }
+
+        return followed;
+    }
+
+    private static string? FirstTypeArgumentOfHandler(string baseFqn)
+    {
+        int open = baseFqn.IndexOf('<');
+        if (open < 0)
+        {
+            return null;
+        }
+
+        string name = baseFqn[(baseFqn.LastIndexOf('.', open) + 1)..open];
+        if (!MediatorHandlerInterfaces.Contains(name, StringComparer.Ordinal))
+        {
+            return null;
+        }
+
+        int depth = 0;
+        for (int i = open + 1; i < baseFqn.Length; i++)
+        {
+            char c = baseFqn[i];
+            if (c == '<')
+            {
+                depth++;
+            }
+            else if (depth == 0 && (c == ',' || c == '>'))
+            {
+                return baseFqn[(open + 1)..i].Trim();
+            }
+            else if (c == '>')
+            {
+                depth--;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>Types reachable by following the given incoming edge kinds from <paramref name="startTypeId"/> (transitive).</summary>
