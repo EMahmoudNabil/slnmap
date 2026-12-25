@@ -23,13 +23,31 @@ Versions follow [SemVer](https://semver.org): `MAJOR.MINOR.PATCH`.
    git push origin v0.2.0
    ```
 3. The `Release` workflow (`.github/workflows/release.yml`) restores, builds and tests at that version,
-   packs `Slnmap.Cli` with `-p:Version=0.2.0`, and pushes the `.nupkg` to NuGet using the
-   `NUGET_API_KEY` repository secret (`--skip-duplicate`, so re-running a tag is safe).
+   packs `Slnmap.Cli` with `-p:Version=0.2.0`, and pushes the `.nupkg` to NuGet with a short-lived
+   key obtained through NuGet Trusted Publishing (`--skip-duplicate`, so re-running a tag is safe).
 
-## Prerequisite (one-time)
+## NuGet Trusted Publishing
 
-Add a NuGet API key as the repository secret **`NUGET_API_KEY`**
-(Settings → Secrets and variables → Actions).
+Publishing needs no API key and no repository secret. The `NuGet login (OIDC)` step
+(`NuGet/login@v1`) exchanges the workflow's GitHub OIDC token for a temporary NuGet key; the job
+needs `id-token: write` for that. nuget.org accepts the exchange because of this policy
+(nuget.org → account → Trusted Publishing):
+
+| Field | Value |
+| --- | --- |
+| Policy name | `slnmap-release` |
+| Owner | `emahmoudnabil` |
+| Repository | `EMahmoudNabil/slnmap` |
+| Workflow file | `release.yml` |
+| Environment | none |
+| Scope | Push only new package versions |
+| Package | `Slnmap` |
+
+- **Renaming `release.yml` or the repository breaks publishing** until the policy is updated to
+  match: nuget.org compares both against the token.
+- **Re-running a tag uses the workflow file as it was at the tagged commit**, not the one on `main`.
+  A tag created before a workflow fix keeps the old workflow; delete the tag and re-create it on a
+  commit that has the fix.
 
 ## Verify a package locally before tagging (optional)
 

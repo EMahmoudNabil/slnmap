@@ -16,14 +16,36 @@
     <Copyright>Copyright (c) 2026 the Slnmap authors. All rights reserved.</Copyright>
     <PackageProjectUrl>https://slnmap.dev</PackageProjectUrl>
     <PackageTags>dotnet;roslyn;mcp;ai;code-analysis;claude-code;knowledge-graph</PackageTags>
-    <PackageReleaseNotes>New: the check verb's baseline file takes an "ignore" list of route patterns ("/api/auth/*",
-"POST /api/seller-portal/*") for calls the backend never answers by design, so they stay out of the
-baseline and the counts. get_dependencies pages 50 at a time through an offset parameter instead of
-truncating; the output names the next offset. find_usages takes includeImplementations to also count
-usages of the types that implement or derive from a symbol, or of the matching member on each, and
-says which implementation each such usage came through.
+    <PackageReleaseNotes>0.17.0 and 0.18.0 were not published to NuGet, so this release carries 0.17.0, 0.18.0 and 0.19.0.
+The graph schema went from v2 to v4: the next analyze rebuilds the graph once; until then link and
+analyze-ts refuse the older graph.
 
-No schema change; the next analyze rebuilds once because the version changed.
+0.19.0 - React/TypeScript structure in the graph. analyze-ts also maps module imports, hook use and
+component renders (node kinds FrontendModule, FrontendComponent, FrontendHook, UnresolvedReference;
+edge kinds Imports, ReExports, Renders, UsesHook), resolved through barrels, tsconfig path aliases,
+lazy() and dynamic imports. No new tools: find_symbol, find_usages, get_dependencies and
+impact_analysis answer for them. analyze-ts --no-structure skips it. analyze-ts now pins
+slnmap-ts 0.4.0, which the structure and --exclude need.
+
+0.18.0 - MapMethods registrations are extracted as endpoints. find_endpoint applies the query's own
+route constraints and lists literal sibling routes apart. find_tests_for_symbol lists test methods
+only (xUnit, NUnit, MSTest), nearest first, with the exact total and paging, and finds tests that
+use a type through a field. find_usages sees type arguments in base lists, direct bases
+([implements], [inherits]) and primary-constructor parameters, and tags usages that reach a type
+only through var or a target-typed new as [implicit]. find_implementations and list_endpoints page
+with an offset parameter.
+
+0.17.0 - find_endpoint and the linker apply ASP.NET Core route constraints, optional, defaulted and
+catch-all parameters, complex segments and route precedence. find_usages prints the line of the
+reference. get_type_hierarchy shows bases from packages and the framework. Generated files are
+recognised by their auto-generated header. link and analyze-ts update the graph in place (link on a
+190 MB graph: about 18 s to under 1 s). New: the graph records the commit it was built from and
+MCP answers warn when HEAD has moved; offset paging for find_usages and find_symbol; by-convention
+Mapster and AutoMapper mappings in impact_analysis and find_usages; analyze-ts --exclude and
+--exclude-tests; list_frontend_callsites lists unresolved call sites by reason.
+
+IGraphStore gained members in 0.17.0 and 0.18.0; code implementing it outside this repository needs
+updating. Full details: CHANGELOG.md in the repository.
 
 Source: https://github.com/EMahmoudNabil/slnmap</PackageReleaseNotes>
   </PropertyGroup>
