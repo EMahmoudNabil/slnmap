@@ -179,9 +179,10 @@ export function resolveAlias(symbol: ts.Symbol, checker: ts.TypeChecker): ts.Sym
 export type FunctionWithBody = ts.ArrowFunction | ts.FunctionExpression | ts.MethodDeclaration | ts.FunctionDeclaration;
 
 /**
- * The one expression a function returns: an arrow's concise body, or a block with EXACTLY one
- * `return <expr>;` statement. Anything else (several statements, an `if`/`else`, no return) gives
- * `undefined`: what a call evaluates to is then not readable from the source, and it is never guessed.
+ * The one expression a function returns: an arrow's concise body, or a block that is one
+ * `return <expr>;` statement, with only `const` declarations before it. Anything else (an `if`/`else`,
+ * no return) gives `undefined`: what a call evaluates to is then not readable from the source, and it
+ * is never guessed.
  */
 export function returnedExpression(fn: FunctionWithBody): ts.Expression | undefined {
   const body = fn.body;
@@ -191,11 +192,55 @@ export function returnedExpression(fn: FunctionWithBody): ts.Expression | undefi
   if (!ts.isBlock(body)) {
     return body; // arrow concise body: `url => expr`
   }
-  if (body.statements.length !== 1) {
-    return undefined;
+  const statement = body.statements.at(-1);
+  const consts = body.statements.slice(0, -1);
+  return statement && ts.isReturnStatement(statement) && consts.every(isConstStatement) ? statement.expression : undefined;
+}
+
+/** Every expression a function can return, or `undefined` when a `return` has none. */
+function returnedExpressions(fn: FunctionWithBody): ts.Expression[] | undefined {
+  const only = returnedExpression(fn);
+  if (only) {
+    return [only];
   }
-  const statement = body.statements[0]!;
-  return ts.isReturnStatement(statement) && statement.expression ? statement.expression : undefined;
+  const returned: (ts.Expression | undefined)[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isReturnStatement(node)) {
+      returned.push(node.expression);
+    } else if (!ts.isFunctionLike(node)) {
+      ts.forEachChild(node, visit);
+    }
+  };
+  if (fn.body) {
+    visit(fn.body);
+  }
+  return returned.length > 0 && returned.every((expression) => expression !== undefined) ? returned : undefined;
+}
+
+/** Whether a function assigns to its own parameter (`url = normalize(url)`): what the caller passed is
+ * then not what the function uses. */
+export function isReassigned(parameter: ts.Symbol, fn: ts.Node, checker: ts.TypeChecker): boolean {
+  let found = false;
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      node.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+      ts.isIdentifier(node.left) &&
+      checker.getSymbolAtLocation(node.left) === parameter
+    ) {
+      found = true;
+    }
+    if (!found) {
+      ts.forEachChild(node, visit);
+    }
+  };
+  visit(fn);
+  return found;
+}
+
+function isConstStatement(statement: ts.Statement): boolean {
+  return ts.isVariableStatement(statement) && (statement.declarationList.flags & ts.NodeFlags.Const) !== 0;
 }
 
 /** Whether the (simple-identifier) root of a property-access chain is itself `const`-declared —
@@ -418,7 +463,7 @@ function isQueryStringShaped(expr: ts.Expression, checker: ts.TypeChecker, depth
 }
 
 /** The initializer of the `const` an identifier names (through an import); a mutable binding has none. */
-function constInitializer(e: ts.Identifier, checker: ts.TypeChecker): ts.Expression | undefined {
+export function constInitializer(e: ts.Identifier, checker: ts.TypeChecker): ts.Expression | undefined {
   const local = checker.getSymbolAtLocation(e);
   const symbol = local && resolveAlias(local, checker);
   const decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
@@ -465,6 +510,62 @@ function calledFunction(callee: ts.Expression, checker: ts.TypeChecker): Functio
   return value && (ts.isArrowFunction(value) || ts.isFunctionExpression(value)) ? value : undefined;
 }
 
+/** The one URL several expressions come to, when they differ at most in their query string. */
+function onePath(urls: UrlFoldResult[]): UrlFoldResult | undefined {
+  const [first] = urls;
+  if (!first || urls.length === 1) {
+    return first;
+  }
+  const values = urls.map((url) => (url.ok ? url.value : undefined));
+  if (!first.ok || values.every((value) => value === first.value)) {
+    return first.ok ? first : undefined;
+  }
+  const path = first.value.split('?')[0]!;
+  return path !== '' && values.every((value) => value?.split('?')[0] === path)
+    ? { ok: true, value: `${path}?{*}`, resolutionTier: 'template-param-holes' }
+    : undefined; // different URLs: this call site is not one endpoint
+}
+
+/** `null` or `undefined`: no request is sent for it, so a choice between it and a URL is that URL. */
+function isNothing(expr: ts.Expression): boolean {
+  const e = unwrap(expr);
+  return e.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(e) && e.text === 'undefined');
+}
+
+/** What a condition comes to when constants settle it: `a === 'x'`, `a !== 'x'`, `path.startsWith('/')`. */
+function decide(
+  condition: ts.Expression,
+  checker: ts.TypeChecker,
+  substitutions: ReadonlyMap<ts.Symbol, string> | undefined,
+): boolean | undefined {
+  const e = unwrap(condition);
+  const text = (expr: ts.Expression): string | undefined => {
+    const folded = resolveConstantExpression(expr, checker, MAX_RESOLUTION_DEPTH, substitutions);
+    return folded.ok ? folded.value : undefined;
+  };
+  if (ts.isBinaryExpression(e)) {
+    const equal = e.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken;
+    if (!equal && e.operatorToken.kind !== ts.SyntaxKind.ExclamationEqualsEqualsToken) {
+      return undefined;
+    }
+    const left = text(e.left);
+    const right = text(e.right);
+    return left === undefined || right === undefined || left.includes('{*}') || right.includes('{*}')
+      ? undefined
+      : (left === right) === equal;
+  }
+  if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression) && e.expression.name.text === 'startsWith') {
+    const start = e.arguments.length === 1 ? text(e.arguments[0]!) : undefined;
+    const written = text(e.expression.expression)?.split('{*}');
+    if (start === undefined || !written) {
+      return undefined;
+    }
+    // Past the first hole nothing is known, so a prefix that reaches it is not settled.
+    return written.length > 1 && written[0]!.length < start.length ? undefined : written[0]!.startsWith(start);
+  }
+  return undefined;
+}
+
 /** A URL with at least one written segment, or a failure that says more than "some runtime value" (a
  * base URL read from the environment, for one); otherwise nothing, and the call site keeps the reason
  * it already has: `{*}{*}` would match no endpoint and explain nothing. */
@@ -477,9 +578,11 @@ function informative(folded: UrlFoldResult): UrlFoldResult | undefined {
  * A URL that is built before the call instead of in its argument (slnmap-ts 0.5.0):
  *   - a `const` holding a template: `const url = \`/Orders/${id}\`; api.get(url)`;
  *   - a choice whose branches are one path, with and without a query string:
- *     `qs ? \`${base}?${qs}\` : base`;
- *   - a helper that only returns the URL: `const orderUrl = (id) => \`/Orders/${id}\``. Its
- *     parameters are replaced by the arguments that are constants (`this.url(id, 'preview')`);
+ *     `qs ? \`${base}?${qs}\` : base`; one that constants decide (`action === 'import'` where the
+ *     caller passed 'import'); or one between a URL and `null`;
+ *   - a helper that only returns the URL: `const orderUrl = (id) => \`/Orders/${id}\``, or one path
+ *     with and without a query string from several `return`s. Its
+ *     parameters are replaced by the arguments that are constants or paths (`this.url(id, 'preview')`);
  *     the others stay `{*}` holes, like any runtime value in a template.
  * `undefined` when `expr` is none of these - the caller keeps its own, more specific failure.
  */
@@ -500,23 +603,21 @@ function foldIndirectUrl(
   }
 
   if (ts.isConditionalExpression(e)) {
-    const whenTrue = foldUrlArgument(e.whenTrue, checker, substitutions, depth - 1);
-    const whenFalse = foldUrlArgument(e.whenFalse, checker, substitutions, depth - 1);
-    if (!whenTrue.ok || !whenFalse.ok) {
-      return undefined;
+    const decided = decide(e.condition, checker, substitutions);
+    const only =
+      decided !== undefined ? (decided ? e.whenTrue : e.whenFalse)
+      : isNothing(e.whenFalse) ? e.whenTrue
+      : isNothing(e.whenTrue) ? e.whenFalse
+      : undefined;
+    if (only) {
+      return informative(foldUrlArgument(only, checker, substitutions, depth - 1));
     }
-    if (whenTrue.value === whenFalse.value) {
-      return whenTrue;
-    }
-    const path = whenTrue.value.split('?')[0]!;
-    return path !== '' && path === whenFalse.value.split('?')[0]
-      ? { ok: true, value: `${path}?{*}`, resolutionTier: 'template-param-holes' }
-      : undefined; // two different URLs: this call site is not one endpoint
+    return onePath([e.whenTrue, e.whenFalse].map((branch) => foldUrlArgument(branch, checker, substitutions, depth - 1)));
   }
 
   if (ts.isCallExpression(e)) {
     const fn = calledFunction(e.expression, checker);
-    const returned = fn && returnedExpression(fn);
+    const returned = fn && returnedExpressions(fn);
     if (!fn || !returned) {
       return undefined;
     }
@@ -524,12 +625,15 @@ function foldIndirectUrl(
     fn.parameters.forEach((parameter, i) => {
       const argument = e.arguments[i];
       const symbol = ts.isIdentifier(parameter.name) ? checker.getSymbolAtLocation(parameter.name) : undefined;
-      const value = argument && symbol && resolveConstantExpression(argument, checker, depth - 1, substitutions);
-      if (symbol && value?.ok) {
+      const constant = argument && symbol && resolveConstantExpression(argument, checker, depth - 1, substitutions);
+      // `withParams(\`${BASE}/Orders/${id}\`, params)`: not a constant, but a path all the same.
+      const value = !argument || !symbol || constant?.ok ? constant : informative(foldUrlArgument(argument, checker, substitutions, depth - 1));
+      if (symbol && value?.ok && (returned.length === 1 || !isReassigned(symbol, fn, checker))) {
         inner.set(symbol, value.value);
       }
     });
-    return informative(foldUrlArgument(returned, checker, inner, depth - 1));
+    const folded = onePath(returned.map((expression) => foldUrlArgument(expression, checker, inner, depth - 1)));
+    return folded && informative(folded);
   }
 
   return undefined;

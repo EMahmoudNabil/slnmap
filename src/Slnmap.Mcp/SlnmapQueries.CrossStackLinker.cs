@@ -64,6 +64,8 @@ public sealed partial class SlnmapQueries
     /// list_frontend_callsites shows) and keys the marker by call-site node id. Only
     /// <paramref name="callSites"/> are linked (v0.14.2: linking all of them on every
     /// impact_analysis/find_endpoint call was slow on large graphs).
+    /// v0.20.0: also marks a call whose path has a runtime segment that several endpoints fit
+    /// (`/export/{*}`): it reaches one of them, and each used to list it like a certain caller.
     /// </summary>
     private async Task<IReadOnlyDictionary<string, string>> InferredLinkMarkersAsync(
         IReadOnlyCollection<SymbolNode> callSites,
@@ -73,6 +75,13 @@ public sealed partial class SlnmapQueries
         if (callSites.Count == 0)
         {
             return markers;
+        }
+
+        var links = await _store.GetEdgesAsync(
+            callSites.Select(static c => c.Id).ToList(), EdgeDirection.Outgoing, RelationshipKind.CallsEndpoint, cancellationToken).ConfigureAwait(false);
+        foreach (var site in links.GroupBy(static e => e.SourceId, StringComparer.Ordinal).Where(static g => g.Count() > 1))
+        {
+            markers[site.Key] = $" (its path fits {site.Count()} endpoints)";
         }
 
         // Only an absolute-URL call site can link via a stripped prefix, only a dynamic-base one
@@ -93,7 +102,7 @@ public sealed partial class SlnmapQueries
             string marker = result.InferredMarker;
             if (marker.Length > 0)
             {
-                markers[result.CallSite.Id] = marker;
+                markers[result.CallSite.Id] = marker + markers.GetValueOrDefault(result.CallSite.Id);
             }
         }
 

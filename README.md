@@ -215,6 +215,12 @@ statement, e.g. an Express `app.use(...).get(A).get(B)` shape) is disambiguated 
 collapsed. Ask your agent to find a frontend call site by route the same way it already finds C#
 symbols.
 
+A function that takes the URL as a parameter (`downloadFile(url)`, `backendFetch(path, init)`) is
+followed to its callers: each of them is the call site, with the URL and the verb it passes. A caller
+that passes a runtime value is an `UnresolvedCallSite` where it stands. When nobody in the project
+calls the function, or only with runtime values, the HTTP call inside it stays the one unresolved
+record.
+
 Leave files out of the walk with `--exclude <glob>` (repeatable; `*`, `?`, `**`, `{a,b}`; a folder
 name excludes everything under it), or add the common test conventions with `--exclude-tests`
 (`**/__tests__/**`, `**/__mocks__/**`, `**/*.test.*`, `**/*.spec.*`, `**/*.cy.*`, `**/e2e/**`,
@@ -224,7 +230,7 @@ says how many files were excluded and names a glob that matched nothing.
 
 **Known limits:** a fully-constant `+`-built URL (every operand a literal or `const`, e.g.
 `'/api' + '/users'`) still folds to a real route template, same as always — but the moment any
-operand isn't statically constant (a parameter, a mutable binding, a computed value), the whole
+operand isn't statically constant (a mutable binding, a computed value), the whole
 call site is disclosed as `string-concatenation` rather than partially folded the way a template
 literal's holes are. Deliberate, not a gap: partial concatenation folding would need the same
 per-segment machinery template-literal holes already have, and this hasn't been built yet.

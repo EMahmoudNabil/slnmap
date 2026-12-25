@@ -303,6 +303,39 @@ public sealed class KnownIssues020Tests : IDisposable
         Assert.Equal(1, inSql[("FooTests", "Foo")]);
     }
 
+    // ---------------------------------------------------------------- frontend links
+
+    [Fact]
+    public async Task ACallThatFitsSeveralEndpoints_IsNotListedAsACertainCaller()
+    {
+        var graph = new CodeGraph();
+        SymbolNode Site(string fqn, string template) => SymbolNode.Create(NodeKind.FrontendCallSite, template, fqn, "a.ts", new SourceSpan(0, 1));
+        foreach (var node in new[]
+        {
+            SymbolNode.Create(NodeKind.Endpoint, "/api/orders/export/preview", "POST /api/orders/export/preview", "Orders.cs", new SourceSpan(0, 1)),
+            SymbolNode.Create(NodeKind.Endpoint, "/api/orders/export/size", "POST /api/orders/export/size", "Orders.cs", new SourceSpan(2, 3)),
+            Site("POST src/a.ts:1:1", "/orders/export/{*}"),
+            Site("POST src/b.ts:1:1", "/orders/export/size"),
+        })
+        {
+            graph.AddNode(node);
+        }
+
+        foreach (var edge in CrossStackLinker.ToEdges(CrossStackLinker.Link(graph)))
+        {
+            graph.AddEdge(edge);
+        }
+
+        await using var db = await TestGraph.CreateAsync(graph);
+
+        string endpoint = await db.Queries.FindEndpointAsync("/api/orders/export/size", "POST");
+        string impact = await db.Queries.ImpactAnalysisAsync("POST /api/orders/export/size");
+
+        Assert.Contains("Called from the frontend by: POST src/a.ts:1:1 (its path fits 2 endpoints), POST src/b.ts:1:1", endpoint, StringComparison.Ordinal);
+        Assert.Contains("POST src/a.ts:1:1 @depth 1 (its path fits 2 endpoints)", impact, StringComparison.Ordinal);
+        Assert.DoesNotContain("b.ts:1:1 (its path", endpoint, StringComparison.Ordinal);
+    }
+
     // ---------------------------------------------------------------- source
 
     [Fact]

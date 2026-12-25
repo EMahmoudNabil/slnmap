@@ -26,7 +26,8 @@ the whole body; no false project cycle from generated types; find_callers_of_ext
 a member; generated frontend folders (.next, .nuxt, ...) stay out of the graph.
 
 Added: short names work when they are unique; paging in every tool that used to stop at a cap;
-slnmap-ts 0.5.0 resolves URLs built before the call.
+slnmap-ts 0.5.0 resolves URLs built before the call, and reports the callers of a helper that takes
+the URL (downloadFile(url), a hand-written fetch client).
 
 Changed: answers use relative paths and short parameter types. slnmap serve --full keeps the old form
 for scripts that read them.

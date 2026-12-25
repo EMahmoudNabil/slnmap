@@ -1,7 +1,8 @@
 import ts from 'typescript';
 import type { LoadedProgram } from './program.js';
 import { HTTP_VERB_METHODS, isAmbientGlobalFetch, isKnownHttpClient, resolveHttpWrapper } from './detection.js';
-import { foldUrlArgument, tracesThroughDynamicImportOrRequire, unwrap } from './resolve.js';
+import { namesAPath, UrlForwarding } from './forwarding.js';
+import { foldUrlArgument, tracesThroughDynamicImportOrRequire, unwrap, type UrlFoldResult } from './resolve.js';
 import type { CallSiteRecord, ResolutionTier, UnresolvedCallSiteRecord, UnresolvedCategory } from './types.js';
 
 interface Position {
@@ -106,11 +107,13 @@ function classifyUrlArgument(
     return unresolved(verb, 'runtime-computed-segment', 'call has no URL argument', file, position);
   }
 
-  const result = foldUrlArgument(urlArg, checker);
+  return recordOf(verb, foldUrlArgument(urlArg, checker), file, position);
+}
+
+function recordOf(verb: string, result: UrlFoldResult, file: string, position: Position): CallSiteRecord {
   if (!result.ok) {
     return unresolved(verb, result.failure.category, result.failure.detail, file, position);
   }
-
   return {
     kind: 'FrontendCallSite',
     verb,
@@ -202,6 +205,7 @@ function classifyCallExpression(
   sourceFile: ts.SourceFile,
   checker: ts.TypeChecker,
   file: string,
+  forwarding: UrlForwarding,
 ): CallSiteRecord | null {
   const callee = node.expression;
   const position = positionOf(node, sourceFile);
@@ -256,30 +260,10 @@ function classifyCallExpression(
     if (!isAmbientGlobalFetch(callee, checker)) {
       return null; // shadowed local — proven not an HTTP call, not merely unverified
     }
-    return classifyUrlArgument(node, resolveFetchVerb(node), file, position, checker);
+    return classifyUrlArgument(node, forwarding.fetchMethod(node.arguments[1], new Map()) ?? 'GET', file, position, checker);
   }
 
   return null;
-}
-
-/**
- * The Fetch API defaults to GET absent an explicit `method`, but a real call site frequently
- * overrides it in the options object (`fetch(url, { method: 'POST', ... })`) — a spot-check
- * against a production frontend caught this: a bare `fetch()` call was silently reported as GET when
- * its options literally said POST. Only a literal `method` value is trusted; a non-literal one
- * means the real verb is genuinely unknown and must be declared as such, never guessed.
- */
-function resolveFetchVerb(node: ts.CallExpression): string {
-  const options = node.arguments[1];
-  if (!options || !ts.isObjectLiteralExpression(options)) {
-    return 'GET';
-  }
-  for (const prop of options.properties) {
-    if (ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name) && prop.name.text === 'method') {
-      return ts.isStringLiteralLike(prop.initializer) ? prop.initializer.text.toUpperCase() : 'UNKNOWN';
-    }
-  }
-  return 'GET';
 }
 
 function compareRecords(a: CallSiteRecord, b: CallSiteRecord): number {
@@ -335,6 +319,55 @@ function collectWrapperInternalCalls(loaded: LoadedProgram): Set<ts.CallExpressi
   return consumed;
 }
 
+/**
+ * The calls that decide the URL of an HTTP call that only got it as a parameter (forwarding.ts).
+ * `undefined` for every other call: its own record, resolved or not, is the answer.
+ */
+function forwardedRecords(
+  node: ts.CallExpression,
+  record: CallSiteRecord,
+  forwarding: UrlForwarding,
+  loaded: LoadedProgram,
+): { records: CallSiteRecord[]; escapes: boolean } | undefined {
+  const { checker, relativePath } = loaded;
+  const url = node.arguments[0];
+  const unread =
+    record.kind === 'FrontendCallSite'
+      ? !namesAPath({ ok: true, value: record.template, resolutionTier: record.resolutionTier })
+      : record.category === 'runtime-computed-segment' || record.category === 'string-concatenation';
+  const isFetch = ts.isIdentifier(node.expression);
+  if (!url || !unread || (!isFetch && !isKnownHttpClient((node.expression as ts.PropertyAccessExpression).expression, checker))) {
+    return undefined;
+  }
+  const traced = forwarding.trace(url);
+  return traced && {
+    escapes: traced.escapes,
+    records: traced.sites.map((site) => {
+      const sourceFile = site.call.getSourceFile();
+      const verb = isFetch ? forwarding.fetchMethod(node.arguments[1], site.bound) ?? 'GET' : record.verb;
+      return recordOf(verb, site.url, relativePath(sourceFile.fileName).replace(/\\/g, '/'), positionOf(site.call, sourceFile));
+    }),
+  };
+}
+
+/** One record per verb and position: a helper with two HTTP calls reports its caller twice, and a
+ * position is what identifies a call site downstream. A resolved record wins, also over the
+ * "unrecognized client" one that a call of a hand-written client (`api.get('/x')`) has by itself. */
+function withoutRepeats(records: CallSiteRecord[]): CallSiteRecord[] {
+  const byPlace = new Map<string, CallSiteRecord>();
+  for (const record of records) {
+    const place = `${record.verb} ${record.file}:${record.line}:${record.column}`;
+    const known = byPlace.get(place);
+    if (!known || (known.kind === 'UnresolvedCallSite' && record.kind === 'FrontendCallSite')) {
+      byPlace.set(place, record);
+    }
+  }
+  const read = new Set(records.filter((r) => r.kind === 'FrontendCallSite').map((r) => `${r.file}:${r.line}:${r.column}`));
+  return [...byPlace.values()].filter(
+    (r) => !(r.kind === 'UnresolvedCallSite' && r.category === 'unrecognized-callee' && read.has(`${r.file}:${r.line}:${r.column}`)),
+  );
+}
+
 /** Walks every in-project source file's call expressions and returns call-site records sorted
  * by (file, line, column) — deterministic, byte-identical output across runs on unchanged input
  * (the investigation's determinism contract, §Q1/§Q2.2). */
@@ -342,6 +375,7 @@ export function extractCallSites(loaded: LoadedProgram): CallSiteRecord[] {
   const { program, checker, inProject, relativePath } = loaded;
   const records: CallSiteRecord[] = [];
   const wrapperInternalCalls = collectWrapperInternalCalls(loaded);
+  const forwarding = new UrlForwarding(loaded);
 
   for (const sourceFile of program.getSourceFiles()) {
     if (!inProject(sourceFile.fileName)) {
@@ -351,8 +385,12 @@ export function extractCallSites(loaded: LoadedProgram): CallSiteRecord[] {
 
     const visit = (node: ts.Node): void => {
       if (ts.isCallExpression(node) && !wrapperInternalCalls.has(node)) {
-        const record = classifyCallExpression(node, sourceFile, checker, file);
-        if (record) {
+        const record = classifyCallExpression(node, sourceFile, checker, file, forwarding);
+        const forwarded = record && forwardedRecords(node, record, forwarding, loaded);
+        if (forwarded) {
+          records.push(...forwarded.records);
+        }
+        if (record && (!forwarded || forwarded.escapes)) {
           records.push(record);
         }
       }
@@ -361,6 +399,5 @@ export function extractCallSites(loaded: LoadedProgram): CallSiteRecord[] {
     ts.forEachChild(sourceFile, visit);
   }
 
-  records.sort(compareRecords);
-  return records;
+  return withoutRepeats(records).sort(compareRecords);
 }
