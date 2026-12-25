@@ -138,8 +138,8 @@ public sealed class FindUnusedSymbolsTests : IDisposable
         await using var store = await SeedAsync(graph);
         string output = await new SlnmapQueries(store).FindUnusedSymbolsAsync("all", null);
 
-        Assert.Contains("50+ public/internal types and members", output, StringComparison.Ordinal);
-        Assert.Contains("showing first 50 of 300", output, StringComparison.Ordinal);
+        Assert.Contains("300 public/internal types and members", output, StringComparison.Ordinal);
+        Assert.Contains("showing 1-50 of 300", output, StringComparison.Ordinal);
         Assert.True(output.Length <= 12_000, $"output exceeded budget: {output.Length} chars");
     }
 

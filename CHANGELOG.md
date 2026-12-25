@@ -2,13 +2,28 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
-## Unreleased
+## 0.20.0
+
+Every tool was asked about a large private solution (99k symbols, 1,419 endpoints, a Next.js frontend)
+and its answers were checked against the source. This release fixes the ones that were wrong without
+saying so, and makes the rest shorter and complete.
+
+Ships with **slnmap-ts 0.5.0**, which `analyze-ts` now pins.
+
+No graph schema change: an existing database keeps working. Re-run `slnmap analyze` once: whole method
+bodies in `get_symbol_source` and the project-cycle fix come from facts written at analysis time.
 
 ### Fixed
 
+- **`find_usages` missed the callers that hold the interface.** On a method that implements an
+  interface member (or overrides a base member) it answered "no usages" when every caller goes through
+  the interface. Those callers now count, tagged `[via interface]` / `[via base]`. When there really are
+  none it says why, and for a mediator handler it names the request type to look up.
 - **`impact_analysis` on a method that implements an interface** answered "nothing else in the graph
   depends on it" when every caller holds the interface. It now includes the callers of the interface
   member, also when the implementing method is met in the middle of the chain.
+- **`impact_analysis` on a class** left out callers of its members that never name the class: extension
+  methods, and members called through an interface or a base.
 - **`impact_analysis` stopped at a mediator handler.** A handler is called through its request type,
   never directly, so a service or a handler never reached an endpoint. The walk now continues from the
   handler to its request and to whatever sends it. The request is read from the handler's generic base
@@ -17,16 +32,49 @@ All notable changes to Slnmap are documented here. Versions follow [SemVer](http
 - **`impact_analysis` on a React component or hook missed most route pages.** A shared component is
   often 8 to 11 renders away from its page and the walk stopped at 5 without saying so. It now walks
   30 levels for components and hooks, and says when any answer stops at the depth limit.
+- **`get_dependencies` on a type** listed only what its declaration names, not what its methods call.
+  It now includes its members' dependencies. Its transitive reach is no longer cut at 200 in silence.
+- **`get_symbol_source` returned the line with the name and a few lines around it**, not the body. It
+  prints the whole declaration; a type longer than 120 lines comes as an outline of its members.
+- **A project cycle that does not exist.** A type that a source generator (or a linked file) puts in
+  several projects belonged to whichever project was analyzed last, so two projects could appear to
+  depend on each other, and not in every run. Such a type now belongs to the same project every time
+  and is left out of project-level counts, with a note.
+- **`find_callers_of_external` found nothing for a type or a member** (`System.IO.File.Delete`), only
+  for a namespace or an assembly. All four work.
+- **`find_orphan_calls`** printed a wrong "...and N more" count.
+- **Generated frontend files were in the graph.** Next.js writes route types that import every page
+  (`.next/types`), so each page had a dependent nobody wrote. `.next`, `.nuxt`, `.svelte-kit`, `.astro`
+  and `.vercel` are skipped.
+- An empty path argument (`slnmap analyze ""`) is reported by name instead of crashing.
 
 ### Added
 
+- **Names no longer have to be fully qualified.** `Repo.Get`, `Order` or a method without its parameter
+  list work when they can only mean one symbol; otherwise the candidates are listed and none is picked.
+- **Paging where a list used to stop**: `impact_analysis`, `get_type_hierarchy`,
+  `get_di_registrations`, `find_unused_symbols`, `get_attribute_usages` and
+  `find_callers_of_external` take an `offset`, and always print the exact total.
 - `impact_analysis` lists the Next.js route pages it reaches (`app/**/page.tsx`), and the endpoints
   when there are more dependents than the list shows.
+- **slnmap-ts 0.5.0 resolves URLs that are built before the call**: a `const` holding a template, a
+  choice between one path with and without a query string, an imported constant, and a helper that only
+  returns the URL (a function, a `const` arrow, or a private or static method).
+
+### Changed
+
+- **Shorter answers.** Paths are relative to the solution's directory (the last line names it), and
+  parameter types are printed without their namespace; both are accepted as input. A script that reads
+  the answers can keep the old form with **`slnmap serve --full`**.
+- Shorter tool descriptions, which an agent pays for in every session.
+- `get_architecture_overview`, `get_project_dependencies` and `find_circular_dependencies` count in
+  SQL instead of loading the whole graph.
 
 ### Known limits
 
 - A member that only uses a static member or a constant declared on a request type is taken for a
   sender: the graph has the same reference edge for both.
+- A public instance method that builds a URL is not followed: it can be overridden.
 
 ## 0.19.0
 

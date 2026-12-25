@@ -188,6 +188,14 @@ public static class DisclosureKinds
     /// </summary>
     public const string ProjectNotRestored = "project_not_restored";
 
+    /// <summary>
+    /// A symbol two or more projects each declare under the same FQN — source-generated code, nearly
+    /// always (a mediator's generated options, an embedded attribute). The graph keeps one node, so
+    /// its file names only one of those projects and a reference to it says nothing about project
+    /// dependencies: the project-level tools leave it out. Detail: the node id.
+    /// </summary>
+    public const string DeclaredInSeveralProjects = "declared_in_several_projects";
+
     /// <summary>Formats a <see cref="ProjectNotRestored"/> detail.</summary>
     public static string ProjectNotRestoredDetail(string projectName, string reason) =>
         $"{projectName}\t{reason}";

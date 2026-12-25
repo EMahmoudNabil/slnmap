@@ -69,6 +69,7 @@ internal static class SqliteSchema
         );
 
         CREATE INDEX IF NOT EXISTS idx_nodes_name ON nodes(name);
+        CREATE INDEX IF NOT EXISTS idx_nodes_fqn ON nodes(fqn);
 
         CREATE TABLE IF NOT EXISTS edges (
             source_id  TEXT NOT NULL,

@@ -8,7 +8,7 @@
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>slnmap</ToolCommandName>
     <PackageId>Slnmap</PackageId>
-    <Version>0.19.0</Version>
+    <Version>0.20.0</Version>
     <RollForward>Major</RollForward>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageIcon>icon.png</PackageIcon>
@@ -16,36 +16,20 @@
     <Copyright>Copyright (c) 2026 the Slnmap authors. All rights reserved.</Copyright>
     <PackageProjectUrl>https://slnmap.dev</PackageProjectUrl>
     <PackageTags>dotnet;roslyn;mcp;ai;code-analysis;claude-code;knowledge-graph</PackageTags>
-    <PackageReleaseNotes>0.17.0 and 0.18.0 were not published to NuGet, so this release carries 0.17.0, 0.18.0 and 0.19.0.
-The graph schema went from v2 to v4: the next analyze rebuilds the graph once; until then link and
-analyze-ts refuse the older graph.
+    <PackageReleaseNotes>0.20.0 - answers that were wrong without saying so, found by checking every tool against the source
+of a large solution. No graph schema change; re-run slnmap analyze once.
 
-0.19.0 - React/TypeScript structure in the graph. analyze-ts also maps module imports, hook use and
-component renders (node kinds FrontendModule, FrontendComponent, FrontendHook, UnresolvedReference;
-edge kinds Imports, ReExports, Renders, UsesHook), resolved through barrels, tsconfig path aliases,
-lazy() and dynamic imports. No new tools: find_symbol, find_usages, get_dependencies and
-impact_analysis answer for them. analyze-ts --no-structure skips it. analyze-ts now pins
-slnmap-ts 0.4.0, which the structure and --exclude need.
+Fixed: find_usages counts the callers that hold the interface or base; impact_analysis goes through
+interfaces, mediator handlers (MediatR / Mediator) and a class's members, and reaches the Next.js
+pages of a deep component; get_dependencies on a type includes its members; get_symbol_source prints
+the whole body; no false project cycle from generated types; find_callers_of_external takes a type or
+a member; generated frontend folders (.next, .nuxt, ...) stay out of the graph.
 
-0.18.0 - MapMethods registrations are extracted as endpoints. find_endpoint applies the query's own
-route constraints and lists literal sibling routes apart. find_tests_for_symbol lists test methods
-only (xUnit, NUnit, MSTest), nearest first, with the exact total and paging, and finds tests that
-use a type through a field. find_usages sees type arguments in base lists, direct bases
-([implements], [inherits]) and primary-constructor parameters, and tags usages that reach a type
-only through var or a target-typed new as [implicit]. find_implementations and list_endpoints page
-with an offset parameter.
+Added: short names work when they are unique; paging in every tool that used to stop at a cap;
+slnmap-ts 0.5.0 resolves URLs built before the call.
 
-0.17.0 - find_endpoint and the linker apply ASP.NET Core route constraints, optional, defaulted and
-catch-all parameters, complex segments and route precedence. find_usages prints the line of the
-reference. get_type_hierarchy shows bases from packages and the framework. Generated files are
-recognised by their auto-generated header. link and analyze-ts update the graph in place (link on a
-190 MB graph: about 18 s to under 1 s). New: the graph records the commit it was built from and
-MCP answers warn when HEAD has moved; offset paging for find_usages and find_symbol; by-convention
-Mapster and AutoMapper mappings in impact_analysis and find_usages; analyze-ts --exclude and
---exclude-tests; list_frontend_callsites lists unresolved call sites by reason.
-
-IGraphStore gained members in 0.17.0 and 0.18.0; code implementing it outside this repository needs
-updating. Full details: CHANGELOG.md in the repository.
+Changed: answers use relative paths and short parameter types. slnmap serve --full keeps the old form
+for scripts that read them.
 
 Source: https://github.com/EMahmoudNabil/slnmap</PackageReleaseNotes>
   </PropertyGroup>

@@ -37,9 +37,16 @@ public sealed partial class SlnmapQueries
             var externalUses = string.IsNullOrWhiteSpace(fqn)
                 ? []
                 : await _store.FindExternalBaseUsesAsync(fqn, cancellationToken).ConfigureAwait(false);
-            return externalUses.Count > 0
-                ? await ExternalImplementationsAsync(fqn, externalUses, offset, cancellationToken).ConfigureAwait(false)
-                : await NotFoundAsync(fqn, cancellationToken).ConfigureAwait(false);
+            if (externalUses.Count > 0)
+            {
+                return await ExternalImplementationsAsync(fqn, externalUses, offset, cancellationToken).ConfigureAwait(false);
+            }
+
+            (matches, string? notFound) = await ResolveNameAsync(fqn, cancellationToken).ConfigureAwait(false);
+            if (notFound is not null)
+            {
+                return notFound;
+            }
         }
 
         var results = new Dictionary<string, SymbolNode>(StringComparer.Ordinal);

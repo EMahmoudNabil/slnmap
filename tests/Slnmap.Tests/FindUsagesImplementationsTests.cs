@@ -100,8 +100,8 @@ public sealed class FindUsagesImplementationsTests
 
         string result = await graph.Queries.FindUsagesAsync("Fixture.Lib.Circle.Area()", includeImplementations: true);
 
-        Assert.Contains("1 usage(s) of Fixture.Lib.Circle.Area()", result, StringComparison.Ordinal);
-        Assert.Contains("; no implementations found):", result, StringComparison.Ordinal);
+        Assert.Contains("2 usage(s) of Fixture.Lib.Circle.Area()", result, StringComparison.Ordinal);
+        Assert.Contains("; no implementations found; 1 through Fixture.Lib.IShape.Area()):", result, StringComparison.Ordinal);
         Assert.Contains("Fixture.Lib.Consumer.ViaCircle()", result, StringComparison.Ordinal);
     }
 

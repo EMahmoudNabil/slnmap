@@ -194,10 +194,12 @@ public sealed partial class SlnmapQueries
         }
 
         builder.AppendLine($"{disclosed.Count} orphaned call site(s){(outcomeFilter is null ? string.Empty : $" ({category})")}:");
+        int hidden = 0;
         foreach (var group in disclosed.GroupBy(r => r.Outcome).OrderBy(g => g.Key.ToString(), StringComparer.Ordinal))
         {
             string categoryKey = OrphanCategories.First(c => c.Outcome == group.Key).Key;
             builder.AppendLine($"  {categoryKey} ({group.Count()}):");
+            hidden += Math.Max(0, group.Count() - CrossStackListCap);
             foreach (var result in group.OrderBy(r => r.CallSite.Fqn, StringComparer.Ordinal).Take(CrossStackListCap))
             {
                 string conflict = result.ConflictingVerbEndpoints.Count > 0
@@ -207,9 +209,9 @@ public sealed partial class SlnmapQueries
             }
         }
 
-        if (disclosed.Count > CrossStackListCap)
+        if (hidden > 0)
         {
-            builder.AppendLine($"  ...and {disclosed.Count - CrossStackListCap} more — filter by category or refine.");
+            builder.AppendLine($"  ...and {hidden} more — at most {CrossStackListCap} are listed per category; list_frontend_callsites pages through every call site.");
         }
 
         await AppendLinkerStalenessNoteAsync(builder, cancellationToken).ConfigureAwait(false);

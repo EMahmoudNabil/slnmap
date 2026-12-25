@@ -194,8 +194,74 @@ public static class TsArtifactFacts
         }
 
         Validate(artifact);
+        return WithoutGeneratedFiles(artifact);
+    }
+
+    /// <summary>
+    /// Drops what frameworks generate next to the source: Next.js writes route types under
+    /// <c>.next/</c> that import every page, and its default tsconfig includes them, so each page
+    /// would have a dependent nobody wrote. slnmap-ts skips these from 0.5.0; this covers the
+    /// versions before it.
+    /// </summary>
+    private static TsArtifact WithoutGeneratedFiles(TsArtifact artifact)
+    {
+        var sites = artifact.CallSites!.Where(static s => !IsGenerated(s.File!)).ToList();
+        var structure = artifact.Structure;
+        bool sitesChanged = sites.Count != artifact.CallSites!.Count;
+        bool structureChanged = structure is not null
+            && (structure.Modules!.Any(IsGenerated) || structure.Unresolved!.Any(static u => IsGenerated(u.File!)));
+        if (!sitesChanged && !structureChanged)
+        {
+            return artifact;
+        }
+
+        if (sitesChanged)
+        {
+            var unresolved = sites.Where(static s => s.Kind == "UnresolvedCallSite").ToList();
+            int resolved = sites.Count - unresolved.Count;
+            artifact = artifact with
+            {
+                CallSites = sites,
+                Stats = artifact.Stats is null ? null : new TsArtifactStats(
+                    resolved,
+                    unresolved.Count,
+                    sites.Count == 0 ? 100 : Math.Round(100.0 * resolved / sites.Count, 1),
+                    CountByCategory(unresolved.Select(static s => s.Category!))),
+            };
+        }
+
+        if (structureChanged)
+        {
+            var modules = structure!.Modules!.Where(static m => !IsGenerated(m)).ToList();
+            var symbols = structure.Symbols!.Where(static s => !IsGenerated(s.File!)).ToList();
+            var unresolved = structure.Unresolved!.Where(static u => !IsGenerated(u.File!)).ToList();
+            artifact = artifact with
+            {
+                Structure = new TsStructure(
+                    modules,
+                    symbols,
+                    structure.Edges!.Where(static e => !IsGenerated(e.File!) && !IsGenerated(e.To!)).ToList(),
+                    unresolved,
+                    structure.Stats is null ? null : new TsStructureStats(
+                        modules.Count,
+                        symbols.Count(static s => s.Kind == "component"),
+                        symbols.Count(static s => s.Kind == "hook"),
+                        unresolved.Count,
+                        CountByCategory(unresolved.Select(static u => u.Category!)))),
+            };
+        }
+
         return artifact;
     }
+
+    private static Dictionary<string, int> CountByCategory(IEnumerable<string> categories) =>
+        categories.GroupBy(static c => c, StringComparer.Ordinal).ToDictionary(static g => g.Key, static g => g.Count(), StringComparer.Ordinal);
+
+    /// <summary>Whether a project-relative path (or a symbol's "path#Name") is in a framework's output directory.</summary>
+    private static bool IsGenerated(string path) =>
+        GeneratedDirectories.Any(d => path.StartsWith(d, StringComparison.Ordinal) || path.Contains("/" + d, StringComparison.Ordinal));
+
+    private static readonly string[] GeneratedDirectories = [".next/", ".nuxt/", ".svelte-kit/", ".astro/", ".vercel/"];
 
     private static void Validate(TsArtifact artifact)
     {

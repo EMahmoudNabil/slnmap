@@ -1,5 +1,5 @@
 import ts from 'typescript';
-import { isConstRootedOrNotApplicable, unwrap } from './resolve.js';
+import { isConstRootedOrNotApplicable, resolveAlias, returnedExpression, unwrap } from './resolve.js';
 
 /**
  * The verb-shaped method names the detection set recognizes, mapped to the verb they report.
@@ -26,25 +26,6 @@ export const HTTP_VERB_METHODS = new Map([
  * spellings a call site uses, because `getAliasedSymbol` follows re-export/rename chains back to
  * the one real declaration.
  */
-
-/** Follows a symbol through any number of alias hops (imports, re-exports, barrel renames) to
- * its original declaring symbol. */
-function resolveAlias(symbol: ts.Symbol, checker: ts.TypeChecker): ts.Symbol {
-  let current = symbol;
-  for (let hops = 0; hops < 32 && (current.flags & ts.SymbolFlags.Alias) !== 0; hops++) {
-    let next: ts.Symbol;
-    try {
-      next = checker.getAliasedSymbol(current);
-    } catch {
-      break; // unresolved external (e.g. an untyped module) — stop where we are
-    }
-    if (next === current) {
-      break;
-    }
-    current = next;
-  }
-  return current;
-}
 
 /** True for `<expr>.create(...)` where `<expr>` is bound to the default/namespace import of the
  * `axios` module specifier — checked via the import declaration's module-specifier text, which
@@ -254,28 +235,6 @@ function wrapperFunctionFromDeclaration(decl: ts.Declaration | undefined, checke
 }
 
 /**
- * The wrapper function's single, clean forwarding expression — an arrow's concise body, or a
- * block with EXACTLY one `return <expr>;` statement. Anything else (multiple statements, an
- * `if`/`else`, a reassignment before the call, no return at all) means the wrapper doesn't
- * cleanly forward and `undefined` is returned — the caller falls back to today's disclosed
- * `unrecognized-callee`, never a guess.
- */
-function wrapperReturnExpression(fn: WrapperFunctionLike): ts.Expression | undefined {
-  const body = fn.body;
-  if (!body) {
-    return undefined;
-  }
-  if (!ts.isBlock(body)) {
-    return body; // arrow concise body: `url => expr`
-  }
-  if (body.statements.length !== 1) {
-    return undefined;
-  }
-  const statement = body.statements[0]!;
-  return ts.isReturnStatement(statement) && statement.expression ? statement.expression : undefined;
-}
-
-/**
  * Walks down a FLUENT CHAIN (`superagent.get(url).use(tokenPlugin).then(responseBody)`) looking
  * for the one link that is itself a recognized low-level HTTP-client call — descending only
  * through each link's own receiver (never into unrelated argument expressions, which would risk
@@ -340,13 +299,13 @@ function referencesSymbol(expr: ts.Node, paramSymbol: ts.Symbol, checker: ts.Typ
  *   1. the receiver (`callee.expression`) is const-rooted;
  *   2. it resolves to a wrapper function of one of the four recognized shapes;
  *   3. the wrapper's first parameter is a plain identifier (no destructuring, no rest/spread);
- *   4. the wrapper's body is a single, clean forwarding expression (see `wrapperReturnExpression`);
+ *   4. the wrapper's body is a single, clean forwarding expression (see `returnedExpression`);
  *   5. that expression's fluent chain contains a recognized low-level HTTP-client call
  *      (`fetch`, `axios.*`/an `axios.create()` instance, or `superagent.<verb>`);
  *   6. that inner call's URL argument actually references the wrapper's own first parameter.
  *
  * Only one level of indirection is supported (a wrapper calling a wrapper calling a wrapper is a
- * known, out-of-scope limitation) — `wrapperReturnExpression` and `findChainedRecognizedCall`
+ * known, out-of-scope limitation) — `returnedExpression` and `findChainedRecognizedCall`
  * only look inside the ONE function this call's receiver resolves to.
  */
 export function resolveHttpWrapper(callee: ts.PropertyAccessExpression, checker: ts.TypeChecker): WrapperForward | undefined {
@@ -372,7 +331,7 @@ export function resolveHttpWrapper(callee: ts.PropertyAccessExpression, checker:
     return undefined;
   }
 
-  const bodyExpr = wrapperReturnExpression(fn);
+  const bodyExpr = returnedExpression(fn);
   if (!bodyExpr) {
     return undefined;
   }

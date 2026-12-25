@@ -176,6 +176,35 @@ public sealed class FrontendStructureTests
         }
     }
 
+    [Fact]
+    public void FilesAFrameworkGenerated_AreDropped_WithTheirEdgesAndCounts()
+    {
+        const string structure = """
+            {
+              "modules": ["src/app/page.tsx", ".next/types/validator.ts", "apps/web/.next/types/routes.ts", "src/my.next/a.ts"],
+              "symbols": [
+                { "kind": "component", "name": "Page", "fqn": "src/app/page.tsx#Page", "file": "src/app/page.tsx", "line": 1, "column": 1, "spanStart": 0, "spanEnd": 10, "exported": true }
+              ],
+              "edges": [
+                { "kind": "imports", "from": ".next/types/validator.ts", "to": "src/app/page.tsx", "file": ".next/types/validator.ts", "line": 3, "spanStart": 30 },
+                { "kind": "imports", "from": "src/my.next/a.ts", "to": "src/app/page.tsx", "file": "src/my.next/a.ts", "line": 1, "spanStart": 0 }
+              ],
+              "unresolved": [
+                { "category": "dynamic-import", "reason": "generated", "file": ".next/types/validator.ts", "line": 5, "column": 6, "spanStart": 50, "spanEnd": 54 }
+              ],
+              "stats": { "modules": 4, "components": 1, "hooks": 0, "unresolvedCount": 1, "byCategory": { "dynamic-import": 1 } }
+            }
+            """;
+
+        var parsed = TsArtifactFacts.Parse(ArtifactWithStructure(structure)).Structure!;
+
+        Assert.Equal(["src/app/page.tsx", "src/my.next/a.ts"], parsed.Modules!);
+        Assert.Equal("src/my.next/a.ts", Assert.Single(parsed.Edges!).From);
+        Assert.Empty(parsed.Unresolved!);
+        Assert.Equal(2, parsed.Stats!.Modules);
+        Assert.Equal(0, parsed.Stats.UnresolvedCount);
+    }
+
     // ---- the real extractor on a demo app, through the tools ---------------------------------
 
     [Fact]

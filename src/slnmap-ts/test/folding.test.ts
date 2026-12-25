@@ -225,3 +225,84 @@ test('5 distinct import spellings of the same axios instance all resolve to one 
   const templates = resolved.map((c) => (c as { template: string }).template).sort();
   assert.deepEqual(templates, ['/A', '/B', '/C', '/D', '/E']);
 });
+
+/** The one call site of a project whose `src/call.ts` is `body`, as "VERB template" or its category. */
+function only(body: string, files: Record<string, string> = {}): string {
+  const root = project({ 'src/apiClient.ts': AXIOS_CLIENT, 'src/call.ts': `import apiClient from './apiClient';\n${body}`, ...files });
+  const sites = extract({ projectRoot: root }).callSites;
+  assert.equal(sites.length, 1);
+  const site = sites[0]! as { kind: string; template?: string; category?: string; verb: string };
+  return site.kind === 'FrontendCallSite' ? `${site.verb} ${site.template}` : site.category!;
+}
+
+test('0.5.0: a URL held in a const template resolves like the template itself', () => {
+  assert.equal(only('export function f(id: number) { const url = `/Orders/${id}/lines`; return apiClient.get(url); }'), 'GET /Orders/{*}/lines');
+});
+
+test('0.5.0: a mutable URL variable is still not trusted', () => {
+  assert.equal(only('export function f(id: number) { let url = `/Orders/${id}`; url += "/x"; return apiClient.get(url); }'), 'non-constant-identifier');
+});
+
+test('0.5.0: a choice between one path with and without a query string is that path', () => {
+  assert.equal(
+    only('export function f(q: URLSearchParams) { const base = "/Orders"; const url = q.size ? `${base}?${q.toString()}` : base; return apiClient.get(url); }'),
+    'GET /Orders?{*}',
+  );
+});
+
+test('0.5.0: a choice between two paths stays unresolved', () => {
+  assert.equal(only('export function f(a: boolean) { return apiClient.get(a ? "/Orders" : "/Carts"); }'), 'runtime-computed-segment');
+});
+
+test('0.5.0: a helper that only returns the URL is read, constant arguments included', () => {
+  assert.equal(
+    only('function url(id: number, action: string): string { return `/Orders/${id}/import/${action}`; }\nexport const f = (id: number) => apiClient.post(url(id, "preview"));'),
+    'POST /Orders/{*}/import/preview',
+  );
+});
+
+test('0.5.0: a private method is read, a public one (it can be overridden) is not', () => {
+  const service = (modifier: string) =>
+    `export class S { ${modifier} url(id: number) { return \`/Orders/\${id}\`; } load(id: number) { return apiClient.get(this.url(id)); } }`;
+  assert.equal(only(service('private')), 'GET /Orders/{*}');
+  assert.equal(only(service('')), 'runtime-computed-segment');
+});
+
+test('0.5.0: a helper with more than a return statement is not read', () => {
+  assert.equal(
+    only('function url(id: number) { if (id > 1) { return "/a"; } return "/b"; }\nexport const f = (id: number) => apiClient.get(url(id));'),
+    'runtime-computed-segment',
+  );
+});
+
+test('0.5.0: a path helper inside a template keeps its path; a plain value stays one hole', () => {
+  assert.equal(
+    only('const orderPath = (id: number) => `/Orders/${encodeURIComponent(id)}/closure`;\nexport const f = (id: number) => apiClient.put(`${orderPath(id)}/withdraw`);'),
+    'PUT /Orders/{*}/closure/withdraw',
+  );
+  assert.equal(
+    only('export function f(a: number, b: number) { const key = `${a}-${b}`; return apiClient.get(`/Orders/${key}`); }'),
+    'GET /Orders/{*}',
+  );
+});
+
+test('0.5.0: a const imported from another file resolves', () => {
+  assert.equal(
+    only("import { ORDERS } from './routes';\nexport const f = () => apiClient.get(`${ORDERS}/open`);", { 'src/routes.ts': "export const ORDERS = '/Orders';" }),
+    'GET /Orders/open',
+  );
+});
+
+test('0.5.0: helpers that call each other end, unresolved', () => {
+  assert.equal(
+    only('const a = (id: number): string => b(id);\nconst b = (id: number): string => a(id);\nexport const f = (id: number) => apiClient.get(a(id));'),
+    'runtime-computed-segment',
+  );
+});
+
+test('0.5.0: a helper whose URL is all runtime values stays unresolved', () => {
+  assert.equal(
+    only('export function f(base: string, path: string) { const url = `${base}${path}`; return apiClient.get(url); }'),
+    'runtime-computed-segment',
+  );
+});

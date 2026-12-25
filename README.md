@@ -64,8 +64,8 @@ That's it. Ask your agent an architecture question and it will call Slnmap.
 
 ## What you can ask
 
-The server exposes nineteen read-only tools. Give them fully qualified names; results are capped and
-counts-first. (A note the tools also carry: an FQN does not reveal whether a member is an explicit
+The server exposes nineteen read-only tools. A fully qualified name always works; a shorter one
+(`Repo.Get`, `Order`) works when it can only mean one symbol. Results are paged and counts-first. (A note the tools also carry: an FQN does not reveal whether a member is an explicit
 interface implementation.)
 
 | Tool | Example question |
@@ -125,30 +125,33 @@ declared absolute, `/x` or `~/x`, is prefixed too, even though ASP.NET would not
 ## MCP tools reference
 
 The exact parameter names, for clients that call the tools directly. Most tools take `fqn` — the
-symbol's fully qualified name — not `symbol`, `name`, or `type`; a wrong parameter name fails the
-call.
+symbol's name, fully qualified or shorter when that is unique (several matches are listed, none is
+picked) — not `symbol`, `name`, or `type`; a wrong parameter name fails the call.
+
+Answers print paths relative to the solution's directory (the last line names it) and parameter types
+without their namespace. `slnmap serve --full` prints both in full, for scripts that read the answers.
 
 | Tool | Parameters | Description |
 |---|---|---|
 | `find_symbol` | `query` *(required)*, `kind` *(optional)*, `offset` *(optional, default 0)* | Search symbols by name or FQN, case-insensitive substring; returns kind, FQN, and file — 20 per call (50 with a `kind` filter), with the exact total and the `offset` of the next page. |
 | `get_architecture_overview` | *(none)* | Projects, project-to-project dependencies, node/edge counts by kind, and top-level namespaces. |
-| `get_symbol_source` | `fqn` *(required)*, `context_lines` *(optional, 0–20, default 5)* | Print a symbol's source, read from its file at the declaration span. |
-| `find_usages` | `fqn` *(required)*, `includeImplementations` *(optional, default false)*, `offset` *(optional, default 0)* | Where a symbol is called or referenced — containing member, and the file and line of its first reference to the symbol (base lists and primary-constructor parameters included); 50 per call, with the `offset` of the next page. A type naming the symbol as its direct base is tagged `[inherits]` / `[implements]`; a member that never writes the name (`var`, target-typed `new()`) is tagged `[implicit]`. On a property or field, the first page adds a separate, clearly labelled section of DTO members a Mapster / AutoMapper mapping may fill by name. |
-| `get_dependencies` | `fqn` *(required)*, `direction` *(optional: `outgoing`/`incoming`, default `outgoing`)*, `depth` *(optional, 1–3, default 1)* | A symbol's dependencies grouped by relationship kind (Calls, Implements, Inherits, References). |
+| `get_symbol_source` | `fqn` *(required)*, `context_lines` *(optional, 0–20, default 5)* | Print a symbol's source, body included, up to 120 lines. A longer type comes as an outline: the line each member starts on. |
+| `find_usages` | `fqn` *(required)*, `includeImplementations` *(optional, default false)*, `offset` *(optional, default 0)* | Where a symbol is called or referenced — containing member, and the file and line of its first reference to the symbol (base lists and primary-constructor parameters included); 50 per call, with the `offset` of the next page. Callers that name the interface or base member this one implements or overrides count too, tagged `[via interface]` / `[via base]`. A type naming the symbol as its direct base is tagged `[inherits]` / `[implements]`; a member that never writes the name (`var`, target-typed `new()`) is tagged `[implicit]`. On a property or field, the first page adds a separate, clearly labelled section of DTO members a Mapster / AutoMapper mapping may fill by name. |
+| `get_dependencies` | `fqn` *(required)*, `direction` *(optional: `outgoing`/`incoming`, default `outgoing`)*, `depth` *(optional, 1–3, default 1)* | A symbol's dependencies grouped by relationship kind (Calls, Implements, Inherits, References); a type includes those of its members. |
 | `find_implementations` | `fqn` *(required)*, `offset` *(optional, default 0)* | Concrete types implementing an interface / deriving from a base, or members overriding a virtual/interface member — 100 per call, with the exact total and the `offset` of the next page. Also accepts an external type (from a package or the framework) by FQN, with or without its type arguments (`Mediator.IPipelineBehavior`). |
-| `get_type_hierarchy` | `fqn` *(required)*, `direction` *(optional: `up`/`down`/`both`, default `both`)*, `depth` *(optional, 1–10, default 5)* | Base and/or derived type tree as an indented text tree. Going up, base types and interfaces from packages or the framework appear as `[external]` lines (`[unresolved]` when the project isn't restored). |
+| `get_type_hierarchy` | `fqn` *(required)*, `direction` *(optional: `up`/`down`/`both`, default `both`)*, `depth` *(optional, 1–10, default 5)*, `offset` *(optional, default 0)* | Base and/or derived type tree as an indented text tree. Going up, base types and interfaces from packages or the framework appear as `[external]` lines (`[unresolved]` when the project isn't restored). |
 | `get_project_dependencies` | `project` *(optional, default `all`)* | Project-to-project reference map with cross-project reference counts and a hotspot line. |
-| `impact_analysis` | `fqn` *(required)* | Every symbol that transitively depends on the given one (depth 5; 30 for a React component or hook) — counts first, then nearest-first. Continues through the interface member a method implements and from a mediator handler to the senders of its request; endpoints (on a long answer) and Next.js route pages get their own list. On a property or field, a separate section (never counted as dependents) lists DTO members a Mapster / AutoMapper mapping may fill by name. |
+| `impact_analysis` | `fqn` *(required)*, `offset` *(optional, default 0)* | Every symbol that transitively depends on the given one (depth 5; 30 for a React component or hook) — counts first, then nearest-first, 100 per call. A type includes the callers of its members. Continues through the interface member a method implements and from a mediator handler to the senders of its request; endpoints (on a long answer) and Next.js route pages get their own list. On a property or field, a separate section (never counted as dependents) lists DTO members a Mapster / AutoMapper mapping may fill by name. |
 | `find_tests_for_symbol` | `fqn` *(required)*, `offset` *(optional, default 0)* | Test methods (`[Fact]`/`[Theory]`, `[Test]`/`[TestCase]`/`[TestCaseSource]`, `[TestMethod]`/`[DataTestMethod]`) that transitively exercise a symbol (up to 5 hops), nearest first: each with its hop count, file:line and the helpers it goes through (`via …`) — helpers and test-class constructors are never listed as tests. On a type, tests that call its members or read a field/property of that type count. 60 per call, with the exact total, a count per distance and the `offset` of the next page. A graph with no test attributes falls back to every member of a project whose name contains "Test", and says so. |
 | `find_circular_dependencies` | `scope` *(optional: `project`/`namespace`, default `project`)* | Dependency cycles reported as path chains, worst offenders first. |
 | `list_endpoints` | `verb` *(optional: `GET`/`POST`/`PUT`/`DELETE`/`PATCH`)*, `prefix` *(optional route prefix, e.g. `/api/sellers`)*, `offset` *(optional, default 0)* | HTTP endpoints (Minimal APIs + attribute-routed controllers) grouped by project: `VERB /route → handler — file:line`; 100 per call, with the exact total and the `offset` of the next page; unresolved registrations and conventionally-routed controllers disclosed in trailing notes. |
 | `find_endpoint` | `route` *(required: a template or a concrete path)*, `verb` *(optional)* | Endpoints matching a route — case-insensitive, `{param}` holes bind concrete segments the parameter's route constraint accepts (`/api/orders/status-options` does not bind `{id:int}`), optional `{id?}` segments may be absent and a catch-all `{*path}` takes the rest of the path. A hole in a template query binds only a literal its own constraint accepts (`/api/orders/{id:int}` does not match `/api/orders/status-options`); for an unconstrained hole, when a parameter route matches, literal sibling routes are listed in a separate, labelled group. A miss suggests near matches and names endpoints a constraint rejected. After `slnmap link`, also lists its frontend callers. |
 | `find_orphan_calls` | `category` *(optional: `no-match`/`verb-mismatch`/`verb-unknown`)* | Frontend call sites with no matching endpoint, grouped by exact reason — computed live, always current even if `slnmap link` hasn't run since the last change. |
 | `list_frontend_callsites` | `verb` *(optional)*, `prefix` *(optional)*, `unresolved` *(optional, default false)*, `reason` *(optional)*, `offset` *(optional, default 0)* | Every frontend HTTP call site with its live linking status — the endpoint(s) it hits, or why it doesn't; paged. With `unresolved` (or a `reason`), the call sites the extractor could not resolve, grouped by reason with a count per reason. |
-| `find_unused_symbols` | `scope` *(optional: a project name or `all`, default `all`)*, `kind` *(optional: `Class`/`Interface`/`Struct`/`Record`/`Enum`/`Delegate`/`Method`/`Property`/`Field`/`Event`)* | Public/internal symbols with zero incoming references. Leads with a caveat (zero static references is not dead code); overrides, interface implementations, entry points, tests and generated files are excluded and counted. |
-| `get_attribute_usages` | `attribute` *(required: short or fully qualified name)* | Where an attribute is applied — types, members, parameters/return values (attributed to their member), assembly-level (to the project) — grouped by project with file:line. |
-| `get_di_registrations` | `project` *(optional, default `all`)*, `type` *(optional: substring of the service or implementation FQN)* | DI registrations as `service -> implementation [lifetime]`, grouped by project with file:line; registrations that can't be read statically are listed separately. |
-| `find_callers_of_external` | `target` *(required: namespace prefix or assembly name)*, `project` *(optional, default `all`)* | Calls from this solution into a package or the framework — counts first, then callers by project and what each calls. |
+| `find_unused_symbols` | `scope` *(optional: a project name or `all`, default `all`)*, `kind` *(optional: `Class`/`Interface`/`Struct`/`Record`/`Enum`/`Delegate`/`Method`/`Property`/`Field`/`Event`)*, `offset` *(optional, default 0)* | Public/internal symbols with zero incoming references. Leads with a caveat (zero static references is not dead code); overrides, interface implementations, entry points, tests and generated files are excluded and counted. |
+| `get_attribute_usages` | `attribute` *(required: short or fully qualified name)*, `offset` *(optional, default 0)* | Where an attribute is applied — types, members, parameters/return values (attributed to their member), assembly-level (to the project) — grouped by project with file:line. |
+| `get_di_registrations` | `project` *(optional, default `all`)*, `type` *(optional: substring of the service or implementation FQN)*, `offset` *(optional, default 0)* | DI registrations as `service -> implementation [lifetime]`, grouped by project with file:line; registrations that can't be read statically are listed separately. |
+| `find_callers_of_external` | `target` *(required: a namespace prefix, a type, a member or an assembly name)*, `project` *(optional, default `all`)*, `offset` *(optional, default 0)* | Calls from this solution into a package or the framework — counts first, then callers by project and what each calls. |
 
 A malformed call never returns an opaque error: failures come back as a normal result carrying a
 small JSON payload — `status`/`code`/`message`/`hint` plus the offending parameter and the valid
@@ -164,7 +167,7 @@ slnmap analyze-ts <frontend>     # add TypeScript/React frontend HTTP call sites
 slnmap link                      # join frontend call sites to the C# endpoints they hit
 slnmap check                     # CI gate: fail on new orphan frontend calls, project cycles, unrestored projects
 slnmap watch <solution>          # analyze once, then keep a warm workspace and re-analyze on save
-slnmap serve                     # serve the graph to MCP clients over stdio
+slnmap serve                     # serve the graph to MCP clients over stdio (--full: absolute paths, qualified parameter types)
 slnmap status                    # show node/edge counts, when it was last analyzed, and the commit it was built from
 slnmap viz                       # export the graph as a self-contained interactive HTML file
 slnmap doctor                    # check the environment can run Slnmap
@@ -357,7 +360,7 @@ fetched from a CDN and it works fully offline.
 
 ## Updating
 
-.NET tools do not update themselves, and Slnmap makes no network calls — so it will never nag you
+.NET tools do not update themselves, and Slnmap never checks for updates — so it will not nag you
 about (or check for) new versions. To update:
 
 ```console

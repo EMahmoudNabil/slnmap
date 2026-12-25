@@ -125,7 +125,7 @@ public sealed class GetDiRegistrationsTests : IDisposable
         Assert.Contains("Unknown project 'Nope'", await queries.GetDiRegistrationsAsync("Nope", null), StringComparison.Ordinal);
 
         string capped = await queries.GetDiRegistrationsAsync("all", null);
-        Assert.Contains("60+ DI registration(s) across 1 project(s) (showing first 60 of 90", capped, StringComparison.Ordinal);
+        Assert.Contains("90 DI registration(s) across 1 project(s) (showing 1-60 of 90)", capped, StringComparison.Ordinal);
         Assert.True(capped.Length <= 12_000, $"output exceeded budget: {capped.Length} chars");
 
         await using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={store.DatabasePath};Pooling=False"))

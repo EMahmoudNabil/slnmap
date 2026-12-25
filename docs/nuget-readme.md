@@ -41,7 +41,7 @@ the `slnmap.db` you just built:
 
 ## The tools
 
-The server exposes fifteen read-only tools — `find_symbol`, `get_dependencies`, `impact_analysis`,
+The server exposes nineteen read-only tools, among them `find_symbol`, `get_dependencies`, `impact_analysis`,
 `get_architecture_overview`, `find_usages`, `find_implementations`, `get_type_hierarchy`,
 `find_tests_for_symbol`, `get_project_dependencies`, `find_circular_dependencies`,
 `get_symbol_source`, `list_endpoints`, `find_endpoint`, `find_orphan_calls`, and

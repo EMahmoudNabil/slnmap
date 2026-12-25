@@ -12,12 +12,17 @@ public sealed partial class SlnmapQueries
 
     /// <summary>
     /// v0.14.0 (find_callers_of_external, docs/EXPANSION-SPECS.md §7): where the solution calls
-    /// into a package or framework, by namespace prefix ("Microsoft.EntityFrameworkCore") or
-    /// assembly name. Counts first — distinct callers, call sites, the most-called targets — then
+    /// into a package or framework, by namespace prefix ("Microsoft.EntityFrameworkCore"), assembly
+    /// name, type ("System.IO.File") or member ("System.IO.File.Delete"). Counts first — distinct callers, call sites, the most-called targets — then
     /// the callers grouped by project with file:line and what each calls.
     /// </summary>
-    public async Task<string> FindCallersOfExternalAsync(string target, string? project, CancellationToken cancellationToken = default)
+    public Task<string> FindCallersOfExternalAsync(string target, string? project, CancellationToken cancellationToken = default) =>
+        FindCallersOfExternalAsync(target, project, offset: 0, cancellationToken);
+
+    /// <param name="offset">Where in the full list this page starts; the output names the next page's offset.</param>
+    public async Task<string> FindCallersOfExternalAsync(string target, string? project, int offset, CancellationToken cancellationToken = default)
     {
+        offset = Math.Max(offset, 0);
         if (await NotAnalyzedAsync(cancellationToken).ConfigureAwait(false) is { } notReady)
         {
             return notReady;
@@ -28,7 +33,7 @@ public sealed partial class SlnmapQueries
             return ToolFailure.MissingParameter(
                 "target",
                 ToolParameters.Of(nameof(SlnmapTools.FindCallersOfExternal)),
-                "Provide a namespace prefix or assembly name in 'target', e.g. {\"target\": \"Microsoft.EntityFrameworkCore\"}.");
+                "Provide a namespace prefix, type, member or assembly name in 'target', e.g. {\"target\": \"Microsoft.EntityFrameworkCore\"}.");
         }
 
         var meta = await _store.GetMetaAsync(cancellationToken).ConfigureAwait(false);
@@ -65,12 +70,12 @@ public sealed partial class SlnmapQueries
             var namespaces = await _store.GetExternalNamespacesAsync(cancellationToken).ConfigureAwait(false);
             var similar = namespaces
                 .Where(n => n.Namespace.Contains(prefix, StringComparison.OrdinalIgnoreCase)
-                    || prefix.Contains(n.Namespace, StringComparison.OrdinalIgnoreCase))
+                    || prefix.StartsWith(n.Namespace + ".", StringComparison.OrdinalIgnoreCase))
                 .Take(ExternalTargetsShown)
                 .ToList();
             var none = new StringBuilder();
             none.AppendLine($"0 calls into '{prefix}'{(projectFilter is null ? string.Empty : $" from {projectFilter}")} "
-                + "(matched as a namespace prefix or an assembly name).");
+                + "(matched as a namespace prefix, a type, a member or an assembly name; write a type or member with its namespace).");
             var suggestions = similar.Count > 0 ? similar : namespaces.Take(ExternalTargetsShown).ToList();
             if (suggestions.Count > 0)
             {
@@ -123,13 +128,15 @@ public sealed partial class SlnmapQueries
             builder.AppendLine($"  {hot.Target} — {hot.Calls} call(s) from {hot.Callers} member(s)");
         }
 
-        bool capped = byCaller.Count > ExternalCallersCap;
-        builder.AppendLine(capped
-            ? $"Callers (showing first {ExternalCallersCap} of {byCaller.Count} — filter by project or a narrower namespace):"
-            : "Callers:");
+        var page = byCaller.Skip(offset).Take(ExternalCallersCap).ToList();
+        builder.AppendLine($"Callers{PageNote(offset, byCaller.Count, ExternalCallersCap)}:");
+        if (page.Count == 0)
+        {
+            builder.AppendLine(PastTheEnd(offset, byCaller.Count, ExternalCallersCap, "caller(s)"));
+        }
+
         var resolver = new LineResolver();
-        foreach (var group in byCaller
-            .Take(ExternalCallersCap)
+        foreach (var group in page
             .GroupBy(g => attributor.ProjectOf(g.First().FilePath) ?? "(unknown project)")
             .OrderBy(g => g.Key, StringComparer.Ordinal))
         {
@@ -149,6 +156,7 @@ public sealed partial class SlnmapQueries
             }
         }
 
+        AppendNextPage(builder, offset, page.Count, page.Count == 0 ? 0 : byCaller.Count);
         builder.AppendLine("note: calls and object creations are recorded per (calling member, target) with the first site's line; "
             + "property reads and delegate invocations are not calls.");
         return builder.ToString().TrimEnd();

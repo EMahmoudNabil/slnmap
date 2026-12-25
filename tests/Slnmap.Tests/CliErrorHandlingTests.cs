@@ -50,6 +50,19 @@ public sealed class CliErrorHandlingTests
         AssertNoStackTrace(stdout, stderr);
     }
 
+    [Theory]
+    [InlineData("<solution>", "analyze", "")]
+    [InlineData("<frontend-root>", "analyze-ts", "")]
+    [InlineData("--db", "analyze", "App.sln", "--db", "")]
+    public void AnEmptyPath_IsNamed_InsteadOfCrashing(string named, params string[] args)
+    {
+        var (exit, stdout, stderr) = RunCli(args);
+
+        Assert.Equal(1, exit);
+        Assert.Contains($"{named} is empty. Give a path.", stderr, StringComparison.Ordinal);
+        AssertNoStackTrace(stdout, stderr);
+    }
+
     private static void AssertNoStackTrace(string stdout, string stderr)
     {
         string combined = $"{stdout}\n{stderr}";

@@ -16,11 +16,13 @@ var dbOption = new Option<string>("--db", "-d")
     Description = "Path to the Slnmap SQLite database.",
     DefaultValueFactory = _ => "slnmap.db",
 };
+dbOption.Validators.Add(RejectEmptyPath);
 
 var solutionArgument = new Argument<string>("solution")
 {
     Description = "Path to the .sln or .csproj to analyze.",
 };
+solutionArgument.Validators.Add(RejectEmptyPath);
 
 var verboseOption = new Option<bool>("--verbose", "-v")
 {
@@ -233,6 +235,7 @@ var frontendRootArgument = new Argument<string>("frontend-root")
 {
     Description = "Path to the frontend project's root directory.",
 };
+frontendRootArgument.Validators.Add(RejectEmptyPath);
 
 var tsconfigOption = new Option<string?>("--tsconfig")
 {
@@ -889,9 +892,16 @@ watchCommand.SetAction(async (parseResult, cancellationToken) =>
     return 0;
 });
 
+var fullOutputOption = new Option<bool>("--full")
+{
+    Description = "Print absolute paths and fully qualified parameter types on every row (for scripts that read the answers). " +
+        "By default both are shortened, which costs an agent about a quarter fewer tokens.",
+};
+
 var serveCommand = new Command("serve", "Serve the code graph to MCP clients over stdio.")
 {
     dbOption,
+    fullOutputOption,
 };
 serveCommand.SetAction(async (parseResult, cancellationToken) =>
 {
@@ -927,7 +937,7 @@ serveCommand.SetAction(async (parseResult, cancellationToken) =>
         }
     }
 
-    await McpServerHost.RunAsync(store, cancellationToken).ConfigureAwait(false);
+    await McpServerHost.RunAsync(store, parseResult.GetValue(fullOutputOption), cancellationToken).ConfigureAwait(false);
     return 0;
 });
 
@@ -1021,6 +1031,7 @@ var outputOption = new Option<string>("--output", "-o")
     Description = "Path of the HTML file to write.",
     DefaultValueFactory = _ => "graph.html",
 };
+outputOption.Validators.Add(RejectEmptyPath);
 
 var projectOption = new Option<string?>("--project")
 {
@@ -1138,6 +1149,7 @@ var baselineOption = new Option<string>("--baseline")
     Description = "Path of the baseline file. Findings listed in it are known and do not fail the check.",
     DefaultValueFactory = _ => Slnmap.Cli.CheckGate.DefaultBaselineFile,
 };
+baselineOption.Validators.Add(RejectEmptyPath);
 
 var updateBaselineOption = new Option<bool>("--update-baseline")
 {
@@ -1549,7 +1561,22 @@ static string CurrentVersion() =>
 /// two today (they live in different toolchains); a version bump on one side without the other
 /// is a real drift risk worth a manual note in the release checklist.
 /// </summary>
-static string PinnedSlnmapTsVersion() => "0.4.0";
+static string PinnedSlnmapTsVersion() => "0.5.0";
+
+/// <summary>An empty path is usually a script variable that was never set: say so, instead of failing inside Path.</summary>
+static void RejectEmptyPath(System.CommandLine.Parsing.SymbolResult result)
+{
+    if (result.Tokens.Any(static token => string.IsNullOrWhiteSpace(token.Value)))
+    {
+        string name = result switch
+        {
+            System.CommandLine.Parsing.ArgumentResult argument => $"<{argument.Argument.Name}>",
+            System.CommandLine.Parsing.OptionResult option => option.Option.Name,
+            _ => "path",
+        };
+        result.AddError($"{name} is empty. Give a path.");
+    }
+}
 
 /// <summary>Whether `node` is reachable at all — a simple `node --version` probe, 5s ceiling.</summary>
 static async Task<bool> IsNodeAvailableAsync(CancellationToken cancellationToken)

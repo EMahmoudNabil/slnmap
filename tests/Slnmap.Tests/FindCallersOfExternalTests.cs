@@ -123,7 +123,7 @@ public sealed class FindCallersOfExternalTests : IDisposable
 
         string capped = await queries.FindCallersOfExternalAsync("Seller", "all");
         Assert.Contains("300 call site(s) into 'Seller' from 100 member(s) across 1 project(s)", capped, StringComparison.Ordinal);
-        Assert.Contains("Callers (showing first 30 of 100", capped, StringComparison.Ordinal);
+        Assert.Contains("Callers (showing 1-30 of 100)", capped, StringComparison.Ordinal);
         Assert.Contains("(+ 5000 more call site(s) in 1 generated file(s)", capped, StringComparison.Ordinal);
         Assert.DoesNotContain("BuildTargetModel", capped, StringComparison.Ordinal);
         Assert.Contains("Client.Send ×3", capped, StringComparison.Ordinal);

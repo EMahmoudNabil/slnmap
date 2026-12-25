@@ -75,8 +75,7 @@ public sealed partial class SlnmapQueries
 
         if (page.Count == 0)
         {
-            int lastPageStart = (nodes.Count - 1) / pageSize * pageSize;
-            builder.AppendLine($"  offset {offset} is past the end: {nodes.Count} {noun} in total; the last page starts at offset {lastPageStart}.");
+            builder.AppendLine(PastTheEnd(offset, nodes.Count, pageSize, noun));
             return;
         }
 
@@ -89,12 +88,57 @@ public sealed partial class SlnmapQueries
             }
         }
 
-        int remaining = nodes.Count - offset - page.Count;
-        if (remaining > 0)
+        AppendNextPage(builder, offset, page.Count, nodes.Count);
+    }
+
+    private static string PastTheEnd(int offset, int total, int pageSize, string noun) =>
+        $"  offset {offset} is past the end: {total} {noun} in total; the last page starts at offset {(total - 1) / pageSize * pageSize}.";
+
+    private static void AppendNextPage(StringBuilder builder, int offset, int shown, int total)
+    {
+        if (total - offset - shown > 0)
         {
-            builder.AppendLine($"  ...{remaining} more; pass offset={offset + page.Count} for the next page.");
+            builder.AppendLine($"  ...{total - offset - shown} more; pass offset={offset + shown} for the next page.");
         }
     }
+
+    /// <summary>
+    /// How many references run from project to project, endpoints attributed by file path. A symbol
+    /// several projects each declare (generated code, see
+    /// <see cref="DisclosureKinds.DeclaredInSeveralProjects"/>) is left out and counted in
+    /// <c>LeftOut</c>: its one node carries one project's path, so every other project would seem to
+    /// depend on that one - and cycles would be reported where there are none.
+    /// </summary>
+    private async Task<(IReadOnlyDictionary<(string From, string To), int> Counts, int LeftOut)> CountProjectDependenciesAsync(CancellationToken cancellationToken)
+    {
+        var attributor = ProjectAttributor.From(
+            await _store.GetNodesByKindAsync(NodeKind.Project, cancellationToken).ConfigureAwait(false));
+        var shared = (await _store.GetDisclosuresAsync(DisclosureKinds.DeclaredInSeveralProjects, cancellationToken).ConfigureAwait(false))
+            .Select(static d => d.Detail)
+            .ToHashSet(StringComparer.Ordinal);
+        var projectOfFile = new Dictionary<string, string?>(StringComparer.Ordinal);
+        var counts = await _store.CountEdgesBetweenAsync(
+            node =>
+            {
+                if (node.FilePath is not { } file || shared.Contains(node.Id))
+                {
+                    return null;
+                }
+
+                if (!projectOfFile.TryGetValue(file, out string? project))
+                {
+                    project = attributor.ProjectOf(file);
+                    projectOfFile.Add(file, project);
+                }
+
+                return project;
+            },
+            cancellationToken).ConfigureAwait(false);
+        return (counts, shared.Count);
+    }
+
+    private static string LeftOutNote(int leftOut) =>
+        $"note: {leftOut} symbol(s) that several projects each declare (source-generated code) are not counted.";
 
     /// <summary>" (showing 101-200 of 727)" when the list spans more than one page; empty otherwise.</summary>
     private static string PageNote(int offset, int total, int pageSize)

@@ -115,11 +115,28 @@ internal static class SymbolFacts
             if (location is { SourceTree: { } tree })
             {
                 file = tree.FilePath;
-                span = new SourceSpan(location.SourceSpan.Start, location.SourceSpan.End);
+                span = new SourceSpan(location.SourceSpan.Start, DeclarationEndOf(definition, location));
             }
         }
 
         return SymbolNode.Create(kind, name, fqn, file, span, AccessibilityOf(definition), MemberFlagsOf(definition));
+    }
+
+    /// <summary>
+    /// Where the declaration written at <paramref name="location"/> (its name) ends: with the body, so a
+    /// node's span runs from the name - the line tools print - to the closing brace.
+    /// </summary>
+    private static int DeclarationEndOf(ISymbol definition, Location location)
+    {
+        foreach (var reference in definition.DeclaringSyntaxReferences)
+        {
+            if (reference.SyntaxTree == location.SourceTree && reference.Span.Contains(location.SourceSpan))
+            {
+                return reference.Span.End;
+            }
+        }
+
+        return location.SourceSpan.End;
     }
 
     /// <summary>
