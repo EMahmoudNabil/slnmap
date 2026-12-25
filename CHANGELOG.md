@@ -42,6 +42,9 @@ bodies in `get_symbol_source` and the project-cycle fix come from facts written 
   and is left out of project-level counts, with a note.
 - **`find_callers_of_external` found nothing for a type or a member** (`System.IO.File.Delete`), only
   for a namespace or an assembly. All four work.
+- **A call whose whole path is a runtime value** (`${path}/${route}`) was linked to every endpoint with
+  as many segments, so one shared helper looked like a caller of dozens of routes. It is an orphan now,
+  with the reason.
 - **`find_orphan_calls`** printed a wrong "...and N more" count.
 - **Generated frontend files were in the graph.** Next.js writes route types that import every page
   (`.next/types`), so each page had a dependent nobody wrote. `.next`, `.nuxt`, `.svelte-kit`, `.astro`
@@ -75,6 +78,8 @@ bodies in `get_symbol_source` and the project-cycle fix come from facts written 
 - A member that only uses a static member or a constant declared on a request type is taken for a
   sender: the graph has the same reference edge for both.
 - A public instance method that builds a URL is not followed: it can be overridden.
+- A URL handed to a function of your own (`downloadFile(`/Orders/${id}/file`)`) or to an element
+  (`<video src>`) is not a call site. "No frontend caller" is a hint to search, not a proof.
 
 ## 0.19.0
 

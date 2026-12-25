@@ -260,6 +260,16 @@ public static class CrossStackLinker
             return LinkAbsoluteUrl(callSite, verb, host!, pathOnly, endpoints, basePathPrefix, tokenTolerance);
         }
 
+        // v0.20.0: `${path}/${route}` names no endpoint. It used to get an edge to every two-segment
+        // route, so one shared helper showed up as a caller of dozens of unrelated endpoints.
+        if (RouteTemplate.Normalize(callSite.Name).Split('/', StringSplitOptions.RemoveEmptyEntries) is { Length: > 0 } segments
+            && segments.All(RouteTemplate.IsHole))
+        {
+            return new CallSiteLinkResult(
+                callSite, CallSiteLinkOutcome.NoSkeletonMatch, [], [],
+                AmbiguityReason: "every segment of the path is a runtime value, so it says nothing about which endpoint is called");
+        }
+
         // v0.15.0: `${apiUrl}/api/SellerPortal` with a runtime-computed apiUrl arrives as
         // `{*}/api/SellerPortal`. The hole is the base (a host, a base path, or both — unknown),
         // so the remainder is linked exactly like a relative call site and any link made this way

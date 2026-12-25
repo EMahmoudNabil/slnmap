@@ -88,15 +88,14 @@ public sealed class DynamicBaseLinkTests
     }
 
     [Fact]
-    public void HolesOnly_IsNotTreatedAsADynamicBase()
+    public void HolesOnly_LinksToNothing_AndSaysWhy()
     {
-        // `{*}/{*}` links exactly as it did before (a hole-only skeleton fans out to every
-        // two-segment endpoint, a pre-existing rule of RouteTemplate.Matches); what must not
-        // happen is the leading hole being dropped, which would turn it into a one-segment query.
+        // `${path}/${route}` fits every two-segment endpoint, which is no evidence for any of them.
         var result = LinkSingle(CallSite("GET", "{*}/{*}"), Endpoint("GET", "/api/{id}"), Endpoint("GET", "/api/SellerPortal"), Endpoint("GET", "/api"));
 
-        Assert.False(result.ViaDynamicBase);
-        Assert.DoesNotContain(result.Endpoints, e => e.Fqn == "GET /api");
+        Assert.Equal(CallSiteLinkOutcome.NoSkeletonMatch, result.Outcome);
+        Assert.Empty(result.Endpoints);
+        Assert.Contains("every segment of the path is a runtime value", result.AmbiguityReason, StringComparison.Ordinal);
     }
 
     [Fact]
