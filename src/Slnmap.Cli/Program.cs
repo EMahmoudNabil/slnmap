@@ -1549,7 +1549,7 @@ static string CurrentVersion() =>
 /// two today (they live in different toolchains); a version bump on one side without the other
 /// is a real drift risk worth a manual note in the release checklist.
 /// </summary>
-static string PinnedSlnmapTsVersion() => "0.3.1";
+static string PinnedSlnmapTsVersion() => "0.4.0";
 
 /// <summary>Whether `node` is reachable at all — a simple `node --version` probe, 5s ceiling.</summary>
 static async Task<bool> IsNodeAvailableAsync(CancellationToken cancellationToken)
