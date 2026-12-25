@@ -2,7 +2,10 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
-## Unreleased
+## 0.19.0
+
+Ships with **slnmap-ts 0.4.0**, which `analyze-ts` now pins: the React structure below and
+`--exclude` / `--exclude-tests` (added in 0.17.0) both need it.
 
 No graph schema change (kinds are stored as text): an existing database keeps working, and an
 artifact from an older `slnmap-ts` (no `structure` section) still loads.
