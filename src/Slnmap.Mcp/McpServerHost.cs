@@ -34,7 +34,8 @@ public static class McpServerHost
         "entity or frontend function works, and with \"/api/route/*\" for the permissions and checks of a whole feature. explain shows " +
         "the code itself, whole, with line numbers: ask it first and do not open those files again. The lists are " +
         "complete and rows show the line of code, so do not search for the same thing again or open a file only to " +
-        "see that line. A unique short name works (Repo.Get). The graph has no text: use text search for labels, " +
+        "see that line. Files you edit meanwhile are taken into account: line numbers are those of the files now, and " +
+        "a note lists the changed lines that name the symbol. A unique short name works (Repo.Get). The graph has no text: use text search for labels, " +
         "messages and configuration.";
 
     /// <param name="fullOutput">
@@ -49,6 +50,9 @@ public static class McpServerHost
         // Ensure the database and schema exist so tools return a clean "not analyzed yet" message
         // rather than failing on a missing table when the graph has never been built.
         await store.InitializeAsync(cancellationToken).ConfigureAwait(false);
+
+        // Every tool reads through this: places are given as they are in the files now.
+        store = new LiveGraphStore(store);
 
         var builder = Host.CreateApplicationBuilder();
 

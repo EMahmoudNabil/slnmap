@@ -49,6 +49,11 @@ public sealed partial class SlnmapQueries
             return $"Could not read source file {file}: {e.Message}";
         }
 
+        if (span == LiveGraphStore.Gone)
+        {
+            return $"{node.Fqn} ({node.Kind}) is no longer written in {file}: it was removed or renamed after the graph was built.";
+        }
+
         int context = Math.Clamp(contextLines, 0, SourceMaxContext);
         var allLines = text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
         int startLine = LineOfOffset(text, span.Start);
@@ -92,7 +97,7 @@ public sealed partial class SlnmapQueries
         SymbolNode type, string file, string text, string[] allLines, int startLine, int endLine, CancellationToken cancellationToken)
     {
         var members = (await MembersOfAsync(type.Id, cancellationToken).ConfigureAwait(false))
-            .Where(m => m.Span is not null && string.Equals(m.FilePath, file, StringComparison.Ordinal))
+            .Where(m => m.Span is not null && m.Span != LiveGraphStore.Gone && string.Equals(m.FilePath, file, StringComparison.Ordinal))
             .Select(m => LineOfOffset(text, m.Span!.Value.Start))
             .Distinct()
             .Order()

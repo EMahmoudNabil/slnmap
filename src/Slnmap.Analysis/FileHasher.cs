@@ -1,17 +1,18 @@
 using System.Collections.Concurrent;
-using System.Security.Cryptography;
+using Slnmap.Core.Freshness;
+using Slnmap.Core.Storage;
 
 namespace Slnmap.Analysis;
 
 internal static class FileHasher
 {
     /// <summary>
-    /// SHA-256 (lowercase hex) of each file's bytes on disk. Unreadable files are omitted,
+    /// The hash and the line fingerprints of each file as it is on disk. Unreadable files are omitted,
     /// which also excludes them from analysis for this run.
     /// </summary>
-    public static Dictionary<string, string> HashFiles(IEnumerable<string> paths, CancellationToken cancellationToken)
+    public static IReadOnlyDictionary<string, FileRecord> ReadFiles(IEnumerable<string> paths, CancellationToken cancellationToken)
     {
-        var hashes = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+        var records = new ConcurrentDictionary<string, FileRecord>(StringComparer.Ordinal);
         var options = new ParallelOptions
         {
             MaxDegreeOfParallelism = Environment.ProcessorCount,
@@ -20,17 +21,12 @@ internal static class FileHasher
 
         Parallel.ForEach(paths, options, path =>
         {
-            try
+            if (SourceFile.Read(path) is { } record)
             {
-                using var stream = File.OpenRead(path);
-                hashes[path] = Convert.ToHexStringLower(SHA256.HashData(stream));
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            {
-                // Skip: a file the workspace lists but we cannot read is treated as absent.
+                records[path] = record;
             }
         });
 
-        return new Dictionary<string, string>(hashes, StringComparer.Ordinal);
+        return records;
     }
 }

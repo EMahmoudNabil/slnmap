@@ -67,6 +67,9 @@ analyzeCommand.SetAction(async (parseResult, cancellationToken) =>
     await using var store = new SqliteGraphStore(db);
     string currentVersion = CurrentVersion();
 
+    // Before anything is read: a file written from here on may differ from what this graph describes.
+    var readAt = DateTimeOffset.UtcNow;
+
     // An existing graph enables incremental re-analysis: only changed files and their
     // dependents are re-walked; everything else is carried over. A graph from a different
     // slnmap version is never reused as a baseline — analysis behavior can change release to
@@ -127,27 +130,7 @@ analyzeCommand.SetAction(async (parseResult, cancellationToken) =>
         status.Finish();
     }
 
-    var meta = new Dictionary<string, string>(existingMeta, StringComparer.Ordinal)
-    {
-        [MetaKeys.SolutionPath] = solution,
-        [MetaKeys.LastAnalyzed] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
-        [MetaKeys.ToolVersion] = currentVersion,
-        [MetaKeys.UnresolvedEndpoints] = snapshot.Stats.UnresolvedEndpoints.ToString(CultureInfo.InvariantCulture),
-        [MetaKeys.ConventionalControllers] = snapshot.Stats.ConventionalControllers.ToString(CultureInfo.InvariantCulture),
-        [MetaKeys.RazorPagesNotModeled] = snapshot.Stats.RazorPagesNotModeled.ToString(CultureInfo.InvariantCulture),
-        [MetaKeys.RazorFilesDetected] = snapshot.Stats.RazorFilesDetected.ToString(CultureInfo.InvariantCulture),
-        [MetaKeys.ControllerLikeClassesUnrecognized] = snapshot.Stats.ControllerLikeClassesUnrecognized.ToString(CultureInfo.InvariantCulture),
-        [MetaKeys.RouteConventionsRegistered] = snapshot.Stats.RouteConventionsRegistered.ToString(CultureInfo.InvariantCulture),
-        [MetaKeys.ProjectsNotRestored] = snapshot.Stats.ProjectsNotRestored.ToString(CultureInfo.InvariantCulture),
-        [MetaKeys.ControllersRouteAttributesUnresolved] = snapshot.Stats.ControllersRouteAttributesUnresolved.ToString(CultureInfo.InvariantCulture),
-    };
-    SetRoutePrefixMeta(meta, routePrefix);
-
-    // The commit, branch and dirty state this graph was built from, so a stale graph
-    // can say so. No git, no repository or a failing git records nothing (and drops what an
-    // earlier run recorded) — never a failed analysis.
-    await GraphProvenance.RecordAsync(meta, ProvenanceSide.Backend, new GitCommandReader(), Path.GetDirectoryName(solution) ?? solution, cancellationToken)
-        .ConfigureAwait(false);
+    var meta = await BuildMetaAsync(existingMeta, readAt, solution, snapshot, currentVersion, routePrefix, cancellationToken).ConfigureAwait(false);
     await store.SaveAsync(snapshot.Graph, snapshot.Files, meta, cancellationToken).ConfigureAwait(false);
     stopwatch.Stop();
 
@@ -277,6 +260,7 @@ analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
     // Elapsed covers the whole command — the extraction (often most of it) and the storage — as
     // link's does.
     var stopwatch = Stopwatch.StartNew();
+    var readAt = DateTimeOffset.UtcNow;
     string frontendRoot = Path.GetFullPath(parseResult.GetRequiredValue(frontendRootArgument));
     string db = parseResult.GetRequiredValue(dbOption);
     bool verbose = parseResult.GetValue(verboseOption);
@@ -388,6 +372,7 @@ analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
 
         var metaUpdates = new Dictionary<string, string>(StringComparer.Ordinal)
         {
+            [MetaKeys.FrontendSourcesReadAt] = readAt.ToString("O", CultureInfo.InvariantCulture),
             [MetaKeys.FrontendLastAnalyzed] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
             [MetaKeys.FrontendUnresolvedCallSites] = (artifact.Stats?.UnresolvedCount ?? 0).ToString(CultureInfo.InvariantCulture),
         };
@@ -433,6 +418,14 @@ analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
                 await store.ReplaceEdgesAsync(edgeKind, edgeList, new Dictionary<string, string>(StringComparer.Ordinal), cancellationToken: cancellationToken).ConfigureAwait(false);
             }
         }
+
+        // What each file was, so that an answer can say which ones changed since. One written while the
+        // extractor ran is left out: which of the two texts it read is not known.
+        await store.ReplaceFrontendFilesAsync(
+            [.. newNodes.Select(static n => n.FilePath).OfType<string>().Distinct(StringComparer.Ordinal)
+                .Where(path => File.GetLastWriteTimeUtc(path) <= readAt.UtcDateTime)
+                .AsParallel().Select(Slnmap.Core.Freshness.SourceFile.Read).OfType<FileRecord>()],
+            cancellationToken).ConfigureAwait(false);
 
         stopwatch.Stop();
 
@@ -747,6 +740,11 @@ watchCommand.SetAction(async (parseResult, cancellationToken) =>
         status.WriteLine($"incremental: reusing {previous.Graph.NodeCount} nodes from {store.DatabasePath}");
     }
 
+    IReadOnlyDictionary<string, string> meta = File.Exists(store.DatabasePath)
+        ? await store.GetMetaAsync(cancellationToken).ConfigureAwait(false)
+        : new Dictionary<string, string>(StringComparer.Ordinal);
+    var readAt = DateTimeOffset.UtcNow;
+
     using var resident = new Slnmap.Analysis.ResidentAnalyzer(warnings.Add, new AnalysisOptions(routePrefix));
     var pal = Palette.Out;
     var stopwatch = Stopwatch.StartNew();
@@ -769,7 +767,8 @@ watchCommand.SetAction(async (parseResult, cancellationToken) =>
         status.Finish();
     }
 
-    await store.SaveAsync(snapshot.Graph, snapshot.Files, BuildMeta(solution, snapshot, currentVersion, routePrefix), cancellationToken).ConfigureAwait(false);
+    meta = await BuildMetaAsync(meta, readAt, solution, snapshot, currentVersion, routePrefix, cancellationToken).ConfigureAwait(false);
+    await store.SaveAsync(snapshot.Graph, snapshot.Files, meta, cancellationToken).ConfigureAwait(false);
     stopwatch.Stop();
     if (warnings.HasWarnings)
     {
@@ -846,6 +845,7 @@ watchCommand.SetAction(async (parseResult, cancellationToken) =>
             }
 
             var sw = Stopwatch.StartNew();
+            readAt = DateTimeOffset.UtcNow;
             try
             {
                 bool structural = batch.Any(p => filter.Classify(p) == Slnmap.Cli.WatchVerdict.Structural);
@@ -878,7 +878,12 @@ watchCommand.SetAction(async (parseResult, cancellationToken) =>
                 }
 
                 var saveWatch = Stopwatch.StartNew();
-                await store.SaveAsync(updated.Graph, updated.Files, BuildMeta(solution, updated, currentVersion, routePrefix), cancellationToken).ConfigureAwait(false);
+
+                // Read again: analyze-ts or link can have written its own rows since the last save.
+                meta = await BuildMetaAsync(
+                    await store.GetMetaAsync(cancellationToken).ConfigureAwait(false),
+                    readAt, solution, updated, currentVersion, routePrefix, cancellationToken).ConfigureAwait(false);
+                await store.SaveAsync(updated.Graph, updated.Files, meta, cancellationToken).ConfigureAwait(false);
                 saveWatch.Stop();
                 current = updated;
                 Console.WriteLine(pal.Label($"[{DateTime.Now:HH:mm:ss}] re-analyzed {batch.Count} file(s) in {sw.Elapsed.TotalSeconds.ToString("F2", CultureInfo.InvariantCulture)}s — graph ") + pal.Number(updated.Graph.NodeCount.ToString(CultureInfo.InvariantCulture)) + pal.Label(" nodes / ") + pal.Number(updated.Graph.EdgeCount.ToString(CultureInfo.InvariantCulture)) + pal.Label($" edges, saved in {saveWatch.Elapsed.TotalSeconds.ToString("F2", CultureInfo.InvariantCulture)}s"));
@@ -1481,12 +1486,23 @@ static async Task<AnalysisSnapshot?> LoadPreviousAsync(
     return new AnalysisSnapshot(graph, files, new AnalysisStats(0, 0, 0));
 }
 
-/// <summary>The meta rows every graph save writes — one builder shared by analyze and watch.</summary>
-static IReadOnlyDictionary<string, string> BuildMeta(string solution, AnalysisSnapshot snapshot, string currentVersion, string? routePrefix)
+/// <summary>
+/// The meta rows every graph save writes — one builder shared by analyze and watch. The rows of
+/// <paramref name="existing"/> this producer does not own (the frontend's, the linker's) are carried over.
+/// </summary>
+static async Task<IReadOnlyDictionary<string, string>> BuildMetaAsync(
+    IReadOnlyDictionary<string, string> existing,
+    DateTimeOffset readAt,
+    string solution,
+    AnalysisSnapshot snapshot,
+    string currentVersion,
+    string? routePrefix,
+    CancellationToken cancellationToken)
 {
-    var meta = new Dictionary<string, string>(StringComparer.Ordinal)
+    var meta = new Dictionary<string, string>(existing, StringComparer.Ordinal)
     {
         [MetaKeys.SolutionPath] = solution,
+        [MetaKeys.SourcesReadAt] = readAt.ToString("O", CultureInfo.InvariantCulture),
         [MetaKeys.LastAnalyzed] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
         [MetaKeys.ToolVersion] = currentVersion,
         [MetaKeys.UnresolvedEndpoints] = snapshot.Stats.UnresolvedEndpoints.ToString(CultureInfo.InvariantCulture),
@@ -1499,6 +1515,12 @@ static IReadOnlyDictionary<string, string> BuildMeta(string solution, AnalysisSn
         [MetaKeys.ControllersRouteAttributesUnresolved] = snapshot.Stats.ControllersRouteAttributesUnresolved.ToString(CultureInfo.InvariantCulture),
     };
     SetRoutePrefixMeta(meta, routePrefix);
+
+    // The commit, branch and dirty state this graph was built from, so a stale graph
+    // can say so. No git, no repository or a failing git records nothing (and drops what an
+    // earlier run recorded) — never a failed analysis.
+    await GraphProvenance.RecordAsync(meta, ProvenanceSide.Backend, new GitCommandReader(), Path.GetDirectoryName(solution) ?? solution, cancellationToken)
+        .ConfigureAwait(false);
     return meta;
 }
 

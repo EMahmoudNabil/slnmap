@@ -93,7 +93,8 @@ internal static class SolutionAnalysisEngine
             .Select(static d => d.FilePath)
             .OfType<string>()
             .Distinct(StringComparer.Ordinal);
-        var currentHashes = FileHasher.HashFiles(documentPaths, cancellationToken);
+        var currentFiles = FileHasher.ReadFiles(documentPaths, cancellationToken);
+        var currentHashes = currentFiles.ToDictionary(static f => f.Key, static f => f.Value.ContentHash, StringComparer.Ordinal);
 
         // Restore state is checked on every project every run (cheap: the reference count plus
         // an assets-file read). A project analyzed without its dependencies is disclosed, never
@@ -244,7 +245,7 @@ internal static class SolutionAnalysisEngine
         graph = PruneDanglingEdges(graph);
         graph = PruneOrphanNamespaces(graph);
 
-        var files = currentHashes.Select(static kv => new FileRecord(kv.Key, kv.Value)).ToList();
+        var files = currentFiles.Values.ToList();
 
         // Disclosure counters are derived from the MERGED graph — the re-walked documents' fresh
         // disclosures plus every carried-over file's — never summed over this run's walk alone.

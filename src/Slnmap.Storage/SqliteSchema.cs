@@ -89,6 +89,12 @@ internal static class SqliteSchema
             content_hash TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS file_lines (
+            path         TEXT PRIMARY KEY,
+            content_hash TEXT NOT NULL,
+            lines        BLOB NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS meta (
             key   TEXT PRIMARY KEY,
             value TEXT NOT NULL
