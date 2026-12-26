@@ -8,7 +8,7 @@
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>slnmap</ToolCommandName>
     <PackageId>Slnmap</PackageId>
-    <Version>0.21.0</Version>
+    <Version>0.22.0</Version>
     <RollForward>Major</RollForward>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageIcon>icon.png</PackageIcon>
@@ -16,18 +16,20 @@
     <Copyright>Copyright (c) 2026 the Slnmap authors. All rights reserved.</Copyright>
     <PackageProjectUrl>https://slnmap.dev</PackageProjectUrl>
     <PackageTags>dotnet;roslyn;mcp;ai;code-analysis;claude-code;knowledge-graph</PackageTags>
-    <PackageReleaseNotes>0.21.0 - answers carry the code around each result, and the graph knows more. No graph schema change;
-run slnmap analyze, analyze-ts and link once more to get the new facts.
+    <PackageReleaseNotes>0.22.0 - answers follow the files you are editing. No graph schema change; run slnmap analyze and
+analyze-ts once more to get it.
 
-Added: explain (an endpoint, a feature, an entity or a function by what it does: permissions,
-validator, handler, helpers, tests, and the pages it is used on); the functions, types and values of
-the frontend as symbols; who changes a property, an entity or a DbSet, not only who uses it;
-find_usages with lines of code around each usage; slnmap serve --tools core, six tools instead of
-twenty.
+Added: every answer uses the lines of the files as they are now, names the changed files, and finds a
+call written a minute ago; slnmap update brings the graph up to the edited C# files in seconds, and
+slnmap serve --auto-update does it in the background (off by default). explain says what the database
+refuses for an entity and what a delete does to the ones that point to it (EF Core), which HTTP status
+an exception becomes, what a long method checks, and which code does much the same.
 
-Changed: rows of find_usages and impact_analysis show the line of code; tests are listed apart.
-slnmap serve --full keeps the old form for scripts. analyze-ts needs slnmap-ts 0.6.0 (fetched by npx),
-and takes about a third longer on a large frontend.
+Changed: analyze leaves out the model EF Core writes into every migration, which takes a third less
+memory on a solution with many migrations. explain of a feature shows every check whole, with its condition.
+
+Fixed: "Entities that point to it" lists the real foreign keys, not the names that look like one.
+analyze-ts still uses slnmap-ts 0.6.0.
 
 Source: https://github.com/EMahmoudNabil/slnmap</PackageReleaseNotes>
   </PropertyGroup>

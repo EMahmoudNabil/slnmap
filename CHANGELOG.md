@@ -2,7 +2,11 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
-## Unreleased
+## 0.22.0
+
+Answers follow the files as they are being edited, the graph brings itself up to date, and `explain` knows the rules
+that stand in another file. Uses slnmap-ts 0.6.0 as before. No graph schema change: an existing database keeps working;
+run `slnmap analyze` and `analyze-ts` once to get the new facts.
 
 ### Added
 
