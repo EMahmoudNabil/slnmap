@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 using Slnmap.Core.Graph;
 using Slnmap.Core.Storage;
 
@@ -300,7 +301,8 @@ public sealed partial class SlnmapQueries
         }
 
         var rows = fields.Values
-            .Where(f => onlyIn is null || onlyIn.Contains(f.Name, StringComparison.Ordinal))
+            .Where(f => onlyIn is null || onlyIn.Contains(ShortName(f), StringComparison.Ordinal)
+                || Regex.IsMatch(onlyIn, $@"(?<![.\w]){Regex.Escape(f.Name)}\b", RegexOptions.CultureInvariant))
             .Select(f => (Field: f, Code: source.DeclarationOf(f.FilePath!, f.Span?.Start ?? 0)))
             .Where(static f => f.Code.Contains("const ", StringComparison.Ordinal) || f.Code.Contains("static readonly ", StringComparison.Ordinal))
             .OrderBy(static f => f.Field.Fqn, StringComparer.Ordinal).ToList();

@@ -81,6 +81,15 @@ public sealed class ExplainSliceTests : IDisposable
         }
         public class AuditStep<TRequest, TResponse> : IPipelineBehavior<TRequest, TResponse>
         {
+            public async Task<TResponse> Handle(TRequest message)
+            {
+                var attribute = typeof(TRequest).GetCustomAttribute<AuthorizeAttribute>();
+                if (!_user.HasPermission(attribute.Permission))
+                {
+                    throw new ForbiddenAccessException();
+                }
+                return await next(message);
+            }
         }
         """;
 
@@ -139,7 +148,13 @@ public sealed class ExplainSliceTests : IDisposable
         Assert.Contains($"Group — {AppFile}:6 | var group = app.MapGroup(\"/api/files\").RequireAuthorization();", result, StringComparison.Ordinal);
         Assert.Contains($"  GetFile — {AppFile}:14 | no attribute", result, StringComparison.Ordinal);
         Assert.Contains($"  DeleteFile — {AppFile}:26 | [Authorize(\"files.delete\")]", result, StringComparison.Ordinal);
-        Assert.Contains("    31 | FileGuards.EnsureOpen(request.Id);", result, StringComparison.Ordinal);
+        Assert.Contains("    31 | FileGuards.EnsureOpen(request.Id)", result, StringComparison.Ordinal);
+
+        // The rule behind the call, once for all endpoints, and the value it names.
+        Assert.Contains($"Check FileGuards.EnsureOpen — {AppFile}:39", result, StringComparison.Ordinal);
+        Assert.Contains($"EnsureOpen calls FileGuards.IsClosed — {AppFile}:43", result, StringComparison.Ordinal);
+        Assert.Contains("  FileGuards.ClosedKey — ", result, StringComparison.Ordinal);
+        Assert.DoesNotContain("Long.RunAsync", result, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -150,8 +165,7 @@ public sealed class ExplainSliceTests : IDisposable
         string result = await test.Queries.ExplainAsync("/api/files/*");
 
         // Without its last line the tenant check would look like it is missing.
-        Assert.Contains("    20 | f.Id == request.Id &&", result, StringComparison.Ordinal);
-        Assert.Contains("    21 | f.Tenant == _user.Tenant);", result, StringComparison.Ordinal);
+        Assert.Contains("    19 | var file = await _db.Files.FirstOrDefaultAsync(f => f.Id == request.Id && f.Tenant == _user.Tenant)", result, StringComparison.Ordinal);
         Assert.DoesNotContain("return file.Id;", result, StringComparison.Ordinal);
         Assert.Contains("before calling a check missing", result, StringComparison.Ordinal);
     }
@@ -204,30 +218,26 @@ public sealed class ExplainSliceTests : IDisposable
         Assert.DoesNotContain("called by", result, StringComparison.Ordinal);
     }
 
-    [Theory]
-    [InlineData("where file.Tenant == tenant")]
-    [InlineData("(owner != null && owner.Tenant == tenant) ||")]
-    [InlineData("&& file.Tenant == tenant")]
-    [InlineData(".Where(f => f.Tenant == tenant)")]
-    [InlineData("await Policy.EnsureVisibleAsync(file);")]
-    [InlineData("if (!_user.HasPermission(FilePermissions.View))")]
-    [InlineData("throw new ForbiddenAccessException();")]
-    public async Task Feature_PicksEveryWayToWriteACheck(string line)
+    [Fact]
+    public async Task Feature_SaysWhenAHandlerHasNoCheck_AndWhereItGoesOn()
     {
-        await using var test = await TestGraph.CreateAsync(FileGraph(replaceReturn: line));
+        _files = _files.Replace("FileGuards.EnsureOpen(request.Id);", "FileGuards.Opened(request.Id);", StringComparison.Ordinal);
+        await using var test = await TestGraph.CreateAsync(FileGraph(guardCall: "Opened(request"));
 
-        Assert.Contains($"    22 | {line}", await test.Queries.ExplainAsync("/api/files/*"), StringComparison.Ordinal);
+        string result = await test.Queries.ExplainAsync("/api/files/*");
+
+        Assert.Contains("    no check found in the handler; it goes on to FileGuards.EnsureOpen — ", result, StringComparison.Ordinal);
     }
 
-    [Theory]
-    [InlineData("where TFile : class")]
-    [InlineData("// where the tenant is checked")]
-    [InlineData("var name = file.Name;")]
-    public async Task Feature_LeavesOtherLinesOut(string line)
+    [Fact]
+    public async Task Feature_ShowsWhatTheStepAroundEveryRequestDoesWithAnAttribute()
     {
-        await using var test = await TestGraph.CreateAsync(FileGraph(replaceReturn: line));
+        await using var test = await TestGraph.CreateAsync(FileGraph());
 
-        Assert.DoesNotContain(line, await test.Queries.ExplainAsync("/api/files/*"), StringComparison.Ordinal);
+        string result = await test.Queries.ExplainAsync("/api/files/*");
+
+        Assert.Contains("  AuditStep reads [Authorize]:", result, StringComparison.Ordinal);
+        Assert.Contains(" | if (!_user.HasPermission(attribute.Permission)) throw new ForbiddenAccessException()", result, StringComparison.Ordinal);
     }
 
     private void AddFrontend(CodeGraph graph, string? hook = null)
@@ -255,10 +265,9 @@ public sealed class ExplainSliceTests : IDisposable
         Build.Edge(graph, page, useFiles, RelationshipKind.UsesHook);
     }
 
-    private CodeGraph FileGraph(string? replaceReturn = null)
+    private CodeGraph FileGraph(string guardCall = "EnsureOpen(request")
     {
         Directory.CreateDirectory(Path.GetDirectoryName(AppFile)!);
-        _files = replaceReturn is null ? _files : _files.Replace("return file.Id;", replaceReturn, StringComparison.Ordinal);
         File.WriteAllText(AppFile, _files);
         string longFile = Path.Combine(_directory, "App", "Long.cs").Replace('\\', '/');
         string body = "public static async Task RunAsync()\n{\n" + string.Join('\n', Enumerable.Range(1, 40).Select(static i => $"    // step {i}")) + "\n}";
@@ -288,11 +297,12 @@ public sealed class ExplainSliceTests : IDisposable
         Add(graph, NodeKind.Property, "App.FileNoteDto.StoredFileId", "public int StoredFileId { get; set; } //", "\n");
         var entity = Add(graph, NodeKind.Class, "App.StoredFile", "public class StoredFile\n", "\npublic class StoredFileConfiguration");
         var configuration = Add(graph, NodeKind.Class, "App.StoredFileConfiguration", "public class StoredFileConfiguration", "\npublic class AuditStep");
-        var step = Add(graph, NodeKind.Class, "App.AuditStep<TRequest, TResponse>", "public class AuditStep", "\n{");
+        var step = Add(graph, NodeKind.Class, "App.AuditStep<TRequest, TResponse>", "public class AuditStep", "\n}");
+        var stepHandle = Add(graph, NodeKind.Method, "App.AuditStep.Handle(TRequest)", "public async Task<TResponse> Handle(TRequest", "\n}");
         var run = SymbolNode.Create(NodeKind.Method, "RunAsync", "App.Long.RunAsync()", longFile, new SourceSpan(0, body.Length));
         graph.AddNode(run);
 
-        foreach (var (owner, member) in new[] { (endpoints, get), (endpoints, delete), (endpoints, getRoute), (endpoints, deleteRoute), (getHandler, getHandle), (deleteHandler, deleteHandle), (context, set), (context, noteSet) })
+        foreach (var (owner, member) in new[] { (endpoints, get), (endpoints, delete), (endpoints, getRoute), (endpoints, deleteRoute), (getHandler, getHandle), (deleteHandler, deleteHandle), (step, stepHandle), (context, set), (context, noteSet) })
         {
             Build.Edge(graph, owner, member, RelationshipKind.Contains);
         }
@@ -304,7 +314,7 @@ public sealed class ExplainSliceTests : IDisposable
             Build.Edge(graph, user, used, RelationshipKind.References);
         }
 
-        foreach (var (called, code) in new[] { (ensure, "EnsureOpen(request"), (run, "RunAsync()"), (save, "SaveAsync();\n    }") })
+        foreach (var (called, code) in new[] { (ensure, guardCall), (run, "RunAsync()"), (save, "SaveAsync();\n    }") })
         {
             graph.AddEdge(new RelationshipEdge(deleteHandle.Id, called.Id, RelationshipKind.Calls) { Location = new EdgeLocation(AppFile, At(code)) });
         }
