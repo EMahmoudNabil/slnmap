@@ -170,6 +170,7 @@ internal static class SolutionAnalysisEngine
         }
 
         var graph = plan.BaselineGraph;
+        var projectOfFile = ProjectOfFile(projectNodes);
         foreach (var projectNode in projectNodes)
         {
             graph.AddNode(projectNode);
@@ -184,7 +185,7 @@ internal static class SolutionAnalysisEngine
 
             foreach (var node in result.Nodes)
             {
-                graph.AddNode(node);
+                AddNode(graph, node, projectOfFile);
             }
 
             foreach (var edge in result.Edges)
@@ -260,6 +261,56 @@ internal static class SolutionAnalysisEngine
             ProjectsNotRestored: CountDisclosures(graph, DisclosureKinds.ProjectNotRestored, distinctDetail: true),
             ControllersRouteAttributesUnresolved: CountDisclosures(graph, DisclosureKinds.RouteAttributesUnresolved, distinctDetail: true));
         return new AnalysisSnapshot(graph, files, stats);
+    }
+
+    /// <summary>
+    /// Adds a node, or notes that two projects each declare it. Source generators write the same types
+    /// into every project they run in; those share an FQN, hence a node, and its file can name only one
+    /// of them. Which one is settled by path, not by which document finished first, so two runs over
+    /// the same code store the same graph; the disclosure tells the project-level tools to leave it out.
+    /// </summary>
+    private static void AddNode(CodeGraph graph, SymbolNode node, Func<string, string?> projectOfFile)
+    {
+        if (graph.AddNode(node)
+            || node.FilePath is not { } file
+            || !graph.TryGetNode(node.Id, out var existing)
+            || existing.FilePath is not { } existingFile
+            || string.Equals(file, existingFile, StringComparison.Ordinal)
+            || string.Equals(projectOfFile(file), projectOfFile(existingFile), StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        bool earlier = string.CompareOrdinal(file, existingFile) < 0;
+        if (earlier)
+        {
+            graph.ReplaceNode(node);
+        }
+
+        // Owned by the losing file: it is that second declaration which makes the node shared.
+        graph.AddDisclosure(new Disclosure(
+            DisclosureKinds.DeclaredInSeveralProjects, node.Id, earlier ? existingFile : file, SpanStart: 0));
+    }
+
+    /// <summary>The project whose directory a file is in (the deepest one), memoized.</summary>
+    private static Func<string, string?> ProjectOfFile(IEnumerable<SymbolNode> projectNodes)
+    {
+        var directories = projectNodes
+            .Where(static p => p.FilePath is not null)
+            .Select(static p => (Directory: Path.GetDirectoryName(p.FilePath!) + Path.DirectorySeparatorChar, p.Fqn))
+            .OrderByDescending(static p => p.Directory.Length)
+            .ToList();
+        var cache = new Dictionary<string, string?>(StringComparer.Ordinal);
+        return file =>
+        {
+            if (!cache.TryGetValue(file, out string? project))
+            {
+                project = directories.FirstOrDefault(p => file.StartsWith(p.Directory, StringComparison.OrdinalIgnoreCase)).Fqn;
+                cache.Add(file, project);
+            }
+
+            return project;
+        };
     }
 
     private static List<Disclosure> DiagnoseRestore(IReadOnlyList<Project> projects)

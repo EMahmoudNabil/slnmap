@@ -128,7 +128,7 @@ public sealed class GetAttributeUsagesTests : IDisposable
         Assert.Contains("Provide an attribute", missing, StringComparison.Ordinal);
 
         string capped = await queries.GetAttributeUsagesAsync("Frobnicate");
-        Assert.Contains("50+ usage(s) of [Frobnicate] (unresolved:Frobnicate) (showing first 50 of 120)", capped, StringComparison.Ordinal);
+        Assert.Contains("120 usage(s) of [Frobnicate] (unresolved:Frobnicate) (showing 1-50 of 120)", capped, StringComparison.Ordinal);
         Assert.Contains("did not resolve at analyze time", capped, StringComparison.Ordinal);
         Assert.True(capped.Length <= 12_000, $"output exceeded budget: {capped.Length} chars");
 

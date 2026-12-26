@@ -1,5 +1,5 @@
 import ts from 'typescript';
-import { isConstRootedOrNotApplicable, unwrap } from './resolve.js';
+import { constInitializer, isConstRootedOrNotApplicable, resolveAlias, returnedExpression, unwrap } from './resolve.js';
 
 /**
  * The verb-shaped method names the detection set recognizes, mapped to the verb they report.
@@ -26,25 +26,6 @@ export const HTTP_VERB_METHODS = new Map([
  * spellings a call site uses, because `getAliasedSymbol` follows re-export/rename chains back to
  * the one real declaration.
  */
-
-/** Follows a symbol through any number of alias hops (imports, re-exports, barrel renames) to
- * its original declaring symbol. */
-function resolveAlias(symbol: ts.Symbol, checker: ts.TypeChecker): ts.Symbol {
-  let current = symbol;
-  for (let hops = 0; hops < 32 && (current.flags & ts.SymbolFlags.Alias) !== 0; hops++) {
-    let next: ts.Symbol;
-    try {
-      next = checker.getAliasedSymbol(current);
-    } catch {
-      break; // unresolved external (e.g. an untyped module) — stop where we are
-    }
-    if (next === current) {
-      break;
-    }
-    current = next;
-  }
-  return current;
-}
 
 /** True for `<expr>.create(...)` where `<expr>` is bound to the default/namespace import of the
  * `axios` module specifier — checked via the import declaration's module-specifier text, which
@@ -95,7 +76,8 @@ export function importedModuleSpecifierText(symbol: ts.Symbol): string | undefin
 
 /**
  * Whether `expr` (an HTTP-verb-method-call receiver, e.g. the `apiClient` in `apiClient.get(...)`)
- * resolves — through however many barrel/rename hops — back to an `axios.create(...)` instance.
+ * resolves — through however many barrel/rename hops — back to an `axios.create(...)` instance, or is
+ * the default / namespace import of `axios` itself (v0.5.0: every verb on it sends a request).
  * On-demand, not a pre-built registry: resolves the ORIGINAL declaration behind the alias chain
  * and inspects it directly, so a barrel's default->named rename (investigation §Q3.1) and a
  * direct `export default axios.create(...)` both resolve without separate handling.
@@ -104,6 +86,9 @@ export function isKnownHttpClient(expr: ts.Expression, checker: ts.TypeChecker):
   const symbol = checker.getSymbolAtLocation(expr);
   if (!symbol) {
     return false;
+  }
+  if (isAxiosImport(symbol)) {
+    return true;
   }
   const resolved = resolveAlias(symbol, checker);
   const decl = resolved.valueDeclaration ?? resolved.declarations?.[0];
@@ -117,6 +102,77 @@ export function isKnownHttpClient(expr: ts.Expression, checker: ts.TypeChecker):
     return isAxiosCreateCall(decl.expression, checker);
   }
   return false;
+}
+
+/** `import axios from 'axios'`, `import * as axios`, `import { default as axios }`; not `{ isAxiosError }`. */
+function isAxiosImport(symbol: ts.Symbol): boolean {
+  return (
+    importedModuleSpecifierText(symbol) === 'axios' &&
+    (symbol.declarations ?? []).some((d) => !ts.isImportSpecifier(d) || (d.propertyName ?? d.name).text === 'default')
+  );
+}
+
+/** The parts of a call that sends a request. `options` holds the verb when `verb` is not fixed. */
+export interface HttpRequest {
+  verb?: string;
+  url?: ts.Expression;
+  options?: ts.Expression;
+}
+
+/**
+ * Reads a call as a request: `client.get(url)`, `fetch(url, options)`, and since v0.5.0 the general axios
+ * forms `client.request({ method, url })`, `client({ method, url })` and `client(url, config)`, which were
+ * not counted at all before. `undefined` for any other call.
+ */
+export function httpRequestOf(node: ts.CallExpression, checker: ts.TypeChecker): HttpRequest | undefined {
+  const callee = node.expression;
+  const [first, second] = node.arguments;
+  if (ts.isPropertyAccessExpression(callee)) {
+    const verb = HTTP_VERB_METHODS.get(callee.name.text);
+    if (verb) {
+      return isKnownHttpClient(callee.expression, checker) ? { verb, url: first } : undefined;
+    }
+    return callee.name.text === 'request' && isKnownHttpClient(callee.expression, checker) ? fromConfig(first, checker) : undefined;
+  }
+  if (!ts.isIdentifier(callee)) {
+    return undefined;
+  }
+  if (callee.text === 'fetch') {
+    return isAmbientGlobalFetch(callee, checker) ? { url: first, options: second } : undefined;
+  }
+  if (!isKnownHttpClient(callee, checker)) {
+    return undefined;
+  }
+  const isText = first !== undefined && (checker.getTypeAtLocation(first).flags & ts.TypeFlags.StringLike) !== 0;
+  return isText ? { url: first, options: second } : fromConfig(first, checker);
+}
+
+/** `{ method, url, ...config }`. The `url` is only read when nothing spread after it may replace it. */
+function fromConfig(config: ts.Expression | undefined, checker: ts.TypeChecker): HttpRequest {
+  const e = config && unwrap(config);
+  const object = e && ts.isIdentifier(e) ? constInitializer(e, checker) : e;
+  if (!object || !ts.isObjectLiteralExpression(object)) {
+    return { options: config };
+  }
+  for (const property of [...object.properties].reverse()) {
+    if (ts.isSpreadAssignment(property)) {
+      if (mayHold(property.expression, 'url', checker)) {
+        return { options: object };
+      }
+    } else if (property.name && ts.isIdentifier(property.name) && property.name.text === 'url') {
+      const url = ts.isPropertyAssignment(property) ? property.initializer : ts.isShorthandPropertyAssignment(property) ? property.name : undefined;
+      return { url, options: object };
+    }
+  }
+  return { options: object };
+}
+
+/** Whether an expression's type has a member, or could: `{ ...authHeaders() }` can't set a `method`. */
+export function mayHold(expr: ts.Expression, member: string, checker: ts.TypeChecker): boolean {
+  const type = checker.getTypeAtLocation(expr);
+  return (type.isUnion() ? type.types : [type]).some(
+    (part) => (part.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 || part.getProperty(member) !== undefined,
+  );
 }
 
 /**
@@ -254,28 +310,6 @@ function wrapperFunctionFromDeclaration(decl: ts.Declaration | undefined, checke
 }
 
 /**
- * The wrapper function's single, clean forwarding expression — an arrow's concise body, or a
- * block with EXACTLY one `return <expr>;` statement. Anything else (multiple statements, an
- * `if`/`else`, a reassignment before the call, no return at all) means the wrapper doesn't
- * cleanly forward and `undefined` is returned — the caller falls back to today's disclosed
- * `unrecognized-callee`, never a guess.
- */
-function wrapperReturnExpression(fn: WrapperFunctionLike): ts.Expression | undefined {
-  const body = fn.body;
-  if (!body) {
-    return undefined;
-  }
-  if (!ts.isBlock(body)) {
-    return body; // arrow concise body: `url => expr`
-  }
-  if (body.statements.length !== 1) {
-    return undefined;
-  }
-  const statement = body.statements[0]!;
-  return ts.isReturnStatement(statement) && statement.expression ? statement.expression : undefined;
-}
-
-/**
  * Walks down a FLUENT CHAIN (`superagent.get(url).use(tokenPlugin).then(responseBody)`) looking
  * for the one link that is itself a recognized low-level HTTP-client call — descending only
  * through each link's own receiver (never into unrelated argument expressions, which would risk
@@ -340,13 +374,13 @@ function referencesSymbol(expr: ts.Node, paramSymbol: ts.Symbol, checker: ts.Typ
  *   1. the receiver (`callee.expression`) is const-rooted;
  *   2. it resolves to a wrapper function of one of the four recognized shapes;
  *   3. the wrapper's first parameter is a plain identifier (no destructuring, no rest/spread);
- *   4. the wrapper's body is a single, clean forwarding expression (see `wrapperReturnExpression`);
+ *   4. the wrapper's body is a single, clean forwarding expression (see `returnedExpression`);
  *   5. that expression's fluent chain contains a recognized low-level HTTP-client call
  *      (`fetch`, `axios.*`/an `axios.create()` instance, or `superagent.<verb>`);
  *   6. that inner call's URL argument actually references the wrapper's own first parameter.
  *
  * Only one level of indirection is supported (a wrapper calling a wrapper calling a wrapper is a
- * known, out-of-scope limitation) — `wrapperReturnExpression` and `findChainedRecognizedCall`
+ * known, out-of-scope limitation) — `returnedExpression` and `findChainedRecognizedCall`
  * only look inside the ONE function this call's receiver resolves to.
  */
 export function resolveHttpWrapper(callee: ts.PropertyAccessExpression, checker: ts.TypeChecker): WrapperForward | undefined {
@@ -372,7 +406,7 @@ export function resolveHttpWrapper(callee: ts.PropertyAccessExpression, checker:
     return undefined;
   }
 
-  const bodyExpr = wrapperReturnExpression(fn);
+  const bodyExpr = returnedExpression(fn);
   if (!bodyExpr) {
     return undefined;
   }

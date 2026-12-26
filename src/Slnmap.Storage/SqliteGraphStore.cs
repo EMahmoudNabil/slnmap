@@ -382,17 +382,24 @@ public sealed partial class SqliteGraphStore : IGraphStore
         return graph;
     }
 
-    public async Task<IReadOnlyList<SymbolNode>> GetNodesByFqnAsync(string fqn, CancellationToken cancellationToken = default)
+    public Task<IReadOnlyList<SymbolNode>> GetNodesByFqnAsync(string fqn, CancellationToken cancellationToken = default) =>
+        GetNodesByColumnAsync("fqn", fqn, cancellationToken);
+
+    public Task<IReadOnlyList<SymbolNode>> GetNodesByNameAsync(string name, CancellationToken cancellationToken = default) =>
+        GetNodesByColumnAsync("name", name, cancellationToken);
+
+    /// <param name="column">A column name written in this class, never user input.</param>
+    private async Task<IReadOnlyList<SymbolNode>> GetNodesByColumnAsync(string column, string value, CancellationToken cancellationToken)
     {
-        ArgumentException.ThrowIfNullOrEmpty(fqn);
+        ArgumentException.ThrowIfNullOrEmpty(value);
 
         await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
         bool hasV2Columns = await HasColumnAsync(connection, "nodes", "member_flags", cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
         command.CommandText = hasV2Columns
-            ? "SELECT id, kind, name, fqn, file, span_start, span_end, accessibility, member_flags FROM nodes WHERE fqn = $fqn;"
-            : "SELECT id, kind, name, fqn, file, span_start, span_end FROM nodes WHERE fqn = $fqn;";
-        command.Parameters.AddWithValue("$fqn", fqn);
+            ? $"SELECT id, kind, name, fqn, file, span_start, span_end, accessibility, member_flags FROM nodes WHERE {column} = $value;"
+            : $"SELECT id, kind, name, fqn, file, span_start, span_end FROM nodes WHERE {column} = $value;";
+        command.Parameters.AddWithValue("$value", value);
 
         var results = new List<SymbolNode>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -498,6 +505,79 @@ public sealed partial class SqliteGraphStore : IGraphStore
         return results;
     }
 
+    /// <summary>
+    /// Counts in SQL instead of loading the graph: each node's container goes into a temporary
+    /// table (on this connection only, never in the file) and the edges are joined to it twice.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<(string From, string To), int>> CountEdgesBetweenAsync(
+        Func<SymbolNode, string?> containerOf,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(containerOf);
+
+        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await ExecuteAsync(
+            connection,
+            "PRAGMA temp_store = MEMORY; CREATE TEMP TABLE node_container (id TEXT PRIMARY KEY, container INTEGER NOT NULL) WITHOUT ROWID;",
+            cancellationToken).ConfigureAwait(false);
+
+        var names = new List<string>();
+        var indexes = new Dictionary<string, int>(StringComparer.Ordinal);
+        await using (var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false))
+        {
+            await using var read = connection.CreateCommand();
+            read.Transaction = transaction;
+            read.CommandText = "SELECT id, kind, name, fqn, file, span_start, span_end FROM nodes;";
+            await using var insert = connection.CreateCommand();
+            insert.Transaction = transaction;
+            insert.CommandText = "INSERT INTO node_container (id, container) VALUES ($id, $container);";
+            var id = insert.Parameters.Add("$id", SqliteType.Text);
+            var container = insert.Parameters.Add("$container", SqliteType.Integer);
+            await using var nodes = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await nodes.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                var node = ReadNode(nodes);
+                if (containerOf(node) is not { } name)
+                {
+                    continue;
+                }
+
+                if (!indexes.TryGetValue(name, out int index))
+                {
+                    index = names.Count;
+                    names.Add(name);
+                    indexes.Add(name, index);
+                }
+
+                id.Value = node.Id;
+                container.Value = index;
+                await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await nodes.CloseAsync().ConfigureAwait(false);
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT s.container, t.container, COUNT(*)
+            FROM edges e
+            JOIN node_container s ON s.id = e.source_id
+            JOIN node_container t ON t.id = e.target_id
+            WHERE e.kind <> $contains AND s.container <> t.container
+            GROUP BY s.container, t.container;
+            """;
+        command.Parameters.AddWithValue("$contains", nameof(RelationshipKind.Contains));
+        var counts = new Dictionary<(string From, string To), int>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            counts[(names[reader.GetInt32(0)], names[reader.GetInt32(1)])] = reader.GetInt32(2);
+        }
+
+        return counts;
+    }
+
     public async Task<int> CountNodesAsync(string pattern, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(pattern);
@@ -516,12 +596,31 @@ public sealed partial class SqliteGraphStore : IGraphStore
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(nodeId);
+        return await ReadEdgesAsync([nodeId], direction, kind, cancellationToken).ConfigureAwait(false);
+    }
 
+    public async Task<IReadOnlyList<RelationshipEdge>> GetEdgesAsync(
+        IReadOnlyCollection<string> nodeIds,
+        EdgeDirection direction,
+        RelationshipKind kind,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(nodeIds);
+        return nodeIds.Count == 0 ? [] : await ReadEdgesAsync(nodeIds, direction, kind, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<IReadOnlyList<RelationshipEdge>> ReadEdgesAsync(
+        IReadOnlyCollection<string> nodeIds,
+        EdgeDirection direction,
+        RelationshipKind? kind,
+        CancellationToken cancellationToken)
+    {
+        string ids = string.Join(",", nodeIds.Select(static (_, i) => $"$id{i}"));
         string predicate = direction switch
         {
-            EdgeDirection.Outgoing => "e.source_id = $id",
-            EdgeDirection.Incoming => "e.target_id = $id",
-            EdgeDirection.Both => "e.source_id = $id OR e.target_id = $id",
+            EdgeDirection.Outgoing => $"e.source_id IN ({ids})",
+            EdgeDirection.Incoming => $"e.target_id IN ({ids})",
+            EdgeDirection.Both => $"e.source_id IN ({ids}) OR e.target_id IN ({ids})",
             _ => throw new ArgumentOutOfRangeException(nameof(direction)),
         };
 
@@ -541,7 +640,12 @@ public sealed partial class SqliteGraphStore : IGraphStore
             : "e.source_id, e.target_id, e.kind";
         command.CommandText = $"SELECT {columns} FROM edges e WHERE ({predicate})"
             + (kind is null ? ";" : " AND e.kind = $kind;");
-        command.Parameters.AddWithValue("$id", nodeId);
+        int next = 0;
+        foreach (string id in nodeIds)
+        {
+            command.Parameters.AddWithValue($"$id{next++}", id);
+        }
+
         if (kind is { } k)
         {
             command.Parameters.AddWithValue("$kind", k.ToString());
@@ -1185,6 +1289,29 @@ public sealed partial class SqliteGraphStore : IGraphStore
             cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<IReadOnlyList<ExternalBase>> GetExternalBasesAsync(IReadOnlyCollection<string> typeIds, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(typeIds);
+        if (typeIds.Count == 0)
+        {
+            return [];
+        }
+
+        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        return await ReadExternalBasesAsync(
+            connection,
+            _ => $"b.type_id IN ({string.Join(",", typeIds.Select(static (_, i) => $"$type{i}"))})",
+            parameters =>
+            {
+                int next = 0;
+                foreach (string id in typeIds)
+                {
+                    parameters.AddWithValue($"$type{next++}", id);
+                }
+            },
+            cancellationToken).ConfigureAwait(false);
+    }
+
     public async Task<IReadOnlyList<ExternalBase>> FindExternalBaseUsesAsync(string fqn, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(fqn);
@@ -1273,10 +1400,17 @@ public sealed partial class SqliteGraphStore : IGraphStore
             WHERE t.namespace = $prefix COLLATE NOCASE
                OR t.namespace LIKE $like ESCAPE '\'
                OR t.assembly = $prefix COLLATE NOCASE
+               OR t.fqn = $prefix COLLATE NOCASE
+               OR t.fqn LIKE $like ESCAPE '\'
+               OR t.fqn LIKE $generic ESCAPE '\'
+               OR t.fqn LIKE $overloads ESCAPE '\'
             ORDER BY c.file, c.span_start;
             """;
+        string escaped = prefix.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("%", "\\%", StringComparison.Ordinal).Replace("_", "\\_", StringComparison.Ordinal);
         command.Parameters.AddWithValue("$prefix", prefix);
-        command.Parameters.AddWithValue("$like", prefix.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("%", "\\%", StringComparison.Ordinal).Replace("_", "\\_", StringComparison.Ordinal) + ".%");
+        command.Parameters.AddWithValue("$like", escaped + ".%");
+        command.Parameters.AddWithValue("$generic", escaped + "<%");
+        command.Parameters.AddWithValue("$overloads", escaped + "(%");
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {

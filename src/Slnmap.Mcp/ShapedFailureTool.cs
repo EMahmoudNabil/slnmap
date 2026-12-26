@@ -17,6 +17,7 @@ internal sealed class ShapedFailureTool : DelegatingMcpServerTool
 {
     private readonly IGraphStore? _store;
     private readonly GitHeadCache? _heads;
+    private readonly bool _fullOutput;
 
     /// <param name="store">
     /// The graph store, used to prefix every successful answer with the not-restored warning when
@@ -26,11 +27,13 @@ internal sealed class ShapedFailureTool : DelegatingMcpServerTool
     /// The server-wide HEAD cache behind the stale-graph warning, prefixed when the
     /// repository's HEAD has moved off the commit the graph was built from. Null skips that note.
     /// </param>
-    public ShapedFailureTool(McpServerTool innerTool, IGraphStore? store = null, GitHeadCache? heads = null)
+    /// <param name="fullOutput">Leaves names and paths in full instead of shortening them (<see cref="AnswerCompactor"/>).</param>
+    public ShapedFailureTool(McpServerTool innerTool, IGraphStore? store = null, GitHeadCache? heads = null, bool fullOutput = false)
         : base(innerTool)
     {
         _store = store;
         _heads = heads;
+        _fullOutput = fullOutput;
     }
 
     public override async ValueTask<CallToolResult> InvokeAsync(
@@ -45,6 +48,7 @@ internal sealed class ShapedFailureTool : DelegatingMcpServerTool
         try
         {
             var result = await base.InvokeAsync(request, cancellationToken).ConfigureAwait(false);
+            await CompactAsync(result, cancellationToken).ConfigureAwait(false);
             return await WithNotesAsync(result, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -61,6 +65,25 @@ internal sealed class ShapedFailureTool : DelegatingMcpServerTool
                 $"'{ProtocolTool.Name}' failed unexpectedly while executing. The call was well-formed — retry once; "
                 + "if it persists, the graph database may be missing or corrupt: re-run 'slnmap analyze' and try again."));
         }
+    }
+
+    private async Task CompactAsync(CallToolResult result, CancellationToken cancellationToken)
+    {
+        if (_fullOutput
+            || _store is null
+            || result.IsError == true
+            || result.Content is not [TextContentBlock first, ..]
+            || ToolFailure.IsFailurePayload(first.Text))
+        {
+            return;
+        }
+
+        var meta = await _store.GetMetaAsync(cancellationToken).ConfigureAwait(false);
+        first.Text = AnswerCompactor.Compact(
+            first.Text,
+            ProtocolTool.Name,
+            meta.GetValueOrDefault(MetaKeys.SolutionPath),
+            meta.GetValueOrDefault(MetaKeys.FrontendGitRepoRoot));
     }
 
     /// <summary>

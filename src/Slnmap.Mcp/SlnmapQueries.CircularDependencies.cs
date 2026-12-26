@@ -30,17 +30,28 @@ public sealed partial class SlnmapQueries
             return "scope must be 'project' or 'namespace'.";
         }
 
-        var graph = await _store.LoadGraphAsync(cancellationToken).ConfigureAwait(false);
-        int containerCount = level == "project"
-            ? graph.Nodes.Count(n => n.Kind == NodeKind.Project)
-            : graph.Nodes.Count(n => n.Kind == NodeKind.Namespace);
-        var ranked = FindCycles(graph, level);
+        var containers = await _store.GetNodesByKindAsync(level == "project" ? NodeKind.Project : NodeKind.Namespace, cancellationToken).ConfigureAwait(false);
+        int containerCount = containers.Count;
+        IReadOnlyDictionary<(string From, string To), int> weights;
+        int leftOut = 0;
+        if (level == "project")
+        {
+            (weights, leftOut) = await CountProjectDependenciesAsync(cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            var namespaceOf = NamespaceOf(containers);
+            weights = await _store.CountEdgesBetweenAsync(n => namespaceOf(n.Fqn), cancellationToken).ConfigureAwait(false);
+        }
+
+        var ranked = FindCycles(weights);
+        string note = leftOut > 0 ? Environment.NewLine + LeftOutNote(leftOut) : string.Empty;
 
         var builder = new StringBuilder();
         if (ranked.Count == 0)
         {
             builder.AppendLine($"0 {level}-level dependency cycle(s) found ({containerCount} {level}(s), derived from cross-{level} references).");
-            return builder.ToString().TrimEnd();
+            return builder.ToString().TrimEnd() + note;
         }
 
         builder.AppendLine($"{ranked.Count} {level}-level dependency cycle(s) found (scope={level}), worst first:");
@@ -54,7 +65,7 @@ public sealed partial class SlnmapQueries
             builder.AppendLine($"  {CycleCap}+ cycles, showing first {CycleCap}.");
         }
 
-        return builder.ToString().TrimEnd();
+        return builder.ToString().TrimEnd() + note;
     }
 
     /// <summary>
@@ -64,40 +75,45 @@ public sealed partial class SlnmapQueries
     /// </summary>
     public static IReadOnlyList<DependencyCycle> FindCycles(CodeGraph graph, string level)
     {
-        // Map each node to its container (project or namespace); build a weighted directed graph of
-        // cross-container edges. Both derivations reuse the file-path / fqn-prefix attribution the
-        // other tools use — container edges are not stored, so this is computed, and the output says so.
-        Func<string, string?> containerOf = level == "project"
-            ? BuildProjectContainerMap(graph)
-            : BuildNamespaceContainerMap(graph);
-
-        var weights = new Dictionary<(string From, string To), int>();
-        var adjacency = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
-
-        foreach (var edge in graph.Edges)
+        // Both derivations reuse the file-path / fqn-prefix attribution the other tools use:
+        // container edges are not stored, so this is computed, and the output says so.
+        Func<SymbolNode, string?> containerOf;
+        if (level == "project")
         {
-            if (edge.Kind == RelationshipKind.Contains)
-            {
-                continue;
-            }
-
-            string? from = containerOf(edge.SourceId);
-            string? to = containerOf(edge.TargetId);
-            if (from is null || to is null || string.Equals(from, to, StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            weights[(from, to)] = weights.GetValueOrDefault((from, to)) + 1;
-            if (!adjacency.TryGetValue(from, out var set))
-            {
-                set = new HashSet<string>(StringComparer.Ordinal);
-                adjacency[from] = set;
-            }
-
-            set.Add(to);
+            var attributor = ProjectAttributor.From(graph.Nodes.Where(n => n.Kind == NodeKind.Project));
+            var shared = graph.Disclosures
+                .Where(static d => d.Kind == DisclosureKinds.DeclaredInSeveralProjects)
+                .Select(static d => d.Detail)
+                .ToHashSet(StringComparer.Ordinal);
+            containerOf = n => shared.Contains(n.Id) ? null : attributor.ProjectOf(n.FilePath);
+        }
+        else
+        {
+            var namespaceOf = NamespaceOf(graph.Nodes.Where(n => n.Kind == NodeKind.Namespace));
+            containerOf = n => namespaceOf(n.Fqn);
         }
 
+        var containers = graph.Nodes.ToDictionary(static n => n.Id, containerOf, StringComparer.Ordinal);
+        var weights = new Dictionary<(string From, string To), int>();
+        foreach (var edge in graph.Edges.Where(static e => e.Kind != RelationshipKind.Contains))
+        {
+            if (containers.GetValueOrDefault(edge.SourceId) is { } from
+                && containers.GetValueOrDefault(edge.TargetId) is { } to
+                && !string.Equals(from, to, StringComparison.Ordinal))
+            {
+                weights[(from, to)] = weights.GetValueOrDefault((from, to)) + 1;
+            }
+        }
+
+        return FindCycles(weights);
+    }
+
+    /// <summary>One cycle per strongly connected group of containers, from the references counted between them.</summary>
+    private static IReadOnlyList<DependencyCycle> FindCycles(IReadOnlyDictionary<(string From, string To), int> weights)
+    {
+        var adjacency = weights.Keys
+            .GroupBy(static pair => pair.From, static pair => pair.To, StringComparer.Ordinal)
+            .ToDictionary(static g => g.Key, static g => g.ToHashSet(StringComparer.Ordinal), StringComparer.Ordinal);
         var cycles = new List<DependencyCycle>();
         foreach (var component in StronglyConnectedComponents(adjacency).Where(c => c.Count > 1))
         {
@@ -119,56 +135,32 @@ public sealed partial class SlnmapQueries
         return cycles.OrderByDescending(c => c.Weight).ThenByDescending(c => c.Hops).ToList();
     }
 
-    private static Func<string, string?> BuildProjectContainerMap(CodeGraph graph)
+    /// <summary>
+    /// Maps an FQN to the longest namespace that is a prefix of it on a dot boundary. Such a prefix is
+    /// either the whole FQN or ends right before one of its dots, so checking those candidates
+    /// longest-first against a set gives the same answer as scanning every namespace, in time
+    /// proportional to the FQN, not the namespace count (v0.14.1).
+    /// </summary>
+    private static Func<string, string?> NamespaceOf(IEnumerable<SymbolNode> namespaceNodes)
     {
-        var attributor = ProjectAttributor.From(graph.Nodes.Where(n => n.Kind == NodeKind.Project));
-        var fileById = graph.Nodes.ToDictionary(n => n.Id, n => n.FilePath, StringComparer.Ordinal);
-        return id => attributor.ProjectOf(fileById.GetValueOrDefault(id));
-    }
-
-    private static Func<string, string?> BuildNamespaceContainerMap(CodeGraph graph)
-    {
-        // Longest namespace whose FQN is a prefix (on a dot boundary) of the node's FQN wins.
-        // Such a prefix is either the whole FQN or ends right before one of its dots, so checking
-        // those candidates longest-first against a set gives the same answer as scanning every
-        // namespace, in time proportional to the FQN, not the namespace count (v0.14.1: on a large
-        // graph, every edge used to scan every namespace). Memoized per node.
-        var namespaces = graph.Nodes
-            .Where(n => n.Kind == NodeKind.Namespace)
-            .Select(n => n.Fqn)
-            .ToHashSet(StringComparer.Ordinal);
-        var fqnById = graph.Nodes.ToDictionary(n => n.Id, n => n.Fqn, StringComparer.Ordinal);
-        var cache = new Dictionary<string, string?>(StringComparer.Ordinal);
-        return id =>
+        var namespaces = namespaceNodes.Select(static n => n.Fqn).ToHashSet(StringComparer.Ordinal);
+        return fqn =>
         {
-            if (cache.TryGetValue(id, out var cached))
+            if (namespaces.Contains(fqn))
             {
-                return cached;
+                return fqn;
             }
 
-            string? container = null;
-            if (fqnById.TryGetValue(id, out var fqn))
+            for (int dot = fqn.LastIndexOf('.'); dot > 0; dot = fqn.LastIndexOf('.', dot - 1))
             {
-                if (namespaces.Contains(fqn))
+                string candidate = fqn[..dot];
+                if (namespaces.Contains(candidate))
                 {
-                    container = fqn;
-                }
-                else
-                {
-                    for (int dot = fqn.LastIndexOf('.'); dot > 0; dot = fqn.LastIndexOf('.', dot - 1))
-                    {
-                        string candidate = fqn[..dot];
-                        if (namespaces.Contains(candidate))
-                        {
-                            container = candidate;
-                            break;
-                        }
-                    }
+                    return candidate;
                 }
             }
 
-            cache[id] = container;
-            return container;
+            return null;
         };
     }
 

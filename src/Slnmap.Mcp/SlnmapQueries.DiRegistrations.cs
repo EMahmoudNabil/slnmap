@@ -16,8 +16,13 @@ public sealed partial class SlnmapQueries
     /// by project with file:line. Registrations whose types could not be read are listed
     /// separately, never dropped; library-internal registrations are stated as not expanded.
     /// </summary>
-    public async Task<string> GetDiRegistrationsAsync(string? project, string? type, CancellationToken cancellationToken = default)
+    public Task<string> GetDiRegistrationsAsync(string? project, string? type, CancellationToken cancellationToken = default) =>
+        GetDiRegistrationsAsync(project, type, offset: 0, cancellationToken);
+
+    /// <param name="offset">Where in the full list this page starts; the output names the next page's offset.</param>
+    public async Task<string> GetDiRegistrationsAsync(string? project, string? type, int offset, CancellationToken cancellationToken = default)
     {
+        offset = Math.Max(offset, 0);
         if (await NotAnalyzedAsync(cancellationToken).ConfigureAwait(false) is { } notReady)
         {
             return notReady;
@@ -73,13 +78,15 @@ public sealed partial class SlnmapQueries
         else
         {
             int projectCount = selected.Select(r => r.Project).Distinct(StringComparer.Ordinal).Count();
-            bool capped = recognized.Count > DiRegistrationsCap;
-            builder.AppendLine(capped
-                ? $"{DiRegistrationsCap}+ DI registration(s){filterNote} across {projectCount} project(s) (showing first {DiRegistrationsCap} of {recognized.Count} — filter by project or type):"
-                : $"{recognized.Count} DI registration(s){filterNote} across {projectCount} project(s):");
+            var page = recognized.Skip(offset).Take(DiRegistrationsCap).ToList();
+            builder.AppendLine($"{recognized.Count} DI registration(s){filterNote} across {projectCount} project(s){PageNote(offset, recognized.Count, DiRegistrationsCap)}:");
+            if (page.Count == 0 && recognized.Count > 0)
+            {
+                builder.AppendLine(PastTheEnd(offset, recognized.Count, DiRegistrationsCap, "registration(s)"));
+            }
 
             var resolver = new LineResolver();
-            foreach (var group in recognized.Take(DiRegistrationsCap).GroupBy(r => r.Project).OrderBy(g => g.Key, StringComparer.Ordinal))
+            foreach (var group in page.GroupBy(r => r.Project).OrderBy(g => g.Key, StringComparer.Ordinal))
             {
                 builder.AppendLine($"{group.Key}:");
                 foreach (var registration in group)
@@ -88,7 +95,8 @@ public sealed partial class SlnmapQueries
                 }
             }
 
-            if (unrecognized.Count > 0)
+            AppendNextPage(builder, offset, page.Count, page.Count == 0 ? 0 : recognized.Count);
+            if (unrecognized.Count > 0 && offset == 0)
             {
                 builder.AppendLine($"Unrecognized ({unrecognized.Count}) — registration calls whose types could not be read statically (e.g. a Type held in a variable):");
                 foreach (var registration in unrecognized.Take(DiUnrecognizedCap))

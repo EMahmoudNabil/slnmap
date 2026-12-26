@@ -46,6 +46,14 @@ jobs:
         id: version
         run: echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
+      - name: Check that the pinned slnmap-ts is on npm
+        # slnmap-ts is published by hand. A slnmap that pins a version npm does not have breaks
+        # `analyze-ts` for everyone who installs it, and a NuGet version cannot be replaced.
+        run: |
+          pinned=$(sed -n 's/.*PinnedSlnmapTsVersion() => "\(.*\)".*/\1/p' src/Slnmap.Cli/Program.cs)
+          test -n "$pinned"
+          npm view "slnmap-ts@$pinned" version | grep -Fx "$pinned"
+
       - name: Restore
         run: dotnet restore
 

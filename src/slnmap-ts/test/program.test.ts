@@ -43,3 +43,20 @@ test('a project root that does not exist throws TsConfigError', () => {
     (error: unknown) => error instanceof TsConfigError && /not found/.test(error.message),
   );
 });
+
+test('0.5.0: generated directories are not walked, even when the tsconfig includes them', () => {
+  const root = createTempProject(
+    {
+      'src/a.ts': "export const a = 1;\nfetch('/api/a');",
+      'src/.next/types/validator.ts': "import { a } from '../../a';\nfetch(`/api/${a}`);",
+    },
+  );
+  cleanups.push(root);
+  const config = JSON.parse(fs.readFileSync(path.join(root, 'tsconfig.json'), 'utf8')) as Record<string, unknown>;
+  fs.writeFileSync(path.join(root, 'tsconfig.json'), JSON.stringify({ ...config, include: ['src/**/*', 'src/.next/types/**/*.ts'] }));
+
+  const artifact = extract({ projectRoot: root });
+
+  assert.equal(artifact.callSites.length, 1);
+  assert.deepEqual(artifact.structure!.modules, ['src/a.ts']);
+});

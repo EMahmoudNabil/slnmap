@@ -2,7 +2,7 @@ import type { CallSiteRecord, ExtractionArtifact, ExtractionExclusions, Structur
 
 /** Bump alongside package.json's version; kept separate so the emitted artifact records exactly
  * which extractor build produced it even if the schema itself hasn't changed. */
-const PRODUCER_VERSION = '0.4.0';
+const PRODUCER_VERSION = '0.5.0';
 
 const NO_EXCLUSIONS: ExtractionExclusions = { patterns: [], excludedFileCount: 0, unmatchedPatterns: [] };
 

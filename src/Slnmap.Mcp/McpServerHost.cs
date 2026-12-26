@@ -11,7 +11,14 @@ namespace Slnmap.Mcp;
 public static class McpServerHost
 {
     /// <summary>Runs the server until <paramref name="cancellationToken"/> is signalled or stdin closes.</summary>
-    public static async Task RunAsync(IGraphStore store, CancellationToken cancellationToken = default)
+    public static Task RunAsync(IGraphStore store, CancellationToken cancellationToken = default) =>
+        RunAsync(store, fullOutput: false, cancellationToken);
+
+    /// <param name="fullOutput">
+    /// Keeps every path absolute and every parameter type fully qualified, for scripts that read the
+    /// answers. By default they are shortened, which is what an agent wants to pay for.
+    /// </param>
+    public static async Task RunAsync(IGraphStore store, bool fullOutput, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(store);
 
@@ -42,7 +49,7 @@ public static class McpServerHost
             builder.Services.Remove(descriptor);
             builder.Services.Add(ServiceDescriptor.Describe(
                 typeof(McpServerTool),
-                provider => new ShapedFailureTool((McpServerTool)CreateInner(provider, descriptor), store, heads),
+                provider => new ShapedFailureTool((McpServerTool)CreateInner(provider, descriptor), store, heads, fullOutput),
                 descriptor.Lifetime));
         }
 

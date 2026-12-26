@@ -11,7 +11,7 @@ export interface LoadedProgram {
   checker: ts.TypeChecker;
   /** Resolved, absolute project root. */
   projectRoot: string;
-  /** True for a file path that belongs to the project (excludes node_modules). */
+  /** True for a file path that belongs to the project (excludes node_modules and generated directories). */
   inProject: (fileName: string) => boolean;
   /** Project-root-relative, forward-slash-normalized path. */
   relativePath: (fileName: string) => string;
@@ -20,6 +20,10 @@ export interface LoadedProgram {
 function normalize(filePath: string): string {
   return path.resolve(filePath).replace(/\\/g, '/');
 }
+
+/** What frameworks generate next to the source (Next.js route types import every page): not code
+ * anyone here wrote, whatever the tsconfig includes. */
+const GENERATED_DIRECTORIES = /\/(\.next|\.nuxt|\.svelte-kit|\.astro|\.vercel)\//;
 
 /**
  * Loads a TypeScript program from a project's own tsconfig.json — path aliases, project
@@ -76,7 +80,11 @@ export function loadProgram(projectRoot: string, tsconfigPath: string): LoadedPr
   const rootPrefix = normalize(absRoot) + '/';
   const inProject = (fileName: string): boolean => {
     const n = normalize(fileName);
-    return n.startsWith(rootPrefix) && !n.includes('/node_modules/');
+    return (
+      n.startsWith(rootPrefix) &&
+      !n.includes('/node_modules/') &&
+      !GENERATED_DIRECTORIES.test(n.slice(rootPrefix.length - 1))
+    );
   };
   const relativePath = (fileName: string): string => normalize(fileName).slice(rootPrefix.length);
 

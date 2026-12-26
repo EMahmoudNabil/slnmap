@@ -6,7 +6,8 @@ namespace Slnmap.Mcp;
 
 public sealed partial class SlnmapQueries
 {
-    private const int HierarchyNodeCap = 200;
+    private const int HierarchyPageSize = 200;
+    private const int HierarchyNodeCap = 10_000;
     private static readonly RelationshipKind[] HierarchyKinds = [RelationshipKind.Inherits, RelationshipKind.Implements];
 
     /// <summary>
@@ -14,8 +15,16 @@ public sealed partial class SlnmapQueries
     /// transitive over Inherits+Implements, depth-capped. direction: up = base types, down = derived
     /// types/implementers, both = both.
     /// </summary>
-    public async Task<string> GetTypeHierarchyAsync(string fqn, string direction, int depth, CancellationToken cancellationToken = default)
+    public Task<string> GetTypeHierarchyAsync(string fqn, string direction, int depth, CancellationToken cancellationToken = default) =>
+        GetTypeHierarchyAsync(fqn, direction, depth, offset: 0, cancellationToken);
+
+    /// <param name="offset">
+    /// Where in the tree this page starts, <see cref="HierarchyPageSize"/> types per call; a page that
+    /// starts inside a branch names the types above it.
+    /// </param>
+    public async Task<string> GetTypeHierarchyAsync(string fqn, string direction, int depth, int offset, CancellationToken cancellationToken = default)
     {
+        offset = Math.Max(offset, 0);
         if (await NotAnalyzedAsync(cancellationToken).ConfigureAwait(false) is { } notReady)
         {
             return notReady;
@@ -31,10 +40,10 @@ public sealed partial class SlnmapQueries
         }
 
         int maxDepth = Math.Clamp(depth, 1, 10);
-        var matches = await _store.GetNodesByFqnAsync(fqn, cancellationToken).ConfigureAwait(false);
-        if (matches.Count == 0)
+        var (matches, notFound) = await ResolveNameAsync(fqn, cancellationToken).ConfigureAwait(false);
+        if (notFound is not null)
         {
-            return await NotFoundAsync(fqn, cancellationToken).ConfigureAwait(false);
+            return notFound;
         }
 
         var node = matches[0];
@@ -81,6 +90,11 @@ public sealed partial class SlnmapQueries
             }
         }
 
+        if (offset > 0 || emitted > HierarchyPageSize)
+        {
+            builder = PageOfTree(builder.ToString(), offset, emitted);
+        }
+
         if (emitted >= HierarchyNodeCap)
         {
             builder.AppendLine($"  ...capped at {HierarchyNodeCap} nodes — narrow the depth or direction.");
@@ -97,6 +111,71 @@ public sealed partial class SlnmapQueries
         }
 
         return builder.ToString().TrimEnd();
+    }
+
+    /// <summary>
+    /// The lines of a rendered tree from type <paramref name="offset"/> on. Types are the indented
+    /// lines; headings and the root line do not count. The branch a page starts in is repeated above
+    /// it, marked, so a line deep in the tree still says what it derives from.
+    /// </summary>
+    private static StringBuilder PageOfTree(string tree, int offset, int total)
+    {
+        var lines = tree.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(static l => l.TrimEnd('\r')).ToList();
+        var page = new StringBuilder();
+        page.AppendLine(lines[0].TrimEnd(':') + PageNote(offset, total, HierarchyPageSize));
+        if (offset >= total)
+        {
+            page.AppendLine(PastTheEnd(offset, total, HierarchyPageSize, "type(s)"));
+            return page;
+        }
+
+        static int IndentOf(string line) => line.Length - line.TrimStart(' ').Length;
+        var above = new List<string>();
+        int position = 0;
+        bool started = false;
+        foreach (string line in lines.Skip(1))
+        {
+            int indent = IndentOf(line);
+            if (indent > 0 && position >= offset + HierarchyPageSize)
+            {
+                break;
+            }
+
+            if (indent > 0 && position++ < offset)
+            {
+                above.RemoveAll(a => IndentOf(a) >= indent);
+                above.Add(line);
+                continue;
+            }
+
+            if (indent == 0)
+            {
+                above.Clear();
+                above.Add(line);
+                if (position >= offset)
+                {
+                    page.AppendLine(line);
+                    above.Clear();
+                }
+
+                continue;
+            }
+
+            if (!started)
+            {
+                foreach (string parent in above.Where(a => IndentOf(a) < indent))
+                {
+                    page.AppendLine($"{parent}{(IndentOf(parent) > 0 ? " (listed on an earlier page)" : string.Empty)}");
+                }
+
+                started = true;
+            }
+
+            page.AppendLine(line);
+        }
+
+        AppendNextPage(page, offset, Math.Min(HierarchyPageSize, total - offset), total);
+        return page;
     }
 
     /// <summary>Which marker lines a hierarchy printed, so the legend explains only those.</summary>

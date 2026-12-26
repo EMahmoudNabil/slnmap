@@ -173,6 +173,13 @@ public sealed partial class CodeGraph
         return _nodes.TryAdd(node.Id, node);
     }
 
+    /// <summary>Stores <paramref name="node"/> in place of the node with the same id; its edges are kept.</summary>
+    public void ReplaceNode(SymbolNode node)
+    {
+        ArgumentNullException.ThrowIfNull(node);
+        _nodes[node.Id] = node;
+    }
+
     public bool ContainsNode(string id) => _nodes.ContainsKey(id);
 
     public bool TryGetNode(string id, [NotNullWhen(true)] out SymbolNode? node) =>

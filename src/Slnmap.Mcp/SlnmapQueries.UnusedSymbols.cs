@@ -31,8 +31,13 @@ public sealed partial class SlnmapQueries
     /// interface implementations (member_flags), entry points, test projects, generated files,
     /// controller/Razor Page handlers by name (stated). Grouped by project with file:line.
     /// </summary>
-    public async Task<string> FindUnusedSymbolsAsync(string? scope, string? kind, CancellationToken cancellationToken = default)
+    public Task<string> FindUnusedSymbolsAsync(string? scope, string? kind, CancellationToken cancellationToken = default) =>
+        FindUnusedSymbolsAsync(scope, kind, offset: 0, cancellationToken);
+
+    /// <param name="offset">Where in the full list this page starts; the output names the next page's offset.</param>
+    public async Task<string> FindUnusedSymbolsAsync(string? scope, string? kind, int offset, CancellationToken cancellationToken = default)
     {
+        offset = Math.Max(offset, 0);
         if (await NotAnalyzedAsync(cancellationToken).ConfigureAwait(false) is { } notReady)
         {
             return notReady;
@@ -135,11 +140,13 @@ public sealed partial class SlnmapQueries
         }
         else
         {
-            bool capped = unused.Count > UnusedSymbolsCap;
-            builder.AppendLine(capped
-                ? $"{UnusedSymbolsCap}+ public/internal {kindLabel} with no incoming references (scope={scopeLabel}, showing first {UnusedSymbolsCap} of {unused.Count} — refine by scope or kind):"
-                : $"{unused.Count} public/internal {kindLabel} with no incoming references (scope={scopeLabel}):");
-            await AppendProjectGroupedAsync(builder, unused, UnusedSymbolsCap, cancellationToken).ConfigureAwait(false);
+            builder.AppendLine($"{unused.Count} public/internal {kindLabel} with no incoming references (scope={scopeLabel}){PageNote(offset, unused.Count, UnusedSymbolsCap)}:");
+            await AppendProjectGroupedPageAsync(builder, unused, offset, UnusedSymbolsCap, "symbol(s)", cancellationToken).ConfigureAwait(false);
+        }
+
+        if (offset > 0)
+        {
+            return builder.ToString().TrimEnd(); // the sections below came with the first page
         }
 
         if (frameworkDerived.Count > 0)

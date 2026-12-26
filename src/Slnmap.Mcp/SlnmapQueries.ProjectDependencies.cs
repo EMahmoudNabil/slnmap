@@ -20,26 +20,8 @@ public sealed partial class SlnmapQueries
             return notReady;
         }
 
-        var graph = await _store.LoadGraphAsync(cancellationToken).ConfigureAwait(false);
-        var projectNodes = graph.Nodes.Where(n => n.Kind == NodeKind.Project).ToList();
-        var attributor = ProjectAttributor.From(projectNodes);
-        var fileById = graph.Nodes.ToDictionary(n => n.Id, n => n.FilePath, StringComparer.Ordinal);
-
-        var dependencies = new Dictionary<(string From, string To), int>();
-        foreach (var edge in graph.Edges)
-        {
-            if (edge.Kind == RelationshipKind.Contains)
-            {
-                continue;
-            }
-
-            string? from = attributor.ProjectOf(fileById.GetValueOrDefault(edge.SourceId));
-            string? to = attributor.ProjectOf(fileById.GetValueOrDefault(edge.TargetId));
-            if (from is not null && to is not null && !string.Equals(from, to, StringComparison.Ordinal))
-            {
-                dependencies[(from, to)] = dependencies.GetValueOrDefault((from, to)) + 1;
-            }
-        }
+        var projectNodes = await _store.GetNodesByKindAsync(NodeKind.Project, cancellationToken).ConfigureAwait(false);
+        var (dependencies, leftOut) = await CountProjectDependenciesAsync(cancellationToken).ConfigureAwait(false);
 
         bool scoped = !string.IsNullOrWhiteSpace(project) && !string.Equals(project, "all", StringComparison.OrdinalIgnoreCase);
         if (scoped && !projectNodes.Any(p => string.Equals(p.Name, project, StringComparison.OrdinalIgnoreCase)))
@@ -77,6 +59,11 @@ public sealed partial class SlnmapQueries
 
         var hotspot = ranked[0];
         builder.AppendLine($"Hotspot: {hotspot.Key.From} -> {hotspot.Key.To} ({hotspot.Value} cross-project references)");
+        if (leftOut > 0)
+        {
+            builder.AppendLine(LeftOutNote(leftOut));
+        }
+
         return builder.ToString().TrimEnd();
     }
 }

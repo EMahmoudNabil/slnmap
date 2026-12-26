@@ -64,6 +64,8 @@ public sealed partial class SlnmapQueries
     /// list_frontend_callsites shows) and keys the marker by call-site node id. Only
     /// <paramref name="callSites"/> are linked (v0.14.2: linking all of them on every
     /// impact_analysis/find_endpoint call was slow on large graphs).
+    /// v0.20.0: also marks a call whose path has a runtime segment that several endpoints fit
+    /// (`/export/{*}`): it reaches one of them, and each used to list it like a certain caller.
     /// </summary>
     private async Task<IReadOnlyDictionary<string, string>> InferredLinkMarkersAsync(
         IReadOnlyCollection<SymbolNode> callSites,
@@ -73,6 +75,13 @@ public sealed partial class SlnmapQueries
         if (callSites.Count == 0)
         {
             return markers;
+        }
+
+        var links = await _store.GetEdgesAsync(
+            callSites.Select(static c => c.Id).ToList(), EdgeDirection.Outgoing, RelationshipKind.CallsEndpoint, cancellationToken).ConfigureAwait(false);
+        foreach (var site in links.GroupBy(static e => e.SourceId, StringComparer.Ordinal).Where(static g => g.Count() > 1))
+        {
+            markers[site.Key] = $" (its path fits {site.Count()} endpoints)";
         }
 
         // Only an absolute-URL call site can link via a stripped prefix, only a dynamic-base one
@@ -93,7 +102,7 @@ public sealed partial class SlnmapQueries
             string marker = result.InferredMarker;
             if (marker.Length > 0)
             {
-                markers[result.CallSite.Id] = marker;
+                markers[result.CallSite.Id] = marker + markers.GetValueOrDefault(result.CallSite.Id);
             }
         }
 
@@ -194,10 +203,12 @@ public sealed partial class SlnmapQueries
         }
 
         builder.AppendLine($"{disclosed.Count} orphaned call site(s){(outcomeFilter is null ? string.Empty : $" ({category})")}:");
+        int hidden = 0;
         foreach (var group in disclosed.GroupBy(r => r.Outcome).OrderBy(g => g.Key.ToString(), StringComparer.Ordinal))
         {
             string categoryKey = OrphanCategories.First(c => c.Outcome == group.Key).Key;
             builder.AppendLine($"  {categoryKey} ({group.Count()}):");
+            hidden += Math.Max(0, group.Count() - CrossStackListCap);
             foreach (var result in group.OrderBy(r => r.CallSite.Fqn, StringComparer.Ordinal).Take(CrossStackListCap))
             {
                 string conflict = result.ConflictingVerbEndpoints.Count > 0
@@ -207,9 +218,9 @@ public sealed partial class SlnmapQueries
             }
         }
 
-        if (disclosed.Count > CrossStackListCap)
+        if (hidden > 0)
         {
-            builder.AppendLine($"  ...and {disclosed.Count - CrossStackListCap} more — filter by category or refine.");
+            builder.AppendLine($"  ...and {hidden} more — at most {CrossStackListCap} are listed per category; list_frontend_callsites pages through every call site.");
         }
 
         await AppendLinkerStalenessNoteAsync(builder, cancellationToken).ConfigureAwait(false);

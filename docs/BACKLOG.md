@@ -23,7 +23,7 @@ Tracked items deferred for later, so they are not lost.
 
 ### 1. Unhandled crash when global.json pins an uninstalled SDK
 
-**Status:** open — HIGH. User-facing crash.
+**Status:** done — `analyze` reports the pinned and the installed SDKs instead of crashing.
 
 **Symptom:** analyzing a solution whose `global.json` pins a .NET SDK that is not installed throws an
 unhandled `RemoteInvocationException` with a full stack trace. (Root cause is `hostfxr_resolve_sdk2` /
@@ -38,7 +38,7 @@ no stack trace.
 
 ### 2. `slnmap doctor` misses global.json SDK pin
 
-**Status:** open — HIGH. Pairs with #1.
+**Status:** done — `doctor` takes a path and checks the `global.json` that governs it.
 
 **Symptom:** `doctor` currently reports all-ok in a directory where `analyze` will crash with the SDK
 mismatch above — it checks that *some* SDK is installed, not that the *pinned* one is.

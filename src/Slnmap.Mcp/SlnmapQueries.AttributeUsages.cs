@@ -16,8 +16,13 @@ public sealed partial class SlnmapQueries
     /// ("[Authorize]", "Authorize", "Microsoft.AspNetCore.Authorization.AuthorizeAttribute"). A
     /// short name matching several attribute types lists them instead of guessing.
     /// </summary>
-    public async Task<string> GetAttributeUsagesAsync(string attribute, CancellationToken cancellationToken = default)
+    public Task<string> GetAttributeUsagesAsync(string attribute, CancellationToken cancellationToken = default) =>
+        GetAttributeUsagesAsync(attribute, offset: 0, cancellationToken);
+
+    /// <param name="offset">Where in the full list this page starts; the output names the next page's offset.</param>
+    public async Task<string> GetAttributeUsagesAsync(string attribute, int offset, CancellationToken cancellationToken = default)
     {
+        offset = Math.Max(offset, 0);
         if (await NotAnalyzedAsync(cancellationToken).ConfigureAwait(false) is { } notReady)
         {
             return notReady;
@@ -91,13 +96,14 @@ public sealed partial class SlnmapQueries
 
         var result = new StringBuilder();
         string label = $"[{StripAttributeSuffix(ShortName(attributeFqn))}] ({attributeFqn})";
-        bool capped = usages.Count > AttributeUsagesCap;
-        result.AppendLine(capped
-            ? $"{AttributeUsagesCap}+ usage(s) of {label} (showing first {AttributeUsagesCap} of {usages.Count}):"
-            : $"{usages.Count} usage(s) of {label}:");
+        var page = usages.Skip(offset).Take(AttributeUsagesCap).ToList();
+        result.AppendLine($"{usages.Count} usage(s) of {label}{PageNote(offset, usages.Count, AttributeUsagesCap)}:");
+        if (page.Count == 0)
+        {
+            result.AppendLine(PastTheEnd(offset, usages.Count, AttributeUsagesCap, "usage(s)"));
+        }
 
-        foreach (var group in usages
-            .Take(AttributeUsagesCap)
+        foreach (var group in page
             .GroupBy(u => attributor.ProjectOf(u.FilePath) ?? "(unknown project)")
             .OrderBy(g => g.Key, StringComparer.Ordinal))
         {
@@ -111,6 +117,7 @@ public sealed partial class SlnmapQueries
             }
         }
 
+        AppendNextPage(result, offset, page.Count, page.Count == 0 ? 0 : usages.Count);
         if (attributeFqn.StartsWith("unresolved:", StringComparison.Ordinal))
         {
             result.AppendLine("note: this attribute's type did not resolve at analyze time (a missing reference or SDK?) — matched by the name as written.");

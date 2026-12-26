@@ -53,10 +53,10 @@ public sealed partial class SlnmapQueries
 
         offset = Math.Max(offset, 0);
 
-        var matches = await _store.GetNodesByFqnAsync(fqn, cancellationToken).ConfigureAwait(false);
-        if (matches.Count == 0)
+        var (matches, notFound) = await ResolveNameAsync(fqn, cancellationToken).ConfigureAwait(false);
+        if (notFound is not null)
         {
-            return await NotFoundAsync(fqn, cancellationToken).ConfigureAwait(false);
+            return notFound;
         }
 
         var projectNodes = await _store.GetNodesByKindAsync(NodeKind.Project, cancellationToken).ConfigureAwait(false);

@@ -76,6 +76,44 @@ public partial interface IGraphStore : IAsyncDisposable
     /// </summary>
     Task<IReadOnlyList<SymbolNode>> GetNodesByFqnAsync(string fqn, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// All nodes whose simple name equals <paramref name="name"/> exactly (case-sensitive, no
+    /// wildcards): how a name written without its namespace or parameter list is resolved.
+    /// The default implementation filters a pattern search; a store with an index on the name
+    /// should override it.
+    /// </summary>
+    async Task<IReadOnlyList<SymbolNode>> GetNodesByNameAsync(string name, CancellationToken cancellationToken = default) =>
+        [.. (await FindNodesAsync($"%{name}%", int.MaxValue, 0, cancellationToken).ConfigureAwait(false))
+            .Where(n => string.Equals(n.Name, name, StringComparison.Ordinal))];
+
+    /// <summary>
+    /// How many edges (every kind except <see cref="RelationshipKind.Contains"/>) run from one
+    /// container to another, where <paramref name="containerOf"/> names a node's container — its
+    /// project, its namespace — or null to leave the node out. Edges inside one container are not
+    /// counted. The default implementation loads the whole graph; a store that can count in place
+    /// should override it.
+    /// </summary>
+    async Task<IReadOnlyDictionary<(string From, string To), int>> CountEdgesBetweenAsync(
+        Func<SymbolNode, string?> containerOf,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(containerOf);
+        var graph = await LoadGraphAsync(cancellationToken).ConfigureAwait(false);
+        var containers = graph.Nodes.ToDictionary(static n => n.Id, containerOf, StringComparer.Ordinal);
+        var counts = new Dictionary<(string From, string To), int>();
+        foreach (var edge in graph.Edges.Where(static e => e.Kind != RelationshipKind.Contains))
+        {
+            if (containers.GetValueOrDefault(edge.SourceId) is { } from
+                && containers.GetValueOrDefault(edge.TargetId) is { } to
+                && !string.Equals(from, to, StringComparison.Ordinal))
+            {
+                counts[(from, to)] = counts.GetValueOrDefault((from, to)) + 1;
+            }
+        }
+
+        return counts;
+    }
+
     /// <summary>Fetches the nodes with the given ids (order unspecified, missing ids omitted).</summary>
     Task<IReadOnlyList<SymbolNode>> GetNodesByIdsAsync(IEnumerable<string> ids, CancellationToken cancellationToken = default);
 
@@ -103,6 +141,23 @@ public partial interface IGraphStore : IAsyncDisposable
         EdgeDirection direction,
         RelationshipKind? kind = null,
         CancellationToken cancellationToken = default);
+
+    /// <summary>The edges of <paramref name="kind"/> touching any of <paramref name="nodeIds"/>, in one call.</summary>
+    async Task<IReadOnlyList<RelationshipEdge>> GetEdgesAsync(
+        IReadOnlyCollection<string> nodeIds,
+        EdgeDirection direction,
+        RelationshipKind kind,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(nodeIds);
+        var edges = new List<RelationshipEdge>();
+        foreach (string id in nodeIds)
+        {
+            edges.AddRange(await GetEdgesAsync(id, direction, kind, cancellationToken).ConfigureAwait(false));
+        }
+
+        return edges;
+    }
 
     /// <summary>
     /// Transitively reaches nodes connected to <paramref name="startId"/> along dependency edges
@@ -152,8 +207,9 @@ public partial interface IGraphStore : IAsyncDisposable
 
     /// <summary>
     /// External calls whose target namespace equals <paramref name="prefix"/> or starts with it
-    /// plus '.', or whose target assembly equals it (case-insensitive) — "where do we call EF
-    /// Core?". Each row is one (caller, target) pair with its first site and call count. Empty
+    /// plus '.', whose target assembly equals it, or whose target is the type or member of that
+    /// name (<c>System.IO.File</c>, <c>System.Guid.NewGuid</c>, with or without a type-parameter or
+    /// parameter list; case-insensitive) — "where do we call EF Core?". Each row is one (caller, target) pair with its first site and call count. Empty
     /// for a graph built before schema v2.
     /// </summary>
     Task<IReadOnlyList<ExternalCall>> GetExternalCallsAsync(string prefix, CancellationToken cancellationToken = default);
@@ -176,6 +232,19 @@ public partial interface IGraphStore : IAsyncDisposable
     /// none, and for a graph built before schema v3.
     /// </summary>
     Task<IReadOnlyList<ExternalBase>> GetExternalBasesAsync(string typeId, CancellationToken cancellationToken = default);
+
+    /// <summary>The external bases of several types, in one call.</summary>
+    async Task<IReadOnlyList<ExternalBase>> GetExternalBasesAsync(IReadOnlyCollection<string> typeIds, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(typeIds);
+        var bases = new List<ExternalBase>();
+        foreach (string id in typeIds)
+        {
+            bases.AddRange(await GetExternalBasesAsync(id, cancellationToken).ConfigureAwait(false));
+        }
+
+        return bases;
+    }
 
     /// <summary>
     /// Every source type that names the external type <paramref name="fqn"/> in its base list

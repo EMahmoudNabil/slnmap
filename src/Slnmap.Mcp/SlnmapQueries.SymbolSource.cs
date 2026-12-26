@@ -10,9 +10,10 @@ public sealed partial class SlnmapQueries
     private const int SourceMaxContext = 20;
 
     /// <summary>
-    /// Returns the real source of a symbol, read from its file at the stored declaration span and
-    /// expanded by <paramref name="contextLines"/> on each side. Capped at 120 lines. Needs no schema
-    /// change: spans are already persisted.
+    /// Returns the real source of a symbol, read from its file: from the line its name is on to the end
+    /// of its declaration (<see cref="SymbolNode.Span"/>), expanded by <paramref name="contextLines"/> on
+    /// each side and capped at 120 lines. A type longer than that is outlined instead - the line each
+    /// member starts on - because its first 120 lines rarely hold what was asked for.
     /// </summary>
     public async Task<string> GetSymbolSourceAsync(string fqn, int contextLines, CancellationToken cancellationToken = default)
     {
@@ -21,10 +22,10 @@ public sealed partial class SlnmapQueries
             return notReady;
         }
 
-        var matches = await _store.GetNodesByFqnAsync(fqn, cancellationToken).ConfigureAwait(false);
-        if (matches.Count == 0)
+        var (matches, notFound) = await ResolveNameAsync(fqn, cancellationToken).ConfigureAwait(false);
+        if (notFound is not null)
         {
-            return await NotFoundAsync(fqn, cancellationToken).ConfigureAwait(false);
+            return notFound;
         }
 
         var node = matches.FirstOrDefault(m => m.FilePath is not null && m.Span is not null) ?? matches[0];
@@ -61,6 +62,12 @@ public sealed partial class SlnmapQueries
             to = from + SourceMaxLines - 1;
         }
 
+        if (capped && IsTypeKind(node.Kind)
+            && await OutlineAsync(node, file, text, allLines, startLine, endLine, cancellationToken).ConfigureAwait(false) is { } outline)
+        {
+            return outline;
+        }
+
         int width = to.ToString(CultureInfo.InvariantCulture).Length;
         var builder = new StringBuilder();
         builder.AppendLine(node.Fqn);
@@ -72,7 +79,41 @@ public sealed partial class SlnmapQueries
 
         if (capped)
         {
-            builder.AppendLine($"... snippet capped at {SourceMaxLines} lines — open the file for the full declaration.");
+            builder.AppendLine($"... snippet capped at {SourceMaxLines} lines — the declaration goes on to line {endLine} of the file.");
+        }
+
+        return builder.ToString().TrimEnd();
+    }
+
+    private const int OutlineCap = 150;
+
+    /// <summary>A long type as the source line each of its members starts on; null when the graph has none.</summary>
+    private async Task<string?> OutlineAsync(
+        SymbolNode type, string file, string text, string[] allLines, int startLine, int endLine, CancellationToken cancellationToken)
+    {
+        var members = (await MembersOfAsync(type.Id, cancellationToken).ConfigureAwait(false))
+            .Where(m => m.Span is not null && string.Equals(m.FilePath, file, StringComparison.Ordinal))
+            .Select(m => LineOfOffset(text, m.Span!.Value.Start))
+            .Distinct()
+            .Order()
+            .ToList();
+        if (members.Count == 0)
+        {
+            return null;
+        }
+
+        int width = endLine.ToString(CultureInfo.InvariantCulture).Length;
+        var builder = new StringBuilder();
+        builder.AppendLine(type.Fqn);
+        builder.AppendLine($"{file}:{startLine} ({type.Kind}, lines {startLine}-{endLine}) - too long to print whole, so the line each member starts on; ask for one member, or read the file:");
+        foreach (int line in members.Prepend(startLine).Distinct().Take(OutlineCap))
+        {
+            builder.AppendLine($"{line.ToString(CultureInfo.InvariantCulture).PadLeft(width)} | {allLines[line - 1].Trim()}");
+        }
+
+        if (members.Count >= OutlineCap)
+        {
+            builder.AppendLine($"... {members.Count + 1 - OutlineCap} more member line(s).");
         }
 
         return builder.ToString().TrimEnd();
