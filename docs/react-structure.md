@@ -59,7 +59,10 @@ groups frontend nodes under `(frontend)`. `slnmap viz` skips these nodes (no pro
 - `createElement(Foo)` and a component passed as a prop (`component={Foo}`) are references, not
   renders; not edges.
 - Components/hooks declared inside another function are skipped (`skippedLocal`).
-- No link from a hook/component to the HTTP call sites inside it: that needs a function-level call
+- No edge from a hook/component to the HTTP call sites inside it: that needs a function-level call
   graph, and would let `impact_analysis` run handler → endpoint → call site → hook → component.
+  `explain` answers it for one endpoint when it is asked: a call inside a hook or component belongs to
+  it; for a call inside a service function it looks for that function by name in the files that import
+  its file, called on an object that file exports. A renamed or destructured function is not found.
 - `viz` does not draw the structure; no per-folder/feature roll-up.
 - Name collisions (two components named `Table`) are distinct nodes; tools take the fqn.

@@ -69,15 +69,17 @@ public static class SlnmapTools
 
     [McpServerTool(Name = "explain")]
     [Description(
-        "Read one endpoint, request, handler or method without opening files. For a route " +
-        "(\"PUT /api/sellers/{id}\") or the name of its command, query, handler or controller action: the " +
-        "registration, the frontend calls to it, the request with its attributes (permissions), the " +
-        "validator, the handler's code, what it calls with file:line, the constants it uses, and the tests. For any " +
-        "other method, React component or hook: its code, what it calls and the tests. Example: " +
-        "{\"target\": \"PUT /api/sellers/{id}\"}")]
+        "Read code by what it does instead of by file. One endpoint (\"PUT /api/sellers/{id}\", or its " +
+        "command, query, handler or action): the registration, the frontend calls with the hooks, components and " +
+        "pages they come from, the request with its attributes (permissions), the validator, the handler and " +
+        "the code of the short methods it calls, the constants, what runs around every request, the tests. " +
+        "A whole feature (\"/api/sellers/*\", or the class that maps its endpoints): every endpoint with its " +
+        "attributes and the lines that refuse, check or filter. An entity: its class and how it is stored " +
+        "(query filter, row version, keys, delete rules). Any other method, component or hook: its code and " +
+        "what it calls. Example: {\"target\": \"PUT /api/sellers/{id}\"}")]
     public static Task<string> Explain(
         IGraphStore store,
-        [Description("A route, with its verb when several share it, or the name of a symbol.")] string target,
+        [Description("A route, with its verb when several share it; the start of a route with /*; or the name of a symbol.")] string target,
         CancellationToken cancellationToken = default,
         AnswerStyle? style = null)
         => new SlnmapQueries(store, style).ExplainAsync(target, cancellationToken);

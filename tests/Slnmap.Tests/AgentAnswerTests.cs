@@ -186,7 +186,8 @@ public sealed class AgentAnswerTests : IDisposable
         Assert.Contains("RuleFor(x => x.Id).GreaterThan(0);", result, StringComparison.Ordinal);
         Assert.Contains("return _repo.SaveAsync(request.Id", result, StringComparison.Ordinal);
         Assert.DoesNotContain("Not needed to understand the code", result, StringComparison.Ordinal);
-        Assert.Contains($"  IRepo.SaveAsync, implemented — {AppFile}:22", result, StringComparison.Ordinal);
+        Assert.Contains($"Calls Repo.SaveAsync — {AppFile}:22", result, StringComparison.Ordinal);
+        Assert.Contains("22 | public Task<int> SaveAsync(int id) => Task.FromResult(id);", result, StringComparison.Ordinal);
         Assert.Contains("Constants it uses (1):", result, StringComparison.Ordinal);
         Assert.Contains($"  Limits.Folder — {AppFile}:31 | public const string Folder = \"orders\";", result, StringComparison.Ordinal);
     }

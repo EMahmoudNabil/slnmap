@@ -34,17 +34,26 @@ public sealed partial class SlnmapQueries
         string route = verb is null ? asked : asked[verb.Length..].Trim();
         if (route.StartsWith('/'))
         {
+            if (route.EndsWith("/*", StringComparison.Ordinal) && await EndpointsUnderAsync(route[..^2], cancellationToken).ConfigureAwait(false) is { Count: > 0 } under)
+            {
+                return await ExplainFeatureAsync(route, under, cancellationToken).ConfigureAwait(false);
+            }
+
             var found = await EndpointsMatchingAsync(route, verb, cancellationToken).ConfigureAwait(false);
             if (found.Count == 0)
             {
-                return await FindEndpointAsync(route, verb, cancellationToken).ConfigureAwait(false);
+                // No endpoint has this route, but some continue it: the start of a route means the feature.
+                return verb is null && await EndpointsUnderAsync(route, cancellationToken).ConfigureAwait(false) is { Count: > 0 } below
+                    ? await ExplainFeatureAsync(route.TrimEnd('/') + "/*", below, cancellationToken).ConfigureAwait(false)
+                    : await FindEndpointAsync(route, verb, cancellationToken).ConfigureAwait(false);
             }
 
             if (found.Count > 1)
             {
                 return $"{found.Count} endpoints match '{asked}' - call again with one of these:\n"
                     + string.Join("\n", found.Take(ExplainCandidateCap).Select(static e => $"  {e.Fqn}"))
-                    + (found.Count > ExplainCandidateCap ? $"\n  ...and {found.Count - ExplainCandidateCap} more." : string.Empty);
+                    + (found.Count > ExplainCandidateCap ? $"\n  ...and {found.Count - ExplainCandidateCap} more." : string.Empty)
+                    + $"\nFor every endpoint under it in one table: {route.TrimEnd('/')}/*";
             }
 
             return await ExplainEndpointAsync(found[0], cancellationToken).ConfigureAwait(false);
@@ -79,6 +88,11 @@ public sealed partial class SlnmapQueries
             return several.ToString().TrimEnd();
         }
 
+        if (IsTypeKind(symbol.Kind) && await EndpointsOfTypeAsync(symbol, cancellationToken).ConfigureAwait(false) is { Count: > 1 } served)
+        {
+            return await ExplainFeatureAsync(ShortName(symbol), served, cancellationToken).ConfigureAwait(false);
+        }
+
         var handled = await EndpointsHandledByAsync([symbol], cancellationToken).ConfigureAwait(false);
         return handled.Count == 1
             ? await ExplainEndpointAsync(handled[0], cancellationToken).ConfigureAwait(false)
@@ -104,6 +118,30 @@ public sealed partial class SlnmapQueries
         var source = new LineResolver();
         await AppendRegistrationAsync(builder, endpoint, source, cancellationToken).ConfigureAwait(false);
 
+        var (entries, requests) = await EntriesAndRequestsAsync(endpoint, cancellationToken).ConfigureAwait(false);
+        foreach (var entry in entries)
+        {
+            // A thin method that only sends the request says little, but what it adds is easy to miss.
+            AppendSource(builder, "Endpoint method", entry, source, requests.Count > 0 ? ExplainWrapperLines : ExplainSourceLines);
+            if (requests.Count == 0)
+            {
+                var helpers = await AppendCalleesAsync(builder, entry, source, [entry.Id], cancellationToken).ConfigureAwait(false);
+                await AppendConstantsAsync(builder, [entry, .. helpers], source, cancellationToken).ConfigureAwait(false);
+                await AppendTestsAsync(builder, [entry.Id], cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        foreach (var request in requests)
+        {
+            await AppendRequestAsync(builder, request, source, cancellationToken).ConfigureAwait(false);
+        }
+
+        return builder.ToString().TrimEnd();
+    }
+
+    /// <summary>The methods behind an endpoint, and the requests with a handler they send on.</summary>
+    private async Task<(IReadOnlyList<SymbolNode> Entries, IReadOnlyList<SymbolNode> Requests)> EntriesAndRequestsAsync(SymbolNode endpoint, CancellationToken cancellationToken)
+    {
         var entries = await TargetsOfAsync(endpoint.Id, [RelationshipKind.HandledBy], cancellationToken).ConfigureAwait(false);
         var requests = new List<SymbolNode>();
         foreach (var entry in entries)
@@ -119,43 +157,31 @@ public sealed partial class SlnmapQueries
             }
         }
 
-        foreach (var entry in entries)
-        {
-            // A thin method that only sends the request says little, but what it adds is easy to miss.
-            AppendSource(builder, "Endpoint method", entry, source, requests.Count > 0 ? ExplainWrapperLines : ExplainSourceLines);
-            if (requests.Count == 0)
-            {
-                await AppendCalleesAsync(builder, entry, source, cancellationToken).ConfigureAwait(false);
-                await AppendTestsAsync(builder, [entry.Id], cancellationToken).ConfigureAwait(false);
-            }
-        }
-
-        foreach (var request in requests)
-        {
-            await AppendRequestAsync(builder, request, source, cancellationToken).ConfigureAwait(false);
-        }
-
-        return builder.ToString().TrimEnd();
+        return (entries, requests);
     }
 
     private async Task<string> ExplainMemberAsync(SymbolNode symbol, CancellationToken cancellationToken)
     {
-        if (symbol.FilePath is null || symbol.Span is null || IsTypeKind(symbol.Kind))
-        {
-            return await GetSymbolSourceAsync(symbol.Fqn, 0, cancellationToken).ConfigureAwait(false);
-        }
-
         var builder = new StringBuilder();
         var source = new LineResolver();
+        if (symbol.FilePath is null || symbol.Span is null || IsTypeKind(symbol.Kind))
+        {
+            builder.AppendLine(await GetSymbolSourceAsync(symbol.Fqn, 0, cancellationToken).ConfigureAwait(false));
+            await AppendEntityAsync(builder, symbol, source, cancellationToken).ConfigureAwait(false);
+            return builder.ToString().TrimEnd();
+        }
+
         AppendSource(builder, symbol.Kind.ToString(), symbol, source, ExplainSourceLines);
-        await AppendCalleesAsync(builder, symbol, source, cancellationToken).ConfigureAwait(false);
+        var shown = new HashSet<string>(StringComparer.Ordinal) { symbol.Id };
+        var helpers = new List<SymbolNode>(await AppendCalleesAsync(builder, symbol, source, shown, cancellationToken).ConfigureAwait(false));
 
         // An interface or abstract member says what, not how: go on to the code that runs.
         var implementations = IsFrontendKind(symbol.Kind) ? [] : await ProductionImplementationsOfAsync(symbol, cancellationToken).ConfigureAwait(false);
         foreach (var implementation in implementations.Take(ExplainImplementationCap))
         {
             AppendSource(builder, "Implementation", implementation, source, ExplainSourceLines);
-            await AppendCalleesAsync(builder, implementation, source, cancellationToken).ConfigureAwait(false);
+            shown.Add(implementation.Id);
+            helpers.AddRange(await AppendCalleesAsync(builder, implementation, source, shown, cancellationToken).ConfigureAwait(false));
         }
 
         if (implementations.Count > ExplainImplementationCap)
@@ -165,7 +191,7 @@ public sealed partial class SlnmapQueries
 
         if (!IsFrontendKind(symbol.Kind))
         {
-            await AppendConstantsAsync(builder, [symbol, .. implementations.Take(ExplainImplementationCap)], source, cancellationToken).ConfigureAwait(false);
+            await AppendConstantsAsync(builder, [symbol, .. implementations.Take(ExplainImplementationCap), .. helpers], source, cancellationToken).ConfigureAwait(false);
             await AppendTestsAsync(builder, [symbol.Id], cancellationToken).ConfigureAwait(false);
         }
 
@@ -187,10 +213,14 @@ public sealed partial class SlnmapQueries
             return;
         }
 
+        var frontend = (await _store.GetNodesByKindAsync(NodeKind.FrontendHook, cancellationToken).ConfigureAwait(false))
+            .Concat(await _store.GetNodesByKindAsync(NodeKind.FrontendComponent, cancellationToken).ConfigureAwait(false))
+            .ToLookup(static n => n.Fqn.Split('#')[0], StringComparer.Ordinal);
         builder.AppendLine($"Frontend calls ({callers.Count}){await FrontendFolderAsync(cancellationToken).ConfigureAwait(false)}:");
         foreach (var caller in callers.Take(ExplainListCap))
         {
             builder.AppendLine($"  {CallSiteRow(caller, inferred.GetValueOrDefault(caller.Id), source)}");
+            await AppendWayToPagesAsync(builder, caller, frontend, source, isTest, cancellationToken).ConfigureAwait(false);
         }
 
         AppendMore(builder, callers.Count, ExplainListCap);
@@ -210,19 +240,36 @@ public sealed partial class SlnmapQueries
             builder.AppendLine($"Validator: no FluentValidation validator for {request.Name} in this solution.");
         }
 
-        var handles = new List<string> { request.Id };
-        foreach (var handler in built.Handlers)
+        var handles = await HandleMethodsOfAsync(request, cancellationToken).ConfigureAwait(false);
+        var shown = new HashSet<string>(handles.Select(static h => h.Id), StringComparer.Ordinal);
+        var helpers = new List<SymbolNode>();
+        foreach (var handle in handles)
         {
-            var handle = (await MembersOfAsync(handler.Id, cancellationToken).ConfigureAwait(false))
-                .FirstOrDefault(m => m.Kind == NodeKind.Method && string.Equals(m.Name, "Handle", StringComparison.Ordinal)
-                    && m.Fqn.Contains($"({request.Fqn}", StringComparison.Ordinal)) ?? handler;
-            handles.Add(handle.Id);
             AppendSource(builder, "Handler", handle, source, ExplainSourceLines);
-            await AppendCalleesAsync(builder, handle, source, cancellationToken).ConfigureAwait(false);
+            helpers.AddRange(await AppendCalleesAsync(builder, handle, source, shown, cancellationToken).ConfigureAwait(false));
         }
 
-        await AppendConstantsAsync(builder, [request, .. built.Validators, .. built.Handlers.Count > 0 ? await _store.GetNodesByIdsAsync(handles.Skip(1), cancellationToken).ConfigureAwait(false) : []], source, cancellationToken).ConfigureAwait(false);
-        await AppendTestsAsync(builder, handles, cancellationToken).ConfigureAwait(false);
+        await AppendConstantsAsync(builder, [request, .. built.Validators, .. handles, .. helpers], source, cancellationToken).ConfigureAwait(false);
+        if (await PipelineLineAsync(source, cancellationToken).ConfigureAwait(false) is { Length: > 0 } pipeline)
+        {
+            builder.AppendLine(pipeline);
+        }
+
+        await AppendTestsAsync(builder, [request.Id, .. handles.Select(static h => h.Id)], cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>The method that runs for a request, of each of its handlers.</summary>
+    private async Task<IReadOnlyList<SymbolNode>> HandleMethodsOfAsync(SymbolNode request, CancellationToken cancellationToken)
+    {
+        var handles = new List<SymbolNode>();
+        foreach (var handler in (await TypesBuiltOnAsync(request, cancellationToken).ConfigureAwait(false)).Handlers)
+        {
+            handles.Add((await MembersOfAsync(handler.Id, cancellationToken).ConfigureAwait(false))
+                .FirstOrDefault(m => m.Kind == NodeKind.Method && string.Equals(m.Name, "Handle", StringComparison.Ordinal)
+                    && m.Fqn.Contains($"({request.Fqn}", StringComparison.Ordinal)) ?? handler);
+        }
+
+        return handles;
     }
 
     /// <summary>
@@ -267,29 +314,14 @@ public sealed partial class SlnmapQueries
     /// <summary>The declaration with its attributes, without documentation comments and shared indentation.</summary>
     private static void AppendSource(StringBuilder builder, string title, SymbolNode node, LineResolver source, int maxLines)
     {
-        if (node.FilePath is not { } file || node.Span is not { } span || source.LinesOf(file) is not { } lines)
+        var (first, last, kept) = SourceLinesOf(node, source);
+        if (kept.Count == 0)
         {
             builder.AppendLine($"{title} {ShortName(node)}{LocationSuffix(node, source)}");
             return;
         }
 
-        int first = int.Parse(source.LineOf(file, Math.Min(span.Start, source.LengthOf(file))), CultureInfo.InvariantCulture);
-        int last = int.Parse(source.LineOf(file, Math.Min(span.End, source.LengthOf(file))), CultureInfo.InvariantCulture);
-        while (first > 1 && lines[first - 2].TrimStart().StartsWith('['))
-        {
-            first--;
-        }
-
-        var kept = Enumerable.Range(first, Math.Min(last, lines.Length) - first + 1)
-            .Select(n => (Number: n, Text: lines[n - 1].TrimEnd()))
-            .Where(static l => l.Text.Length > 0 && !l.Text.TrimStart().StartsWith("///", StringComparison.Ordinal))
-            .ToList();
-        builder.AppendLine($"{title} {ShortName(node)} — {file}:{first}");
-        if (kept.Count == 0)
-        {
-            return;
-        }
-
+        builder.AppendLine($"{title} {ShortName(node)} — {node.FilePath}:{first}");
         int indent = kept.Min(static l => l.Text.Length - l.Text.TrimStart().Length);
         foreach (var (number, text) in kept.Take(maxLines))
         {
@@ -300,30 +332,6 @@ public sealed partial class SlnmapQueries
         {
             builder.AppendLine($"... goes on to line {last}.");
         }
-    }
-
-    /// <summary>The methods of this solution a member calls, each where its code is: of an interface member, the only implementation.</summary>
-    private async Task AppendCalleesAsync(StringBuilder builder, SymbolNode member, LineResolver source, CancellationToken cancellationToken)
-    {
-        RelationshipKind[] kinds = IsFrontendKind(member.Kind) ? [RelationshipKind.Renders, RelationshipKind.UsesHook] : [RelationshipKind.Calls];
-        var callees = (await TargetsOfAsync(member.Id, kinds, cancellationToken).ConfigureAwait(false))
-            .Where(static c => c.Kind != NodeKind.Constructor)
-            .OrderBy(static c => c.FilePath ?? string.Empty, StringComparer.Ordinal).ThenBy(static c => c.Fqn, StringComparer.Ordinal).ToList();
-        if (callees.Count == 0)
-        {
-            return;
-        }
-
-        builder.AppendLine(IsFrontendKind(member.Kind) ? $"Renders and uses ({callees.Count}):" : $"Calls in this solution ({callees.Count}):");
-        foreach (var callee in callees.Take(ExplainListCap))
-        {
-            var implementations = callee.Kind == NodeKind.Method ? await ProductionImplementationsOfAsync(callee, cancellationToken).ConfigureAwait(false) : [];
-            builder.AppendLine(implementations.Count == 1
-                ? $"  {ShortName(callee)}, implemented{LocationSuffix(implementations[0], source)}"
-                : $"  {ShortName(callee)}{LocationSuffix(callee, source)}");
-        }
-
-        AppendMore(builder, callees.Count, ExplainListCap);
     }
 
     /// <summary>What implements a member when the application runs; the fakes of the tests do not say how it works.</summary>

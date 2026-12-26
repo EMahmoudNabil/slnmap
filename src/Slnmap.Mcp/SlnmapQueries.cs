@@ -1462,6 +1462,7 @@ public sealed partial class SlnmapQueries
     private sealed class LineResolver
     {
         private readonly Dictionary<string, string?> _contents = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string[]?> _lines = new(StringComparer.Ordinal);
 
         public string LineOf(string file, int charOffset)
         {
@@ -1493,8 +1494,19 @@ public sealed partial class SlnmapQueries
         /// <summary>The file as lines, null when it cannot be read.</summary>
         public string[]? LinesOf(string file)
         {
+            if (!_lines.TryGetValue(file, out var lines))
+            {
+                lines = _lines[file] = WholeText(file)?.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+            }
+
+            return lines;
+        }
+
+        /// <summary>The file as it is, which is what the offsets of the graph count in; null when it cannot be read.</summary>
+        public string? WholeText(string file)
+        {
             LineOf(file, 0);
-            return _contents.GetValueOrDefault(file)?.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+            return _contents.GetValueOrDefault(file);
         }
 
         /// <summary>The line of code at an offset, trimmed and cut to a readable width; empty when the file cannot be read.</summary>
@@ -1530,8 +1542,16 @@ public sealed partial class SlnmapQueries
                     continue;
                 }
 
+                // ") {" ends a parameter list written over several lines; what it belongs to starts at the same indentation.
+                if (line[0] == ')')
+                {
+                    indent = IndentOf(lines[i]) + 1;
+                    continue;
+                }
+
                 indent = IndentOf(lines[i]);
-                if (char.IsLetter(line[0]) && !BlocksWithoutName.Contains(line.Split(' ', '(', '{')[0]))
+                if (char.IsLetter(line[0]) && !BlocksWithoutName.Contains(line.Split(' ', '(', '{')[0])
+                    && !line.StartsWith("async (", StringComparison.Ordinal) && !line.StartsWith("async(", StringComparison.Ordinal))
                 {
                     return line.Length <= CodeWidth ? line : line[..CodeWidth] + "...";
                 }
