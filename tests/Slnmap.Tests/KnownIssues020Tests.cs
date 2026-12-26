@@ -408,6 +408,40 @@ public sealed class KnownIssues020Tests : IDisposable
     }
 
     [Fact]
+    public void Compactor_ShortensFrontendPaths_AndDoesNotRepeatTheFileThatNamesASymbol()
+    {
+        const string answer = "3 usage(s) of src/ui/Box.tsx#Box:\n"
+            + "  [FrontendComponent] src/app/[id]/(main)/page.tsx#Page — C:\\web\\src\\app\\[id]\\(main)\\page.tsx:7 [renders]\n"
+            + "  [FrontendModule] src/ui/index.ts — C:\\web\\src\\ui\\index.ts\n"
+            + "  [FrontendHook] src/ui/useBox.ts#useBox — C:\\web\\src\\ui\\Box.tsx:3";
+
+        string text = AnswerCompactor.Compact(answer, "find_usages", "C:\\repo\\App.sln", "C:\\web").Replace("\r", string.Empty, StringComparison.Ordinal);
+
+        Assert.Equal(
+            "3 usage(s) of src/ui/Box.tsx#Box:\n"
+            + "  [FrontendComponent] src/app/[id]/(main)/page.tsx#Page — line 7 [renders]\n"
+            + "  [FrontendModule] src/ui/index.ts\n"
+            + "  [FrontendHook] src/ui/useBox.ts#useBox — src/ui/Box.tsx:3\n"
+            + "(paths are relative to C:\\web)",
+            text);
+    }
+
+    [Theory]
+    [InlineData("C:\\work\\web", "web/", "src/Home.tsx:4", "C:\\work\\api, frontend ones to C:\\work\\web")] // side by side
+    [InlineData("C:\\work", "web/", "web/src/Home.tsx:4", "C:\\work\\api, frontend ones to C:\\work")] // one repository around both
+    public void Compactor_NamesBothRoots_WhenAnAnswerHasFilesUnderEach(string frontendRoot, string folder, string expected, string roots)
+    {
+        string answer = "GET /api/users → App.Users.Get() — C:\\work\\api\\src\\Users.cs:9\n"
+            + $"  Called from the frontend by: C:\\work\\{folder.Replace('/', '\\')}src\\Home.tsx:4";
+
+        string text = AnswerCompactor.Compact(answer, "find_endpoint", "C:\\work\\api\\App.sln", frontendRoot).Replace("\r", string.Empty, StringComparison.Ordinal);
+
+        Assert.Equal(
+            $"GET /api/users → App.Users.Get() — src/Users.cs:9\n  Called from the frontend by: {expected}\n(paths are relative to {roots})",
+            text);
+    }
+
+    [Fact]
     public void Compactor_LeavesSourceCodeAlone()
     {
         const string answer = "App.A.Run()\nC:\\repo\\A.cs:1 (Method, +/-0 context lines)\n1 | Go(System.Math.Max(1, 2), App.X.Y);";

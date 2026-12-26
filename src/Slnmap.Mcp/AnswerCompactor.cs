@@ -29,11 +29,32 @@ internal static partial class AnswerCompactor
         "list_endpoints", "find_endpoint",
     };
 
-    public static string Compact(string answer, string toolName, string? solutionPath)
+    /// <param name="answer">What the tool answered, with names and paths in full.</param>
+    /// <param name="toolName">The tool that answered.</param>
+    /// <param name="solutionPath">The solution the graph was built from.</param>
+    /// <param name="frontendRoot">The repository of the frontend, which is often not under the solution's directory.</param>
+    public static string Compact(string answer, string toolName, string? solutionPath, string? frontendRoot = null)
     {
-        string text = ToolsListingSymbols.Contains(toolName) ? ShortenParameterTypes(answer) : answer;
-        return solutionPath is null ? text : MakePathsRelative(text, DirectoryOf(solutionPath));
+        bool listsSymbols = ToolsListingSymbols.Contains(toolName);
+        string text = listsSymbols ? ShortenParameterTypes(answer) : answer;
+        string solutionRoot = solutionPath is null ? string.Empty : DirectoryOf(solutionPath);
+        string otherRoot = (frontendRoot ?? string.Empty).TrimEnd('/', '\\');
+
+        (string relative, int inSolution) = MakePathsRelative(text, solutionRoot);
+        (relative, int inFrontend) = MakePathsRelative(relative, otherRoot);
+        if (inSolution + inFrontend < MinimumPaths)
+        {
+            return text;
+        }
+
+        string note = inFrontend == 0 ? solutionRoot : inSolution == 0 ? otherRoot : $"{solutionRoot}, frontend ones to {otherRoot}";
+        return $"{(listsSymbols ? DropRepeatedPaths(relative) : relative)}{Environment.NewLine}(paths are relative to {note})";
     }
+
+    /// <summary>"src/a/Box.tsx#Box — src/a/Box.tsx:12" → "src/a/Box.tsx#Box — line 12": a React symbol is named by its file.</summary>
+    private static string DropRepeatedPaths(string answer) =>
+        RepeatedPath().Replace(answer, static row =>
+            row.Groups["symbol"].Value + (row.Groups["line"].Success ? $" — line {row.Groups["line"].Value}" : string.Empty));
 
     /// <summary>"Get(Ns.Order, System.Threading.CancellationToken)" → "Get(Order, CancellationToken)", on every line but the first.</summary>
     private static string ShortenParameterTypes(string answer)
@@ -48,13 +69,13 @@ internal static partial class AnswerCompactor
     /// <summary>Path.GetDirectoryName for a path of either system: a graph can be read on another one than it was made on.</summary>
     private static string DirectoryOf(string path) => path[..Math.Max(path.LastIndexOfAny(['/', '\\']), 0)].TrimEnd('/', '\\');
 
-    private static string MakePathsRelative(string answer, string root)
+    private static (string Text, int Count) MakePathsRelative(string answer, string root)
     {
         // "/api" or "/app", as in a container, is also how a route starts, and saves next to nothing.
         bool windows = root.Length > 1 && root[1] == ':';
         if (root.Length <= 3 || (!windows && root.LastIndexOf('/') <= 0))
         {
-            return answer;
+            return (answer, 0);
         }
 
         // Not in the middle of a longer path: "/home/me/work/repo/A.cs" is not under "/work/repo".
@@ -74,10 +95,11 @@ internal static partial class AnswerCompactor
             count++;
             return match.Groups["path"].Value.Replace('\\', '/');
         });
-        return count < MinimumPaths
-            ? answer
-            : $"{text}{Environment.NewLine}(paths are relative to {root})";
+        return (text, count);
     }
+
+    [GeneratedRegex(@"(?<=\] )(?<symbol>(?<path>[^\r\n#]+?)(?:#[^\s]+)?) — \k<path>(?::(?<line>\d+))?(?=[ \r\n]|$)")]
+    private static partial Regex RepeatedPath();
 
     /// <summary>A parameter list right after a name; one with nested parentheses (a tuple) is left as it is.</summary>
     [GeneratedRegex(@"(?<=[\w>])\([^()\r\n]*\)")]

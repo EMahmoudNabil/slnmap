@@ -79,7 +79,11 @@ internal sealed class ShapedFailureTool : DelegatingMcpServerTool
         }
 
         var meta = await _store.GetMetaAsync(cancellationToken).ConfigureAwait(false);
-        first.Text = AnswerCompactor.Compact(first.Text, ProtocolTool.Name, meta.GetValueOrDefault(MetaKeys.SolutionPath));
+        first.Text = AnswerCompactor.Compact(
+            first.Text,
+            ProtocolTool.Name,
+            meta.GetValueOrDefault(MetaKeys.SolutionPath),
+            meta.GetValueOrDefault(MetaKeys.FrontendGitRepoRoot));
     }
 
     /// <summary>

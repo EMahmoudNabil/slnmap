@@ -83,8 +83,9 @@ bodies in `get_symbol_source` and the project-cycle fix come from facts written 
 
 ### Changed
 
-- **Shorter answers.** Paths are relative to the solution's directory (the last line names it), and
-  parameter types are printed without their namespace; both are accepted as input. A script that reads
+- **Shorter answers.** Paths are relative to the solution's directory, frontend ones to the frontend's
+  repository (the last line names them), and parameter types are printed without their namespace; both
+  are accepted as input. A React symbol is named by its file, so the file is not printed a second time. A script that reads
   the answers can keep the old form with **`slnmap serve --full`**.
 - Shorter tool descriptions, which an agent pays for in every session.
 - `get_architecture_overview`, `get_project_dependencies` and `find_circular_dependencies` count in

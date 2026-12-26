@@ -128,8 +128,8 @@ The exact parameter names, for clients that call the tools directly. Most tools 
 symbol's name, fully qualified or shorter when that is unique (several matches are listed, none is
 picked) — not `symbol`, `name`, or `type`; a wrong parameter name fails the call.
 
-Answers print paths relative to the solution's directory (the last line names it) and parameter types
-without their namespace. `slnmap serve --full` prints both in full, for scripts that read the answers.
+Answers print paths relative to the solution's directory, or the frontend's repository (the last line
+names them), and parameter types without their namespace. `slnmap serve --full` prints both in full, for scripts that read the answers.
 
 | Tool | Parameters | Description |
 |---|---|---|
