@@ -898,10 +898,18 @@ var fullOutputOption = new Option<bool>("--full")
         "By default both are shortened, which costs an agent about a quarter fewer tokens.",
 };
 
+var toolsOption = new Option<string>("--tools")
+{
+    Description = "Which tools to offer: 'core' (the six for daily work; an agent pays for every tool definition on every request) or 'all'.",
+    DefaultValueFactory = _ => "all",
+};
+toolsOption.AcceptOnlyFromAmong("core", "all");
+
 var serveCommand = new Command("serve", "Serve the code graph to MCP clients over stdio.")
 {
     dbOption,
     fullOutputOption,
+    toolsOption,
 };
 serveCommand.SetAction(async (parseResult, cancellationToken) =>
 {
@@ -937,7 +945,8 @@ serveCommand.SetAction(async (parseResult, cancellationToken) =>
         }
     }
 
-    await McpServerHost.RunAsync(store, parseResult.GetValue(fullOutputOption), cancellationToken).ConfigureAwait(false);
+    await McpServerHost.RunAsync(
+        store, parseResult.GetValue(fullOutputOption), parseResult.GetValue(toolsOption) != "core", cancellationToken).ConfigureAwait(false);
     return 0;
 });
 

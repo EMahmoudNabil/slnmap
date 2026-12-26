@@ -2,6 +2,27 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
+## Unreleased
+
+Fewer round trips for an agent: an answer now carries what the agent would otherwise open a file for.
+
+### Added
+
+- **`explain`**: one endpoint, request, handler or method in one answer. For a route or any name in its
+  chain: the registration, the frontend calls, the request with its attributes, the validator, the
+  handler's code, what the handler calls with file and line, and the tests.
+- **`slnmap serve --tools core`** offers the six tools for daily work instead of all twenty. An agent
+  pays for every tool definition on every request. The default is still `all`.
+- The server sends instructions: which tool answers what, and that text belongs to text search.
+
+### Changed
+
+- **`find_usages`** rows are `path:line Type.Member | the line of code`, and tests come last as one short list.
+- **`impact_analysis`** names the endpoints (with file and line), the frontend calls and the route pages
+  first, then the direct dependents with their line of code, then one row per file further out. Test
+  code is counted, not listed.
+- `slnmap serve --full` answers both as before, for scripts that read them.
+
 ## 0.20.0
 
 Every tool was asked about a large private solution (99k symbols, 1,419 endpoints, a Next.js frontend)

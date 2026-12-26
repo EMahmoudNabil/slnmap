@@ -26,7 +26,7 @@ internal static partial class AnswerCompactor
     {
         "find_symbol", "get_dependencies", "impact_analysis", "find_usages", "find_implementations",
         "find_tests_for_symbol", "find_unused_symbols", "get_attribute_usages", "find_callers_of_external",
-        "list_endpoints", "find_endpoint",
+        "list_endpoints", "find_endpoint", "explain",
     };
 
     /// <param name="answer">What the tool answered, with names and paths in full.</param>
@@ -62,8 +62,13 @@ internal static partial class AnswerCompactor
         int firstRow = answer.IndexOf('\n', StringComparison.Ordinal) + 1;
         return firstRow == 0
             ? answer
-            : answer[..firstRow] + ParameterList().Replace(
-                answer[firstRow..], static list => Qualifier().Replace(list.Value, string.Empty));
+            : answer[..firstRow] + string.Join('\n', answer[firstRow..].Split('\n').Select(static line =>
+            {
+                // What follows the separator is a line of code, to be shown as it is written.
+                int code = line.IndexOf(SlnmapQueries.CodeSeparator, StringComparison.Ordinal);
+                string symbol = code < 0 ? line : line[..code];
+                return ParameterList().Replace(symbol, static list => Qualifier().Replace(list.Value, string.Empty)) + (code < 0 ? string.Empty : line[code..]);
+            }));
     }
 
     /// <summary>Path.GetDirectoryName for a path of either system: a graph can be read on another one than it was made on.</summary>

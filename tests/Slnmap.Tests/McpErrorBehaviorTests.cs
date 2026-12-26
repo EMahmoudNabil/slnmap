@@ -196,6 +196,7 @@ public sealed class McpErrorBehaviorTests : IClassFixture<AnalyzedFixtureGraphSt
             "find_circular_dependencies" => _queries.FindCircularDependenciesAsync(Str("scope") ?? "project"),
             "get_symbol_source" => _queries.GetSymbolSourceAsync(Str("fqn")!, Int("context_lines", 5)),
             "list_endpoints" => _queries.ListEndpointsAsync(Str("verb"), Str("prefix")),
+            "explain" => _queries.ExplainAsync(Str("target")!),
             "find_endpoint" => _queries.FindEndpointAsync(Str("route")!, Str("verb")),
             "find_orphan_calls" => _queries.FindOrphanCallsAsync(Str("category")),
             "list_frontend_callsites" => _queries.ListFrontendCallSitesAsync(Str("verb"), Str("prefix")),

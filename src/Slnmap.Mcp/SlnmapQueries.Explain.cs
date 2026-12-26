@@ -1,0 +1,386 @@
+using System.Globalization;
+using System.Text;
+using Slnmap.Core.Graph;
+using Slnmap.Core.Storage;
+
+namespace Slnmap.Mcp;
+
+public sealed partial class SlnmapQueries
+{
+    private const int ExplainSourceLines = 160;
+    private const int ExplainWrapperLines = 14;
+    private const int ExplainListCap = 40;
+    private const int ExplainCandidateCap = 12;
+    private const int ExplainImplementationCap = 2;
+
+    private const string ValidatorBase = "FluentValidation.AbstractValidator<";
+
+    /// <summary>
+    /// One endpoint, mediator request, handler or method with the code a reader would open next: the
+    /// registration, who calls it from the frontend, the request with its attributes, the validator, the
+    /// handler, what the handler calls and the tests. Following that chain by hand is a search and a file
+    /// read per link, and every link is already an edge of the graph.
+    /// </summary>
+    /// <param name="target">A route, with or without its verb, or the name of a symbol.</param>
+    public async Task<string> ExplainAsync(string target, CancellationToken cancellationToken = default)
+    {
+        if (await NotAnalyzedAsync(cancellationToken).ConfigureAwait(false) is { } notReady)
+        {
+            return notReady;
+        }
+
+        string asked = (target ?? string.Empty).Trim();
+        string? verb = KnownVerbs.FirstOrDefault(v => asked.StartsWith(v + " ", StringComparison.OrdinalIgnoreCase));
+        string route = verb is null ? asked : asked[verb.Length..].Trim();
+        if (route.StartsWith('/'))
+        {
+            var found = await EndpointsMatchingAsync(route, verb, cancellationToken).ConfigureAwait(false);
+            if (found.Count == 0)
+            {
+                return await FindEndpointAsync(route, verb, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (found.Count > 1)
+            {
+                return $"{found.Count} endpoints match '{asked}' - call again with one of these:\n"
+                    + string.Join("\n", found.Take(ExplainCandidateCap).Select(static e => $"  {e.Fqn}"))
+                    + (found.Count > ExplainCandidateCap ? $"\n  ...and {found.Count - ExplainCandidateCap} more." : string.Empty);
+            }
+
+            return await ExplainEndpointAsync(found[0], cancellationToken).ConfigureAwait(false);
+        }
+
+        var (matches, notFound) = await ResolveNameAsync(asked, cancellationToken).ConfigureAwait(false);
+        if (notFound is not null)
+        {
+            return notFound;
+        }
+
+        var symbol = matches.FirstOrDefault(static m => m.FilePath is not null && m.Span is not null) ?? matches[0];
+        var request = await RequestOfAsync(symbol, cancellationToken).ConfigureAwait(false);
+        if (request is not null)
+        {
+            var senders = await SourcesOfAsync(request.Id, cancellationToken).ConfigureAwait(false);
+            var endpoints = await EndpointsHandledByAsync(senders, cancellationToken).ConfigureAwait(false);
+            if (endpoints.Count == 1)
+            {
+                return await ExplainEndpointAsync(endpoints[0], cancellationToken).ConfigureAwait(false);
+            }
+
+            var several = new StringBuilder();
+            var source = new LineResolver();
+            foreach (var endpoint in endpoints)
+            {
+                await AppendRegistrationAsync(several, endpoint, source, cancellationToken).ConfigureAwait(false);
+            }
+
+            await AppendRequestAsync(several, request, source, cancellationToken).ConfigureAwait(false);
+            return several.ToString().TrimEnd();
+        }
+
+        var handled = await EndpointsHandledByAsync([symbol], cancellationToken).ConfigureAwait(false);
+        return handled.Count == 1
+            ? await ExplainEndpointAsync(handled[0], cancellationToken).ConfigureAwait(false)
+            : await ExplainMemberAsync(symbol, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<IReadOnlyList<SymbolNode>> EndpointsMatchingAsync(string route, string? verb, CancellationToken cancellationToken)
+    {
+        string query = RouteTemplate.Normalize(route);
+        var constraints = RouteConstraints.Parse(route);
+        var found = (await _store.GetNodesByKindAsync(NodeKind.Endpoint, cancellationToken).ConfigureAwait(false))
+            .Where(e => verb is null || VerbOf(e).Equals(verb, StringComparison.OrdinalIgnoreCase))
+            .Where(e => RouteTemplate.Matches(RouteTemplate.Normalize(e.Name), query, RouteConstraints.Parse(e.Name), constraints))
+            .OrderBy(static e => e.Fqn, StringComparer.Ordinal)
+            .ToList();
+        var sameShape = found.Where(e => !RouteTemplate.QueryHoleBindsLiteral(RouteTemplate.Normalize(e.Name), query)).ToList();
+        return sameShape.Count > 0 ? sameShape : found;
+    }
+
+    private async Task<string> ExplainEndpointAsync(SymbolNode endpoint, CancellationToken cancellationToken)
+    {
+        var builder = new StringBuilder();
+        var source = new LineResolver();
+        await AppendRegistrationAsync(builder, endpoint, source, cancellationToken).ConfigureAwait(false);
+
+        var entries = await TargetsOfAsync(endpoint.Id, [RelationshipKind.HandledBy], cancellationToken).ConfigureAwait(false);
+        var requests = new List<SymbolNode>();
+        foreach (var entry in entries)
+        {
+            foreach (var used in await TargetsOfAsync(entry.Id, [RelationshipKind.Calls, RelationshipKind.References], cancellationToken).ConfigureAwait(false))
+            {
+                if (RequestKinds.Contains(used.Kind)
+                    && requests.All(r => r.Id != used.Id)
+                    && (await TypesBuiltOnAsync(used, cancellationToken).ConfigureAwait(false)).Handlers.Count > 0)
+                {
+                    requests.Add(used);
+                }
+            }
+        }
+
+        foreach (var entry in entries)
+        {
+            // A thin method that only sends the request says little, but what it adds is easy to miss.
+            AppendSource(builder, "Endpoint method", entry, source, requests.Count > 0 ? ExplainWrapperLines : ExplainSourceLines);
+            if (requests.Count == 0)
+            {
+                await AppendCalleesAsync(builder, entry, source, cancellationToken).ConfigureAwait(false);
+                await AppendTestsAsync(builder, [entry.Id], cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        foreach (var request in requests)
+        {
+            await AppendRequestAsync(builder, request, source, cancellationToken).ConfigureAwait(false);
+        }
+
+        return builder.ToString().TrimEnd();
+    }
+
+    private async Task<string> ExplainMemberAsync(SymbolNode symbol, CancellationToken cancellationToken)
+    {
+        if (symbol.FilePath is null || symbol.Span is null || IsTypeKind(symbol.Kind))
+        {
+            return await GetSymbolSourceAsync(symbol.Fqn, 0, cancellationToken).ConfigureAwait(false);
+        }
+
+        var builder = new StringBuilder();
+        var source = new LineResolver();
+        AppendSource(builder, symbol.Kind.ToString(), symbol, source, ExplainSourceLines);
+        await AppendCalleesAsync(builder, symbol, source, cancellationToken).ConfigureAwait(false);
+
+        // An interface or abstract member says what, not how: go on to the code that runs.
+        var implementations = IsFrontendKind(symbol.Kind) ? [] : await ProductionImplementationsOfAsync(symbol, cancellationToken).ConfigureAwait(false);
+        foreach (var implementation in implementations.Take(ExplainImplementationCap))
+        {
+            AppendSource(builder, "Implementation", implementation, source, ExplainSourceLines);
+            await AppendCalleesAsync(builder, implementation, source, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (implementations.Count > ExplainImplementationCap)
+        {
+            builder.AppendLine($"...and {implementations.Count - ExplainImplementationCap} more implementation(s): find_implementations lists them.");
+        }
+
+        if (!IsFrontendKind(symbol.Kind))
+        {
+            await AppendTestsAsync(builder, [symbol.Id], cancellationToken).ConfigureAwait(false);
+        }
+
+        return builder.ToString().TrimEnd();
+    }
+
+    private async Task AppendRegistrationAsync(StringBuilder builder, SymbolNode endpoint, LineResolver source, CancellationToken cancellationToken)
+    {
+        string code = endpoint.FilePath is { } file ? source.TextOf(file, endpoint.Span?.Start ?? 0) : string.Empty;
+        builder.AppendLine($"{endpoint.Fqn}{LocationSuffix(endpoint, source)}{(code.Length > 0 ? CodeSeparator + code : string.Empty)}");
+        var isTest = await TestCodeFilterAsync(cancellationToken).ConfigureAwait(false);
+        var calls = await _store.GetEdgesAsync(endpoint.Id, EdgeDirection.Incoming, RelationshipKind.CallsEndpoint, cancellationToken).ConfigureAwait(false);
+        var callers = (await _store.GetNodesByIdsAsync(calls.Select(static c => c.SourceId), cancellationToken).ConfigureAwait(false))
+            .Where(c => !isTest(c)).OrderBy(static c => c.Fqn, StringComparer.Ordinal).ToList();
+        var inferred = await InferredLinkMarkersAsync(callers, cancellationToken).ConfigureAwait(false);
+        builder.AppendLine(callers.Count == 0
+            ? "Frontend calls: none found (not proof that there is none: a URL built at run time is not linked)."
+            : $"Frontend calls ({callers.Count}){await FrontendFolderAsync(cancellationToken).ConfigureAwait(false)}: {ShortList([.. callers.Select(c => c.Fqn + (inferred.GetValueOrDefault(c.Id) ?? string.Empty))], ExplainListCap)}");
+    }
+
+    private async Task AppendRequestAsync(StringBuilder builder, SymbolNode request, LineResolver source, CancellationToken cancellationToken)
+    {
+        AppendSource(builder, "Request", request, source, ExplainSourceLines);
+        var built = await TypesBuiltOnAsync(request, cancellationToken).ConfigureAwait(false);
+        foreach (var validator in built.Validators)
+        {
+            AppendSource(builder, "Validator", validator, source, ExplainSourceLines);
+        }
+
+        if (built.Validators.Count == 0)
+        {
+            builder.AppendLine($"Validator: no FluentValidation validator for {request.Name} in this solution.");
+        }
+
+        var handles = new List<string> { request.Id };
+        foreach (var handler in built.Handlers)
+        {
+            var handle = (await MembersOfAsync(handler.Id, cancellationToken).ConfigureAwait(false))
+                .FirstOrDefault(m => m.Kind == NodeKind.Method && string.Equals(m.Name, "Handle", StringComparison.Ordinal)
+                    && m.Fqn.Contains($"({request.Fqn}", StringComparison.Ordinal)) ?? handler;
+            handles.Add(handle.Id);
+            AppendSource(builder, "Handler", handle, source, ExplainSourceLines);
+            await AppendCalleesAsync(builder, handle, source, cancellationToken).ConfigureAwait(false);
+        }
+
+        await AppendTestsAsync(builder, handles, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>The declaration with its attributes, without documentation comments and shared indentation.</summary>
+    private static void AppendSource(StringBuilder builder, string title, SymbolNode node, LineResolver source, int maxLines)
+    {
+        if (node.FilePath is not { } file || node.Span is not { } span || source.LinesOf(file) is not { } lines)
+        {
+            builder.AppendLine($"{title} {ShortName(node)}{LocationSuffix(node, source)}");
+            return;
+        }
+
+        int first = int.Parse(source.LineOf(file, Math.Min(span.Start, source.LengthOf(file))), CultureInfo.InvariantCulture);
+        int last = int.Parse(source.LineOf(file, Math.Min(span.End, source.LengthOf(file))), CultureInfo.InvariantCulture);
+        while (first > 1 && lines[first - 2].TrimStart().StartsWith('['))
+        {
+            first--;
+        }
+
+        var kept = Enumerable.Range(first, Math.Min(last, lines.Length) - first + 1)
+            .Select(n => (Number: n, Text: lines[n - 1].TrimEnd()))
+            .Where(static l => l.Text.Length > 0 && !l.Text.TrimStart().StartsWith("///", StringComparison.Ordinal))
+            .ToList();
+        builder.AppendLine($"{title} {ShortName(node)} — {file}:{first}");
+        if (kept.Count == 0)
+        {
+            return;
+        }
+
+        int indent = kept.Min(static l => l.Text.Length - l.Text.TrimStart().Length);
+        foreach (var (number, text) in kept.Take(maxLines))
+        {
+            builder.AppendLine($"{number.ToString(CultureInfo.InvariantCulture)}{CodeSeparator}{text[indent..]}");
+        }
+
+        if (kept.Count > maxLines)
+        {
+            builder.AppendLine($"... goes on to line {last}.");
+        }
+    }
+
+    /// <summary>The methods of this solution a member calls, each where its code is: of an interface member, the only implementation.</summary>
+    private async Task AppendCalleesAsync(StringBuilder builder, SymbolNode member, LineResolver source, CancellationToken cancellationToken)
+    {
+        RelationshipKind[] kinds = IsFrontendKind(member.Kind) ? [RelationshipKind.Renders, RelationshipKind.UsesHook] : [RelationshipKind.Calls];
+        var callees = (await TargetsOfAsync(member.Id, kinds, cancellationToken).ConfigureAwait(false))
+            .Where(static c => c.Kind != NodeKind.Constructor)
+            .OrderBy(static c => c.FilePath ?? string.Empty, StringComparer.Ordinal).ThenBy(static c => c.Fqn, StringComparer.Ordinal).ToList();
+        if (callees.Count == 0)
+        {
+            return;
+        }
+
+        builder.AppendLine(IsFrontendKind(member.Kind) ? $"Renders and uses ({callees.Count}):" : $"Calls in this solution ({callees.Count}):");
+        foreach (var callee in callees.Take(ExplainListCap))
+        {
+            var implementations = callee.Kind == NodeKind.Method ? await ProductionImplementationsOfAsync(callee, cancellationToken).ConfigureAwait(false) : [];
+            builder.AppendLine(implementations.Count == 1
+                ? $"  {ShortName(callee)}, implemented{LocationSuffix(implementations[0], source)}"
+                : $"  {ShortName(callee)}{LocationSuffix(callee, source)}");
+        }
+
+        AppendMore(builder, callees.Count, ExplainListCap);
+    }
+
+    /// <summary>What implements a member when the application runs; the fakes of the tests do not say how it works.</summary>
+    private async Task<IReadOnlyList<SymbolNode>> ProductionImplementationsOfAsync(SymbolNode member, CancellationToken cancellationToken)
+    {
+        var all = await ImplementationsOfAsync(member, cancellationToken).ConfigureAwait(false);
+        if (all.Count == 0)
+        {
+            return all;
+        }
+
+        var isTest = await TestCodeFilterAsync(cancellationToken).ConfigureAwait(false);
+        return [.. all.Where(i => !isTest(i)).OrderBy(static i => i.Fqn, StringComparer.Ordinal)];
+    }
+
+    private async Task AppendTestsAsync(StringBuilder builder, IReadOnlyCollection<string> ids, CancellationToken cancellationToken)
+    {
+        var isTest = await TestCodeFilterAsync(cancellationToken).ConfigureAwait(false);
+        var tests = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (string id in ids)
+        {
+            foreach (var user in (await SourcesOfAsync(id, cancellationToken).ConfigureAwait(false)).Where(isTest))
+            {
+                tests.Add(ShortName(user));
+            }
+        }
+
+        builder.AppendLine(tests.Count == 0
+            ? "Tests that use it directly: none."
+            : $"Tests that use it directly ({tests.Count}): {ShortList([.. tests], TestRowCap)}");
+    }
+
+    /// <summary>The request a symbol stands for: itself when something handles it, or what the handler it names handles.</summary>
+    private async Task<SymbolNode?> RequestOfAsync(SymbolNode symbol, CancellationToken cancellationToken)
+    {
+        string? typeId = symbol.Kind == NodeKind.Method && string.Equals(symbol.Name, "Handle", StringComparison.Ordinal)
+            ? (await ContainersOfAsync([symbol.Id], cancellationToken).ConfigureAwait(false)).GetValueOrDefault(symbol.Id)
+            : RequestKinds.Contains(symbol.Kind) ? symbol.Id : null;
+        if (typeId is null)
+        {
+            return null;
+        }
+
+        foreach (var externalBase in await _store.GetExternalBasesAsync(typeId, cancellationToken).ConfigureAwait(false))
+        {
+            string written = externalBase.ConstructedFqn ?? externalBase.BaseFqn;
+            string? requestFqn = FirstTypeArgumentOfHandler(written)
+                ?? (written.StartsWith(ValidatorBase, StringComparison.Ordinal) ? written[ValidatorBase.Length..^1] : null);
+            if (requestFqn is not null)
+            {
+                return (await _store.GetNodesByIdsAsync(RequestKinds.Select(kind => SymbolNode.CreateId(kind, requestFqn)), cancellationToken).ConfigureAwait(false)).FirstOrDefault();
+            }
+        }
+
+        return symbol.Kind != NodeKind.Method && (await TypesBuiltOnAsync(symbol, cancellationToken).ConfigureAwait(false)).Handlers.Count > 0 ? symbol : null;
+    }
+
+    /// <summary>The handlers and validators whose base names the request type: <c>IRequestHandler&lt;TRequest, …&gt;</c>, <c>AbstractValidator&lt;TRequest&gt;</c>.</summary>
+    private async Task<(IReadOnlyList<SymbolNode> Handlers, IReadOnlyList<SymbolNode> Validators)> TypesBuiltOnAsync(SymbolNode request, CancellationToken cancellationToken)
+    {
+        // Whoever handles or validates a request refers to it, in the base list or in a member.
+        var users = await SourcesOfAsync(request.Id, cancellationToken).ConfigureAwait(false);
+        var containers = await ContainersOfAsync(users.Where(static u => !IsTypeKind(u.Kind)).Select(static u => u.Id), cancellationToken).ConfigureAwait(false);
+        var typeIds = users.Where(static u => IsTypeKind(u.Kind)).Select(static u => u.Id).Concat(containers.Values).Distinct(StringComparer.Ordinal).ToList();
+        var handlers = new HashSet<string>(StringComparer.Ordinal);
+        var validators = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var externalBase in await _store.GetExternalBasesAsync(typeIds, cancellationToken).ConfigureAwait(false))
+        {
+            string written = externalBase.ConstructedFqn ?? externalBase.BaseFqn;
+            if (string.Equals(FirstTypeArgumentOfHandler(written), request.Fqn, StringComparison.Ordinal))
+            {
+                handlers.Add(externalBase.TypeId);
+            }
+            else if (string.Equals(written, $"{ValidatorBase}{request.Fqn}>", StringComparison.Ordinal))
+            {
+                validators.Add(externalBase.TypeId);
+            }
+        }
+
+        return (await _store.GetNodesByIdsAsync(handlers, cancellationToken).ConfigureAwait(false),
+            await _store.GetNodesByIdsAsync(validators, cancellationToken).ConfigureAwait(false));
+    }
+
+    private async Task<IReadOnlyList<SymbolNode>> EndpointsHandledByAsync(IReadOnlyCollection<SymbolNode> members, CancellationToken cancellationToken)
+    {
+        var edges = await _store.GetEdgesAsync(members.Select(static m => m.Id).ToList(), EdgeDirection.Incoming, RelationshipKind.HandledBy, cancellationToken).ConfigureAwait(false);
+        return [.. (await _store.GetNodesByIdsAsync(edges.Select(static e => e.SourceId), cancellationToken).ConfigureAwait(false)).OrderBy(static e => e.Fqn, StringComparer.Ordinal)];
+    }
+
+    /// <summary>What calls or refers to a symbol.</summary>
+    private async Task<IReadOnlyList<SymbolNode>> SourcesOfAsync(string id, CancellationToken cancellationToken)
+    {
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var kind in new[] { RelationshipKind.Calls, RelationshipKind.References })
+        {
+            ids.UnionWith((await _store.GetEdgesAsync(id, EdgeDirection.Incoming, kind, cancellationToken).ConfigureAwait(false)).Select(static e => e.SourceId));
+        }
+
+        return await _store.GetNodesByIdsAsync(ids, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<IReadOnlyList<SymbolNode>> TargetsOfAsync(string id, RelationshipKind[] kinds, CancellationToken cancellationToken)
+    {
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var kind in kinds)
+        {
+            ids.UnionWith((await _store.GetEdgesAsync(id, EdgeDirection.Outgoing, kind, cancellationToken).ConfigureAwait(false)).Select(static e => e.TargetId));
+        }
+
+        return await _store.GetNodesByIdsAsync(ids, cancellationToken).ConfigureAwait(false);
+    }
+}

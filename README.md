@@ -64,13 +64,14 @@ That's it. Ask your agent an architecture question and it will call Slnmap.
 
 ## What you can ask
 
-The server exposes nineteen read-only tools. A fully qualified name always works; a shorter one
+The server exposes twenty read-only tools (`slnmap serve --tools core` offers only the six for daily work). A fully qualified name always works; a shorter one
 (`Repo.Get`, `Order`) works when it can only mean one symbol. Results are paged and counts-first. (A note the tools also carry: an FQN does not reveal whether a member is an explicit
 interface implementation.)
 
 | Tool | Example question |
 |---|---|
 | `find_symbol` | "Find the `IBasketService` interface." |
+| `explain` | "How does `PUT /api/basket/{id}` work, from the frontend call to the handler's code?" |
 | `get_dependencies` | "What does `CartController.Index` depend on?" |
 | `impact_analysis` | "What breaks if I change `IBasketService`?" |
 | `get_architecture_overview` | "Show me the projects and how they depend on each other." |
@@ -129,11 +130,17 @@ symbol's name, fully qualified or shorter when that is unique (several matches a
 picked) — not `symbol`, `name`, or `type`; a wrong parameter name fails the call.
 
 Answers print paths relative to the solution's directory, or the frontend's repository (the last line
-names them), and parameter types without their namespace. `slnmap serve --full` prints both in full, for scripts that read the answers.
+names them), and parameter types without their namespace. The rows of `find_usages` and `impact_analysis` carry the line
+of code they point at, and tests are listed (or counted) apart from production code.
+`slnmap serve --full` prints names and paths in full and leaves the code out, for scripts that read the answers.
+
+Every tool definition is sent with every request an agent makes, used or not. `slnmap serve --tools core`
+offers six: `find_symbol`, `find_usages`, `impact_analysis`, `find_implementations`, `find_endpoint`, `explain`.
 
 | Tool | Parameters | Description |
 |---|---|---|
 | `find_symbol` | `query` *(required)*, `kind` *(optional)*, `offset` *(optional, default 0)* | Search symbols by name or FQN, case-insensitive substring; returns kind, FQN, and file — 20 per call (50 with a `kind` filter), with the exact total and the `offset` of the next page. |
+| `explain` | `target` *(required)* | One endpoint, request, handler or method with the code a reader would open next. For a route (`PUT /api/basket/{id}`) or the name of its command, query, handler or action: the registration, the frontend calls, the request with its attributes, its FluentValidation validator, the handler's code, what the handler calls with file and line, and the tests. For any other method: its code (of an interface member, the implementation's), what it calls and the tests. |
 | `get_architecture_overview` | *(none)* | Projects, project-to-project dependencies, node/edge counts by kind, and top-level namespaces. |
 | `get_symbol_source` | `fqn` *(required)*, `context_lines` *(optional, 0–20, default 5)* | Print a symbol's source, body included, up to 120 lines. A longer type comes as an outline: the line each member starts on. |
 | `find_usages` | `fqn` *(required)*, `includeImplementations` *(optional, default false)*, `offset` *(optional, default 0)* | Where a symbol is called or referenced — containing member, and the file and line of its first reference to the symbol (base lists and primary-constructor parameters included); 50 per call, with the `offset` of the next page. Callers that name the interface or base member this one implements or overrides count too, tagged `[via interface]` / `[via base]`. A type naming the symbol as its direct base is tagged `[inherits]` / `[implements]`; a member that never writes the name (`var`, target-typed `new()`) is tagged `[implicit]`. On a property or field, the first page adds a separate, clearly labelled section of DTO members a Mapster / AutoMapper mapping may fill by name. |
