@@ -52,13 +52,24 @@ public sealed class ExplainSliceTests : IDisposable
             public const string ClosedKey = "files.closed";
             public static void EnsureOpen(int id)
             {
-                if (id == 0) throw new InvalidOperationException(ClosedKey);
+                if (IsClosed(id)) throw new InvalidOperationException(ClosedKey);
             }
+            private static bool IsClosed(int id) => id == 0;
         }
         public interface IDb
         {
             Task<int> SaveAsync();
             DbSet<StoredFile> Files { get; }
+            DbSet<FileNote> Notes { get; }
+        }
+        public class FileNote
+        {
+            public int StoredFileId { get; set; }
+            public StoredFile File { get; set; }
+        }
+        public class FileNoteDto
+        {
+            public int StoredFileId { get; set; } // sent, not stored
         }
         public class StoredFile
         {
@@ -99,7 +110,9 @@ public sealed class ExplainSliceTests : IDisposable
         string result = await test.Queries.ExplainAsync("DELETE /api/files/{id}");
 
         Assert.Contains($"Calls FileGuards.EnsureOpen — {AppFile}:39", result, StringComparison.Ordinal);
-        Assert.Contains("if (id == 0) throw new InvalidOperationException(ClosedKey);", result, StringComparison.Ordinal);
+        Assert.Contains("if (IsClosed(id)) throw new InvalidOperationException(ClosedKey);", result, StringComparison.Ordinal);
+        Assert.Contains($"EnsureOpen calls FileGuards.IsClosed — {AppFile}:43", result, StringComparison.Ordinal);
+        Assert.Contains("private static bool IsClosed(int id) => id == 0;", result, StringComparison.Ordinal);
         Assert.Contains("FileGuards.ClosedKey", result, StringComparison.Ordinal);
         Assert.Contains("\"files.closed\"", result, StringComparison.Ordinal);
         Assert.Contains("Also calls (2):", result, StringComparison.Ordinal);
@@ -154,6 +167,10 @@ public sealed class ExplainSliceTests : IDisposable
         Assert.Contains($"Stored by StoredFileConfiguration — {AppFile}:", result, StringComparison.Ordinal);
         Assert.Contains("builder.HasQueryFilter(f => !f.IsDeleted)", result, StringComparison.Ordinal);
         Assert.Contains($"Read and written through IDb.Files — {AppFile}:", result, StringComparison.Ordinal);
+
+        // The entity that points to it, and not the DTO with the same key.
+        Assert.Contains("Entities that point to it (1):", result, StringComparison.Ordinal);
+        Assert.Contains($"  FileNote: StoredFileId, File — {AppFile}:", result, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -260,23 +277,29 @@ public sealed class ExplainSliceTests : IDisposable
         var deleteHandler = Add(graph, NodeKind.Class, "App.DeleteFileHandler", "public class DeleteFileHandler", "\npublic static class FileGuards");
         var deleteHandle = Add(graph, NodeKind.Method, "App.DeleteFileHandler.Handle(App.DeleteFile)", "public async Task<int> Handle(DeleteFile", "\n}\n");
         var ensure = Add(graph, NodeKind.Method, "App.FileGuards.EnsureOpen(int)", "public static void EnsureOpen", "\n}\n");
+        var isClosed = Add(graph, NodeKind.Method, "App.FileGuards.IsClosed(int)", "private static bool IsClosed", "\n");
         var key = Add(graph, NodeKind.Field, "App.FileGuards.ClosedKey", "ClosedKey = ", ";");
         var save = Add(graph, NodeKind.Method, "App.IDb.SaveAsync()", "Task<int> SaveAsync();", "\n");
         var set = Add(graph, NodeKind.Property, "App.IDb.Files", "DbSet<StoredFile> Files", "\n");
+        var context = Add(graph, NodeKind.Interface, "App.IDb", "public interface IDb", "\npublic class FileNote\n");
+        var noteSet = Add(graph, NodeKind.Property, "App.IDb.Notes", "DbSet<FileNote> Notes", "\n");
+        Add(graph, NodeKind.Property, "App.FileNote.StoredFileId", "public int StoredFileId { get; set; }\n", "\n");
+        var noteFile = Add(graph, NodeKind.Property, "App.FileNote.File", "public StoredFile File", "\n");
+        Add(graph, NodeKind.Property, "App.FileNoteDto.StoredFileId", "public int StoredFileId { get; set; } //", "\n");
         var entity = Add(graph, NodeKind.Class, "App.StoredFile", "public class StoredFile\n", "\npublic class StoredFileConfiguration");
         var configuration = Add(graph, NodeKind.Class, "App.StoredFileConfiguration", "public class StoredFileConfiguration", "\npublic class AuditStep");
         var step = Add(graph, NodeKind.Class, "App.AuditStep<TRequest, TResponse>", "public class AuditStep", "\n{");
         var run = SymbolNode.Create(NodeKind.Method, "RunAsync", "App.Long.RunAsync()", longFile, new SourceSpan(0, body.Length));
         graph.AddNode(run);
 
-        foreach (var (owner, member) in new[] { (endpoints, get), (endpoints, delete), (endpoints, getRoute), (endpoints, deleteRoute), (getHandler, getHandle), (deleteHandler, deleteHandle) })
+        foreach (var (owner, member) in new[] { (endpoints, get), (endpoints, delete), (endpoints, getRoute), (endpoints, deleteRoute), (getHandler, getHandle), (deleteHandler, deleteHandle), (context, set), (context, noteSet) })
         {
             Build.Edge(graph, owner, member, RelationshipKind.Contains);
         }
 
         Build.Edge(graph, getRoute, get, RelationshipKind.HandledBy);
         Build.Edge(graph, deleteRoute, delete, RelationshipKind.HandledBy);
-        foreach (var (user, used) in new[] { (get, getFile), (getHandle, getFile), (delete, deleteFile), (deleteHandle, deleteFile), (ensure, key), (set, entity), (configuration, entity) })
+        foreach (var (user, used) in new[] { (get, getFile), (getHandle, getFile), (delete, deleteFile), (deleteHandle, deleteFile), (ensure, key), (set, entity), (noteFile, entity), (configuration, entity) })
         {
             Build.Edge(graph, user, used, RelationshipKind.References);
         }
@@ -285,6 +308,8 @@ public sealed class ExplainSliceTests : IDisposable
         {
             graph.AddEdge(new RelationshipEdge(deleteHandle.Id, called.Id, RelationshipKind.Calls) { Location = new EdgeLocation(AppFile, At(code)) });
         }
+
+        Build.Edge(graph, ensure, isClosed, RelationshipKind.Calls);
 
         void Base(SymbolNode type, string definition, string constructed) =>
             graph.AddExternalBase(new ExternalBase(type.Id, definition, definition[..definition.LastIndexOf('.')], "Lib", ExternalBaseKinds.Interface, AppFile, 1) { ConstructedFqn = constructed });

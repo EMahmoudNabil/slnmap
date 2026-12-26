@@ -11,10 +11,12 @@ Answers now carry the code around each result, not only its place.
 - **`explain`**: code by what it does instead of by file.
   - An endpoint, by its route or any name in its chain: the registration, the frontend calls with the
     hooks, components and route pages they come from, the request with its attributes, the validator, the
-    handler, the code of the short methods it calls, the constants, the pipeline steps around it, the tests.
+    handler, the code of the short methods it calls and of what those leave to their own class, the
+    constants, the pipeline steps around it, the tests.
   - A feature (`/api/orders/*`, or the class that maps its endpoints): every endpoint with its attributes
     and the lines of its handler that refuse, check or filter.
-  - An entity: its class, its EF Core configuration and the `DbSet` it is read through.
+  - An entity: its class, its EF Core configuration, the entities that point to it, and the
+    `DbSet` it is read through.
 - **`slnmap serve --tools core`** offers the six tools for daily work instead of all twenty. An agent
   pays for every tool definition on every request. The default is still `all`.
 - **`find_usages` takes `context`**: lines of code around each usage, with the signature of the method it is

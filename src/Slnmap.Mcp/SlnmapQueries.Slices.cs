@@ -31,20 +31,7 @@ public sealed partial class SlnmapQueries
     private async Task<IReadOnlyList<SymbolNode>> AppendCalleesAsync(
         StringBuilder builder, SymbolNode member, LineResolver source, HashSet<string> shown, CancellationToken cancellationToken)
     {
-        RelationshipKind[] kinds = IsFrontendKind(member.Kind) ? [RelationshipKind.Renders, RelationshipKind.UsesHook] : [RelationshipKind.Calls];
-        var order = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var kind in kinds)
-        {
-            foreach (var edge in await _store.GetEdgesAsync(member.Id, EdgeDirection.Outgoing, kind, cancellationToken).ConfigureAwait(false))
-            {
-                int at = edge.Location?.SpanStart ?? int.MaxValue;
-                order[edge.TargetId] = Math.Min(order.GetValueOrDefault(edge.TargetId, int.MaxValue), at);
-            }
-        }
-
-        var callees = (await _store.GetNodesByIdsAsync(order.Keys, cancellationToken).ConfigureAwait(false))
-            .Where(static c => c.Kind != NodeKind.Constructor)
-            .OrderBy(c => order[c.Id]).ThenBy(static c => c.Fqn, StringComparer.Ordinal).ToList();
+        var callees = await CalleesInOrderAsync(member, cancellationToken).ConfigureAwait(false);
         if (callees.Count == 0)
         {
             return [];
@@ -77,6 +64,30 @@ public sealed partial class SlnmapQueries
                 : $"  {ShortName(callee)}{LocationSuffix(callee, source)}{length}");
         }
 
+        // A short helper often leaves the rule itself to its own class: "EnsureEditable" asks "LockKey".
+        foreach (var helper in helpers.ToList())
+        {
+            foreach (var next in await CalleesInOrderAsync(helper, cancellationToken).ConfigureAwait(false))
+            {
+                if (next.Kind != NodeKind.Method || OwnerOf(next) != OwnerOf(helper) || !shown.Add(next.Id))
+                {
+                    continue;
+                }
+
+                int lines = SourceLinesOf(next, source).Lines.Count;
+                if (lines <= HelperLinesMax && lines <= left)
+                {
+                    left -= lines;
+                    helpers.Add(next);
+                    AppendSource(code, $"{helper.Name} calls", next, source, HelperLinesMax);
+                }
+                else
+                {
+                    rows.Add($"  {ShortName(next)}, from {helper.Name}{LocationSuffix(next, source)} ({lines.ToString(CultureInfo.InvariantCulture)} lines)");
+                }
+            }
+        }
+
         builder.Append(code);
         if (rows.Count > 0)
         {
@@ -91,6 +102,32 @@ public sealed partial class SlnmapQueries
         }
 
         return helpers;
+    }
+
+    private async Task<IReadOnlyList<SymbolNode>> CalleesInOrderAsync(SymbolNode member, CancellationToken cancellationToken)
+    {
+        RelationshipKind[] kinds = IsFrontendKind(member.Kind) ? [RelationshipKind.Renders, RelationshipKind.UsesHook] : [RelationshipKind.Calls];
+        var order = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var kind in kinds)
+        {
+            foreach (var edge in await _store.GetEdgesAsync(member.Id, EdgeDirection.Outgoing, kind, cancellationToken).ConfigureAwait(false))
+            {
+                int at = edge.Location?.SpanStart ?? int.MaxValue;
+                order[edge.TargetId] = Math.Min(order.GetValueOrDefault(edge.TargetId, int.MaxValue), at);
+            }
+        }
+
+        return [.. (await _store.GetNodesByIdsAsync(order.Keys, cancellationToken).ConfigureAwait(false))
+            .Where(static c => c.Kind != NodeKind.Constructor)
+            .OrderBy(c => order[c.Id]).ThenBy(static c => c.Fqn, StringComparer.Ordinal)];
+    }
+
+    /// <summary>The full name of the type that declares a member.</summary>
+    private static string OwnerOf(SymbolNode member)
+    {
+        string path = member.Fqn.Split('(')[0];
+        int dot = path.LastIndexOf('.');
+        return dot < 0 ? string.Empty : path[..dot];
     }
 
     /// <summary>
@@ -327,13 +364,59 @@ public sealed partial class SlnmapQueries
         }
 
         var isTest = await TestCodeFilterAsync(cancellationToken).ConfigureAwait(false);
-        var sets = (await SourcesOfAsync(entity.Id, cancellationToken).ConfigureAwait(false))
-            .Where(p => p.Kind == NodeKind.Property && !isTest(p) && p.FilePath is { } file
-                && source.TextOf(file, p.Span?.Start ?? 0).Contains($"DbSet<{entity.Name}>", StringComparison.Ordinal))
-            .OrderBy(static p => p.Fqn, StringComparer.Ordinal).ToList();
+        var typed = (await SourcesOfAsync(entity.Id, cancellationToken).ConfigureAwait(false))
+            .Where(p => p.Kind == NodeKind.Property && !isTest(p) && p.FilePath is not null).ToList();
+        var sets = typed.Where(p => DbSetOf(p, source) == entity.Name).OrderBy(static p => p.Fqn, StringComparer.Ordinal).ToList();
+        await AppendHoldersAsync(builder, entity, typed, sets, source, cancellationToken).ConfigureAwait(false);
         foreach (var set in sets)
         {
             builder.AppendLine($"Read and written through {ShortName(set)}{LocationSuffix(set, source)}: find_usages lists every place.");
         }
     }
+
+    /// <summary>
+    /// The other stored types that point to an entity, by a key named after it or a property of its type:
+    /// what a delete leaves behind. A type is stored when the same context has a set of it, so that the
+    /// many DTOs with the same key stay out.
+    /// </summary>
+    private async Task AppendHoldersAsync(
+        StringBuilder builder, SymbolNode entity, IReadOnlyList<SymbolNode> typed, IReadOnlyList<SymbolNode> sets, LineResolver source, CancellationToken cancellationToken)
+    {
+        var stored = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string context in sets.Select(OwnerOf).Distinct(StringComparer.Ordinal))
+        {
+            foreach (var type in await _store.GetNodesByFqnAsync(context, cancellationToken).ConfigureAwait(false))
+            {
+                stored.UnionWith((await MembersOfAsync(type.Id, cancellationToken).ConfigureAwait(false)).Select(m => DbSetOf(m, source)).OfType<string>());
+            }
+        }
+
+        var keys = await _store.GetNodesByNameAsync(entity.Name + "Id", cancellationToken).ConfigureAwait(false);
+        var holders = typed.Concat(keys)
+            .Where(p => p.Kind == NodeKind.Property && p.FilePath is not null && !sets.Contains(p) && stored.Contains(OwnerOf(p).Split('.')[^1]))
+            .DistinctBy(static p => p.Id)
+            .GroupBy(OwnerOf, StringComparer.Ordinal)
+            .OrderBy(static g => g.Key, StringComparer.Ordinal).ToList();
+        if (holders.Count == 0)
+        {
+            return;
+        }
+
+        builder.AppendLine($"Entities that point to it ({holders.Count}):");
+        foreach (var holder in holders.Take(ExplainListCap))
+        {
+            var members = holder.OrderBy(static p => p.Span?.Start ?? 0).ToList();
+            builder.AppendLine($"  {holder.Key.Split('.')[^1]}: {string.Join(", ", members.Select(static p => p.Name))}{LocationSuffix(members[0], source)}");
+        }
+
+        AppendMore(builder, holders.Count, ExplainListCap);
+    }
+
+    private static string? DbSetOf(SymbolNode property, LineResolver source) =>
+        property is { Kind: NodeKind.Property, FilePath: { } file } && DbSetType().Match(source.TextOf(file, property.Span?.Start ?? 0)) is { Success: true } match
+            ? match.Groups[1].Value
+            : null;
+
+    [GeneratedRegex(@"\bDbSet<(?:[\w.]+\.)?(\w+)>")]
+    private static partial Regex DbSetType();
 }
