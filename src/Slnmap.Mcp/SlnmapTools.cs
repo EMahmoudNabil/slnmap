@@ -261,8 +261,9 @@ public static class SlnmapTools
         IGraphStore store,
         [Description("The route to find: a template or a concrete request path.")] string route,
         [Description("Optional HTTP verb filter: GET, POST, PUT, DELETE, or PATCH.")] string? verb = null,
-        CancellationToken cancellationToken = default)
-        => new SlnmapQueries(store).FindEndpointAsync(route, verb, cancellationToken);
+        CancellationToken cancellationToken = default,
+        AnswerStyle? style = null)
+        => new SlnmapQueries(store, style).FindEndpointAsync(route, verb, cancellationToken);
 
     [McpServerTool(Name = "find_orphan_calls")]
     [Description(

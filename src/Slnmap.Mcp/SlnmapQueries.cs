@@ -407,7 +407,7 @@ public sealed partial class SlnmapQueries
         if (offset > 0)
         {
             await (_style.ShowCode
-                ? AppendImpactRowsAsync(builder, all, seeds.Keys, offset, cancellationToken)
+                ? AppendImpactRowsAsync(builder, all, seeds.Keys, false, offset, cancellationToken)
                 : AppendDependentsAsync(builder, all, offset, cancellationToken)).ConfigureAwait(false);
             return builder.ToString().TrimEnd();
         }
@@ -441,7 +441,7 @@ public sealed partial class SlnmapQueries
 
         if (_style.ShowCode)
         {
-            await AppendImpactRowsAsync(builder, all, seeds.Keys, offset, cancellationToken).ConfigureAwait(false);
+            await AppendImpactRowsAsync(builder, all, seeds.Keys, atLimit > 0, offset, cancellationToken).ConfigureAwait(false);
         }
         else
         {
@@ -1506,6 +1506,41 @@ public sealed partial class SlnmapQueries
             string line = text[start..(end < 0 ? text.Length : end)].Trim();
             return line.Length <= CodeWidth ? line : line[..CodeWidth] + "...";
         }
+
+        /// <summary>The nearest line above that opens the block around an offset, skipping the ones that name nothing (<c>try {</c>, <c>if (…) {</c>).</summary>
+        public string EnclosingLineOf(string file, int charOffset)
+        {
+            if (LinesOf(file) is not { } lines)
+            {
+                return string.Empty;
+            }
+
+            int at = int.Parse(LineOf(file, charOffset), System.Globalization.CultureInfo.InvariantCulture) - 1;
+            int indent = IndentOf(lines[at]);
+            for (int i = at - 1; i >= 0 && indent > 0; i--)
+            {
+                string line = lines[i].Trim();
+                if (line.Length == 0 || IndentOf(lines[i]) >= indent)
+                {
+                    continue;
+                }
+
+                indent = IndentOf(lines[i]);
+                if (char.IsLetter(line[0]) && !BlocksWithoutName.Contains(line.Split(' ', '(', '{')[0]))
+                {
+                    return line.Length <= CodeWidth ? line : line[..CodeWidth] + "...";
+                }
+            }
+
+            return string.Empty;
+        }
+
+        private static readonly HashSet<string> BlocksWithoutName = new(StringComparer.Ordinal)
+        {
+            "try", "if", "else", "for", "while", "switch", "case", "return", "do", "catch", "finally", "await", "default",
+        };
+
+        private static int IndentOf(string line) => line.Length - line.TrimStart().Length;
 
         /// <summary>The line at an offset, with the next one when the value of a field is written there.</summary>
         public string DeclarationOf(string file, int charOffset)

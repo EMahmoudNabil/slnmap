@@ -15,6 +15,28 @@ public sealed partial class SlnmapQueries
     /// <summary>Between the symbol and the code of a row; <see cref="AnswerCompactor"/> leaves what follows alone.</summary>
     internal const string CodeSeparator = " | ";
 
+    /// <summary>
+    /// Where a list comes from, said in the answer itself: an agent that cannot tell runs the same search
+    /// again as text. "Complete" only for C#, where the compiler binds every reference; a React list can
+    /// miss a component that is chosen at run time.
+    /// </summary>
+    private static string BasisOf(SymbolNode node, bool cutOff = false) => IsFrontendKind(node.Kind)
+        ? "Followed through imports and renders by the TypeScript compiler, not matched by name."
+        : $"Complete for the C# code{(cutOff ? " down to that depth" : string.Empty)}: the compiler bound each reference, so a text search can only add comments and strings.";
+
+    /// <summary>One frontend call as a row: where, the code, and the line that opens the block around it (usually the function).</summary>
+    private static string CallSiteRow(SymbolNode call, string? marker, LineResolver source)
+    {
+        if (call.FilePath is not { } file || call.Span is not { } span)
+        {
+            return call.Fqn + marker;
+        }
+
+        string code = source.TextOf(file, span.Start);
+        string around = source.EnclosingLineOf(file, span.Start);
+        return $"{call.Fqn}{marker}{(code.Length > 0 ? CodeSeparator + code : string.Empty)}{(around.Length > 0 ? $"  (inside: {around})" : string.Empty)}";
+    }
+
     /// <summary>One usage as a row: the member that has it, where it is, and what the row says about how.</summary>
     private readonly record struct UsageRow(SymbolNode User, EdgeLocation? Reference, string Tags);
 
@@ -45,6 +67,11 @@ public sealed partial class SlnmapQueries
         if (tests.Count > 0 && offset == 0)
         {
             builder.AppendLine($"In tests ({tests.Count}): {ShortList([.. tests.Select(static t => ShortName(t.User)).Distinct(StringComparer.Ordinal)], TestRowCap)}");
+        }
+
+        if (rows.Count > 0 && offset == 0)
+        {
+            builder.AppendLine(BasisOf(rows[0].User));
         }
     }
 
@@ -124,7 +151,7 @@ public sealed partial class SlnmapQueries
     /// Tests are counted, not listed.
     /// </summary>
     private async Task AppendImpactRowsAsync(
-        StringBuilder builder, IReadOnlyList<ReachableNode> all, IReadOnlyCollection<string> seedIds, int offset, CancellationToken cancellationToken)
+        StringBuilder builder, IReadOnlyList<ReachableNode> all, IReadOnlyCollection<string> seedIds, bool cutOff, int offset, CancellationToken cancellationToken)
     {
         var isTest = await TestCodeFilterAsync(cancellationToken).ConfigureAwait(false);
         var source = new LineResolver();
@@ -205,6 +232,11 @@ public sealed partial class SlnmapQueries
         if (tests > 0 && offset == 0)
         {
             builder.AppendLine($"Test code that depends on it: {tests} symbol(s), not listed.");
+        }
+
+        if (all.Count > 0 && offset == 0)
+        {
+            builder.AppendLine(BasisOf(all[0].Node, cutOff));
         }
     }
 

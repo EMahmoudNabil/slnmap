@@ -181,9 +181,19 @@ public sealed partial class SlnmapQueries
         var callers = (await _store.GetNodesByIdsAsync(calls.Select(static c => c.SourceId), cancellationToken).ConfigureAwait(false))
             .Where(c => !isTest(c)).OrderBy(static c => c.Fqn, StringComparer.Ordinal).ToList();
         var inferred = await InferredLinkMarkersAsync(callers, cancellationToken).ConfigureAwait(false);
-        builder.AppendLine(callers.Count == 0
-            ? "Frontend calls: none found (not proof that there is none: a URL built at run time is not linked)."
-            : $"Frontend calls ({callers.Count}){await FrontendFolderAsync(cancellationToken).ConfigureAwait(false)}: {ShortList([.. callers.Select(c => c.Fqn + (inferred.GetValueOrDefault(c.Id) ?? string.Empty))], ExplainListCap)}");
+        if (callers.Count == 0)
+        {
+            builder.AppendLine("Frontend calls: none found (not proof that there is none: a URL built at run time is not linked).");
+            return;
+        }
+
+        builder.AppendLine($"Frontend calls ({callers.Count}){await FrontendFolderAsync(cancellationToken).ConfigureAwait(false)}:");
+        foreach (var caller in callers.Take(ExplainListCap))
+        {
+            builder.AppendLine($"  {CallSiteRow(caller, inferred.GetValueOrDefault(caller.Id), source)}");
+        }
+
+        AppendMore(builder, callers.Count, ExplainListCap);
     }
 
     private async Task AppendRequestAsync(StringBuilder builder, SymbolNode request, LineResolver source, CancellationToken cancellationToken)

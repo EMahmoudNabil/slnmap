@@ -82,6 +82,7 @@ public sealed class AgentAnswerTests : IDisposable
 
         Assert.Contains($"  {AppFile}:13 CreateOrderHandler.Handle | return _repo.SaveAsync(request.Id, new List<System.String>());", result, StringComparison.Ordinal);
         Assert.Contains("In tests (1): RepoTests.Saves", result, StringComparison.Ordinal);
+        Assert.Contains("Complete for the C# code: ", result, StringComparison.Ordinal);
         Assert.DoesNotContain("_repo.SaveAsync(1)", result, StringComparison.Ordinal);
     }
 
@@ -165,6 +166,26 @@ public sealed class AgentAnswerTests : IDisposable
         Assert.Contains($"Implementation Repo.SaveAsync — {AppFile}:22", result, StringComparison.Ordinal);
         Assert.Contains("Task.FromResult(id)", result, StringComparison.Ordinal);
         Assert.Contains("Tests that use it directly (1): RepoTests.Saves", result, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task FrontendCall_ComesWithItsCodeAndTheFunctionAroundIt()
+    {
+        var graph = OrderGraph();
+        string file = Path.Combine(_directory, "web", "orderService.ts").Replace('\\', '/');
+        const string text = "export async function createOrder(order: Order) {\n  try {\n    return await http.post('/api/orders', order)\n  } catch { return null }\n}\n";
+        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        File.WriteAllText(file, text);
+        int at = text.IndexOf("http.post", StringComparison.Ordinal);
+        var call = SymbolNode.Create(NodeKind.FrontendCallSite, "/orders", "POST web/orderService.ts:3:18", file, new SourceSpan(at, at + 9));
+        graph.AddNode(call);
+        Build.Edge(graph, call, graph.Nodes.Single(static n => n.Fqn == "POST /api/orders"), RelationshipKind.CallsEndpoint);
+        await using var test = await TestGraph.CreateAsync(graph);
+        const string row = "POST web/orderService.ts:3:18 | return await http.post('/api/orders', order)  (inside: export async function createOrder(order: Order) {)";
+
+        Assert.Contains(row, await test.Queries.ExplainAsync("POST /api/orders"), StringComparison.Ordinal);
+        Assert.Contains(row, await new SlnmapQueries(test.Store, AnswerStyle.WithCode).FindEndpointAsync("/api/orders", null), StringComparison.Ordinal);
+        Assert.Contains("Called from the frontend by: POST web/orderService.ts:3:18", await test.Queries.FindEndpointAsync("/api/orders", null), StringComparison.Ordinal);
     }
 
     [Fact]
