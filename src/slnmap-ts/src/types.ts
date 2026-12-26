@@ -159,7 +159,7 @@ export interface StructureSection {
   modules: string[];
   symbols: StructureSymbol[];
   edges: StructureEdge[];
-  /** After 0.5.0; additive, like the section itself. */
+  /** Since 0.6.0; additive, like the section itself. */
   declarations: StructureDeclaration[];
   uses: StructureUse[];
   unresolved: StructureUnresolved[];

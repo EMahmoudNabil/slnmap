@@ -23,7 +23,9 @@ npx slnmap-ts extract <project-root> --tsconfig <path/to/tsconfig.json> --out <f
 Besides call sites, the artifact carries a `structure` object (additive to `schemaVersion: 2`; a
 reader that predates it ignores it): `modules` (every source file), `symbols` (components and hooks
 declared at a module's top level, FQN `file#Name`), `edges` (`imports`, `reExports`, `renders`,
-`usesHook`, each with the file/line of the reference), `unresolved` (an import, JSX tag or hook
+`usesHook`, each with the file/line of the reference), `declarations` (every other function, type and
+value at a module's top level, and the methods of its classes and objects), `uses` (which declaration
+mentions which; `memberOnly` when it is named only to reach a member), `unresolved` (an import, JSX tag or hook
 call that could not be pinned to a declaration, with a category — `unresolved-module`,
 `dynamic-import`, `unresolved-symbol`, `dynamic-component`, `dynamic-hook` — and a reason) and
 `stats`. References to packages are counted under `stats.external`, not reported as unresolved.

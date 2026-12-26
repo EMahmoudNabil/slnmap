@@ -2,9 +2,19 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
-## Unreleased
+## 0.21.0
 
-Answers now carry the code around each result, not only its place.
+Answers now carry the code around each result, not only its place, and the graph knows the functions of
+the frontend and who changes a value.
+
+Ships with **slnmap-ts 0.6.0**, which `analyze-ts` now pins. No graph schema change: an existing database
+keeps working and is answered as before. Run `slnmap analyze`, `analyze-ts` and `link` once to get the new facts.
+
+What it saves, measured with a coding agent on a large private solution against searching by hand, every
+answer checked: 7 direct questions ("who calls this", "which pages does it reach"; two runs each, with 0.20.0,
+five of its tools and a short usage note) cost 56% less. Whole tasks (change plan, security, impact and code
+review; 4 tasks not used while building, three runs each, with this version) cost 9% less, which misses the
+10% limit for chance set beforehand. Expect better answers, not a smaller bill.
 
 ### Added
 
@@ -21,7 +31,7 @@ Answers now carry the code around each result, not only its place.
   `FrontendValue`), with an edge from each declaration to every other one it mentions (`Uses`), through
   barrels, renames, namespace imports, service objects and `await import()`. The way from an endpoint to the
   page is now a chain of edges: HTTP call, the function it is in, the hook or component that calls it, the
-  route page. Needs a run of `analyze-ts` with the slnmap-ts of this release; a graph without them is
+  route page, also through a Next.js route handler. Needs a run of `analyze-ts`; a graph without them is
   answered as before.
 - **Who changes a value**: a member that assigns a property or field, or adds to or removes from the
   collection or `DbSet` it holds, has a `Writes` edge next to its `References` edge. `find_usages` puts
@@ -41,6 +51,8 @@ Answers now carry the code around each result, not only its place.
 - **`impact_analysis`** names the endpoints (with file and line), the frontend calls and the route pages
   (each with the components on the way to it) first, then the direct dependents with their line of code, then one row per file further out. Test
   code is counted, not listed.
+- **`impact_analysis`** goes on from the frontend calls to the route pages, past the depth of the C# side.
+- `analyze-ts` takes about a third longer on a large frontend (52 s instead of 40 s for 4,800 modules).
 - `slnmap serve --full` answers both as before, for scripts that read them.
 
 ## 0.20.0

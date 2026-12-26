@@ -85,7 +85,7 @@ public sealed record TsStructureStats(
 /// schemaVersion 2: an artifact from a slnmap-ts that predates it, or that ran with
 /// <c>--no-structure</c>, has no <c>structure</c> object, which reads as <see langword="null"/>. The same
 /// for <c>declarations</c> (functions, types and values; <c>kind</c> says which) and <c>uses</c> (edges
-/// without a <c>kind</c>), which slnmap-ts has after 0.5.0.
+/// without a <c>kind</c>), which slnmap-ts has since 0.6.0.
 /// </summary>
 public sealed record TsStructure(
     [property: JsonPropertyName("modules")] IReadOnlyList<string>? Modules,

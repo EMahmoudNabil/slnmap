@@ -1581,7 +1581,7 @@ static string CurrentVersion() =>
 /// two today (they live in different toolchains); a version bump on one side without the other
 /// is a real drift risk worth a manual note in the release checklist.
 /// </summary>
-static string PinnedSlnmapTsVersion() => "0.5.0";
+static string PinnedSlnmapTsVersion() => "0.6.0";
 
 /// <summary>An empty path is usually a script variable that was never set: say so, instead of failing inside Path.</summary>
 static void RejectEmptyPath(System.CommandLine.Parsing.SymbolResult result)

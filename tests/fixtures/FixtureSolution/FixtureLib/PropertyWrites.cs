@@ -14,6 +14,8 @@ public record Ticket
     public TimeSpan Spent { get; set; }
 }
 
+public record TicketKey(int Number, string Prefix);
+
 public sealed class TicketSetters
 {
     public TicketSetters SetProperty<T>(Func<Ticket, T> property, T value) => this;
@@ -45,6 +47,8 @@ public static class PropertyWriters
     public static void AddNote(Ticket ticket) => ticket.Notes.Add("note");
 
     public static void ClearNotes(Ticket? ticket) => ticket?.Notes.Clear();
+
+    public static TicketKey Renumber(TicketKey key) => key with { Number = 2 };
 
     public static int DeleteClosed() => TicketStore.Tickets.Where(t => t.Status == "closed").ExecuteDelete();
 }

@@ -72,5 +72,17 @@ public sealed class PropertyWriteTests : IClassFixture<AnalyzedFixtureSolution>
         Assert.Contains("Changed by (2), tests left out", answer, StringComparison.Ordinal);
         Assert.Contains("PropertyWriters.AddNote", answer, StringComparison.Ordinal);
         Assert.DoesNotContain("PropertyReaders.CountNotes", answer, StringComparison.Ordinal);
+        Assert.DoesNotContain("Set by every call of the constructor", answer, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Explain_OfAPositionalRecordProperty_SaysThatTheConstructorSetsIt()
+    {
+        await using var test = await TestGraph.CreateAsync(_graph);
+
+        string answer = await test.Queries.ExplainAsync("TicketKey.Number");
+
+        Assert.Contains("Set by every call of the constructor of TicketKey", answer, StringComparison.Ordinal);
+        Assert.Contains("PropertyWriters.Renumber", answer, StringComparison.Ordinal);
     }
 }
