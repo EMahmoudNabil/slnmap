@@ -1,4 +1,5 @@
 using Slnmap.Core.Graph;
+using Slnmap.Core.Storage;
 using Slnmap.Mcp;
 using Xunit;
 
@@ -84,6 +85,60 @@ public sealed class AgentAnswerTests : IDisposable
         Assert.Contains("In tests (1): RepoTests.Saves", result, StringComparison.Ordinal);
         Assert.Contains("Complete for the C# code: ", result, StringComparison.Ordinal);
         Assert.DoesNotContain("_repo.SaveAsync(1)", result, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task FindUsages_WithContext_ShowsTheMemberAroundTheUsageAndItsConstants()
+    {
+        await using var test = await TestGraph.CreateAsync(OrderGraph());
+
+        string result = await new SlnmapQueries(test.Store, AnswerStyle.WithCode).FindUsagesAsync("App.IRepo.SaveAsync(int)", includeImplementations: false, context: 1);
+
+        string expected = string.Join(Environment.NewLine,
+            $"  {AppFile}:13 CreateOrderHandler.Handle",
+            "  11 | public Task<int> Handle(CreateOrder request)",
+            "  12 | {",
+            "  13 |     return _repo.SaveAsync(request.Id, new List<System.String>());",
+            "  14 | }");
+        Assert.Contains(expected, result, StringComparison.Ordinal);
+        Assert.DoesNotContain("Limits.Folder", result, StringComparison.Ordinal); // not named in the lines shown
+        Assert.Contains("In tests (1): RepoTests.Saves", result, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ImpactOfAComponent_ShowsTheWayFromEachRoutePage()
+    {
+        var graph = new CodeGraph();
+        SymbolNode Component(string fqn)
+        {
+            var node = SymbolNode.Create(NodeKind.FrontendComponent, fqn[(fqn.LastIndexOf('#') + 1)..], fqn, "C:/web/" + fqn.Split('#')[0], new SourceSpan(0, 1));
+            graph.AddNode(node);
+            return node;
+        }
+
+        var banner = Component("src/ui/Banner.tsx#Banner");
+        var table = Component("src/orders/Table.tsx#Table");
+        var orders = Component("src/orders/Orders.tsx#Orders");
+        var page = Component("src/app/orders/page.tsx#Page");
+        Build.Edge(graph, table, banner, RelationshipKind.Renders);
+        Build.Edge(graph, orders, table, RelationshipKind.Renders);
+        Build.Edge(graph, page, orders, RelationshipKind.Renders);
+        await using var test = await TestGraph.CreateAsync(graph);
+
+        string result = await new SlnmapQueries(test.Store, AnswerStyle.WithCode).ImpactAnalysisAsync(banner.Fqn);
+
+        Assert.Contains("  src/app/orders/page.tsx > Orders > Table" + Environment.NewLine, result, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task FindUsages_DoesNotClaimToBeComplete_WhenRazorMarkupWasLeftOut()
+    {
+        await using var test = await TestGraph.CreateAsync(OrderGraph(), (MetaKeys.RazorFilesDetected, "3"));
+
+        string result = await new SlnmapQueries(test.Store, AnswerStyle.WithCode).FindUsagesAsync("App.IRepo.SaveAsync(int)");
+
+        Assert.DoesNotContain("Complete", result, StringComparison.Ordinal);
+        Assert.Contains("Razor markup is not analyzed", result, StringComparison.Ordinal);
     }
 
     [Fact]

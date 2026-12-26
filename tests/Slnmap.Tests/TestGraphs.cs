@@ -23,12 +23,17 @@ internal sealed class TestGraph : IAsyncDisposable
 
     public SlnmapQueries Queries => new(Store);
 
-    public static async Task<TestGraph> CreateAsync(CodeGraph graph)
+    public static async Task<TestGraph> CreateAsync(CodeGraph graph, params (string Key, string Value)[] more)
     {
         string directory = Path.Combine(Path.GetTempPath(), "slnmap-synth", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
         var store = new SqliteGraphStore(Path.Combine(directory, "g.db"));
         var meta = new Dictionary<string, string>(StringComparer.Ordinal) { [MetaKeys.LastAnalyzed] = "test" };
+        foreach (var (key, value) in more)
+        {
+            meta[key] = value;
+        }
+
         await store.SaveAsync(graph, Array.Empty<FileRecord>(), meta);
         return new TestGraph(directory, store);
     }

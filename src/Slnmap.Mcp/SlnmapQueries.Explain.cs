@@ -227,9 +227,10 @@ public sealed partial class SlnmapQueries
 
     /// <summary>
     /// The declaration of each constant the code above names: a permission, a folder, a message key. The
-    /// name alone does not say the value, and it is one line.
+    /// name alone does not say the value, and it is one line. <paramref name="onlyIn"/>: the code that was
+    /// shown, when that is less than the whole members.
     /// </summary>
-    private async Task AppendConstantsAsync(StringBuilder builder, IReadOnlyList<SymbolNode> users, LineResolver source, CancellationToken cancellationToken)
+    private async Task AppendConstantsAsync(StringBuilder builder, IReadOnlyList<SymbolNode> users, LineResolver source, CancellationToken cancellationToken, string? onlyIn = null)
     {
         var fields = new Dictionary<string, SymbolNode>(StringComparer.Ordinal);
         foreach (var user in users)
@@ -245,6 +246,7 @@ public sealed partial class SlnmapQueries
         }
 
         var rows = fields.Values
+            .Where(f => onlyIn is null || onlyIn.Contains(f.Name, StringComparison.Ordinal))
             .Select(f => (Field: f, Code: source.DeclarationOf(f.FilePath!, f.Span?.Start ?? 0)))
             .Where(static f => f.Code.Contains("const ", StringComparison.Ordinal) || f.Code.Contains("static readonly ", StringComparison.Ordinal))
             .OrderBy(static f => f.Field.Fqn, StringComparer.Ordinal).ToList();

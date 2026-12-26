@@ -26,7 +26,8 @@ public static class McpServerHost
     /// <summary>Sent once per session. Without it an agent greps first and checks the graph's answers with grep again.</summary>
     internal const string Instructions =
         "A compiler-made graph of this solution's C# code and of the React frontend analyzed with it. Ask it before " +
-        "searching or reading files: find_usages for who calls or uses a symbol, impact_analysis for what a change " +
+        "searching or reading files: find_usages for who calls or uses a symbol (with context: 10 when each caller has " +
+        "to be reviewed or changed), impact_analysis for what a change " +
         "reaches (endpoints, frontend calls, route pages), explain for how an endpoint, request, handler or method " +
         "works (its code comes with the answer), find_endpoint for the frontend callers of a route. The lists are " +
         "complete and rows show the line of code, so do not search for the same thing again or open a file only to " +

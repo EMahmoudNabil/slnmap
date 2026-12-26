@@ -105,9 +105,10 @@ public static class SlnmapTools
         [Description("Name of the symbol.")] string fqn,
         [Description("Also count usages of the symbol's implementations/overrides. Default false.")] bool includeImplementations = false,
         [Description("Zero-based position to start listing from; the previous page's output names it. Default 0.")] int offset = 0,
+        [Description("Lines of code to show around each usage, with its method's signature and the values of the constants it names; 10 is enough to review every caller without opening files. At most 25. Default 0: the line alone.")] int context = 0,
         CancellationToken cancellationToken = default,
         AnswerStyle? style = null)
-        => new SlnmapQueries(store, style).FindUsagesAsync(fqn, includeImplementations, offset, cancellationToken);
+        => new SlnmapQueries(store, style).FindUsagesAsync(fqn, includeImplementations, offset, context, cancellationToken);
 
     [McpServerTool(Name = "find_implementations")]
     [Description(

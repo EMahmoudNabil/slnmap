@@ -11,18 +11,32 @@ public sealed partial class SlnmapQueries
     private const int TestRowCap = 10;
     private const int ImpactRowCap = 60;
     private const int NamesPerFileCap = 4;
+    private const int ContextRowCap = 15;
+    private const int ContextLinesMax = 25;
+    private const int SignatureLinesMax = 6;
 
     /// <summary>Between the symbol and the code of a row; <see cref="AnswerCompactor"/> leaves what follows alone.</summary>
     internal const string CodeSeparator = " | ";
 
     /// <summary>
     /// Where a list comes from, said in the answer itself: an agent that cannot tell runs the same search
-    /// again as text. "Complete" only for C#, where the compiler binds every reference; a React list can
-    /// miss a component that is chosen at run time.
+    /// again as text. "Complete" only for C#, where the compiler binds every reference, and only when no
+    /// markup was left out; a React list can miss a component that is chosen at run time.
     /// </summary>
-    private static string BasisOf(SymbolNode node, bool cutOff = false) => IsFrontendKind(node.Kind)
-        ? "Followed through imports and renders by the TypeScript compiler, not matched by name."
-        : $"Complete for the C# code{(cutOff ? " down to that depth" : string.Empty)}: the compiler bound each reference, so a text search can only add comments and strings.";
+    private async Task<string> BasisOfAsync(SymbolNode node, bool cutOff, CancellationToken cancellationToken)
+    {
+        if (IsFrontendKind(node.Kind))
+        {
+            return "Followed through imports and renders by the TypeScript compiler, not matched by name.";
+        }
+
+        var meta = await _store.GetMetaAsync(cancellationToken).ConfigureAwait(false);
+        bool markup = new[] { MetaKeys.RazorFilesDetected, MetaKeys.RazorPagesNotModeled }
+            .Any(key => meta.TryGetValue(key, out string? count) && count is not ("0" or ""));
+        return markup
+            ? "The compiler bound each reference in the C# code. Razor markup is not analyzed: search .razor and .cshtml files as text."
+            : $"Complete for the C# code{(cutOff ? " down to that depth" : string.Empty)}: the compiler bound each reference, so a text search can only add comments and strings.";
+    }
 
     /// <summary>One frontend call as a row: where, the code, and the line that opens the block around it (usually the function).</summary>
     private static string CallSiteRow(SymbolNode call, string? marker, LineResolver source)
@@ -45,22 +59,38 @@ public sealed partial class SlnmapQueries
     /// as one short list. Paging counts the production rows only, so a widely tested symbol does not
     /// spend its first page on tests.
     /// </summary>
-    private async Task AppendUsageRowsAsync(StringBuilder builder, IReadOnlyList<UsageRow> rows, int offset, CancellationToken cancellationToken)
+    private async Task AppendUsageRowsAsync(StringBuilder builder, IReadOnlyList<UsageRow> rows, int offset, int context, CancellationToken cancellationToken)
     {
         var isTest = await TestCodeFilterAsync(cancellationToken).ConfigureAwait(false);
         var production = rows.Where(r => !isTest(r.User)).ToList();
         var tests = rows.Where(r => isTest(r.User)).ToList();
         var source = new LineResolver();
 
-        var page = production.Skip(offset).Take(UsageCap).ToList();
+        int cap = context > 0 ? ContextRowCap : UsageCap;
+        var page = production.Skip(offset).Take(cap).ToList();
         if (page.Count == 0 && offset > 0)
         {
-            builder.AppendLine(PastTheEnd(offset, Math.Max(production.Count, 1), UsageCap, "usage(s) outside tests"));
+            builder.AppendLine(PastTheEnd(offset, Math.Max(production.Count, 1), cap, "usage(s) outside tests"));
         }
 
+        var shown = new StringBuilder();
         foreach (var row in page)
         {
-            builder.AppendLine(CodeRow(row.User, row.Reference, row.Tags, source));
+            if (context > 0 && row.Reference is { } reference && row.User.Span is not null)
+            {
+                AppendCodeAround(shown, row, reference, Math.Min(context, ContextLinesMax), source);
+            }
+            else
+            {
+                shown.AppendLine(CodeRow(row.User, row.Reference, row.Tags, source));
+            }
+        }
+
+        string code = shown.ToString();
+        builder.Append(code);
+        if (context > 0)
+        {
+            await AppendConstantsAsync(builder, [.. page.Select(static r => r.User)], source, cancellationToken, code).ConfigureAwait(false);
         }
 
         AppendNextPage(builder, offset, page.Count, production.Count);
@@ -71,7 +101,48 @@ public sealed partial class SlnmapQueries
 
         if (rows.Count > 0 && offset == 0)
         {
-            builder.AppendLine(BasisOf(rows[0].User));
+            builder.AppendLine(await BasisOfAsync(rows[0].User, cutOff: false, cancellationToken).ConfigureAwait(false));
+        }
+    }
+
+    /// <summary>The usage with the lines around it, inside its member; a signature above that window is shown too.</summary>
+    private static void AppendCodeAround(StringBuilder builder, UsageRow row, EdgeLocation reference, int context, LineResolver source)
+    {
+        string file = reference.FilePath;
+        if (source.LinesOf(file) is not { } lines || row.User.Span is not { } span)
+        {
+            builder.AppendLine(CodeRow(row.User, reference, row.Tags, source));
+            return;
+        }
+
+        int NumberAt(int offset) => int.Parse(source.LineOf(file, Math.Min(offset, source.LengthOf(file))), CultureInfo.InvariantCulture);
+        int at = NumberAt(reference.SpanStart);
+        bool inMember = string.Equals(row.User.FilePath, file, StringComparison.Ordinal);
+        int start = inMember ? NumberAt(span.Start) : at;
+        int first = inMember ? Math.Max(start, at - context) : at - context;
+        int last = Math.Min(inMember ? NumberAt(span.End) : lines.Length, at + context);
+
+        builder.AppendLine($"  {file}:{at} {ShortName(row.User)}{row.Tags}");
+        int signatureEnd = start;
+        while (signatureEnd < first - 1 && signatureEnd - start < SignatureLinesMax && !lines[signatureEnd - 1].Contains(')'))
+        {
+            signatureEnd++;
+        }
+
+        var numbers = (first > start ? Enumerable.Range(start, signatureEnd - start + 1) : [])
+            .Concat(Enumerable.Range(Math.Max(first, 1), last - Math.Max(first, 1) + 1)).Distinct()
+            .Where(n => lines[n - 1].Trim().Length > 0).ToList();
+        int indent = numbers.Min(n => lines[n - 1].Length - lines[n - 1].TrimStart().Length);
+        int previous = 0;
+        foreach (int number in numbers)
+        {
+            if (previous > 0 && number > signatureEnd && previous == signatureEnd && first > signatureEnd + 1)
+            {
+                builder.AppendLine("  ...");
+            }
+
+            builder.AppendLine($"  {number.ToString(CultureInfo.InvariantCulture)}{CodeSeparator}{lines[number - 1].TrimEnd()[indent..]}");
+            previous = number;
         }
     }
 
@@ -186,13 +257,18 @@ public sealed partial class SlnmapQueries
                 AppendMore(builder, calls.Count, ImpactListCap);
             }
 
-            var pages = farEnds.Select(static r => RoutePageOf(r.Node)).OfType<string>().Distinct(StringComparer.Ordinal).ToList();
+            var pages = farEnds.Where(static r => RoutePageOf(r.Node) is not null)
+                .GroupBy(static r => RoutePageOf(r.Node)!, StringComparer.Ordinal)
+                .Select(static g => (File: g.Key, Node: g.OrderBy(static r => r.Depth).ThenBy(static r => r.Node.Kind == NodeKind.FrontendComponent ? 0 : 1).First()))
+                .ToList();
             if (pages.Count > 0)
             {
-                builder.AppendLine($"Route pages reached ({pages.Count}):");
-                foreach (string page in pages.Take(ImpactListCap))
+                builder.AppendLine($"Route pages reached ({pages.Count}), each with a shortest way down to it:");
+                var reached = all.ToDictionary(static r => r.Node.Id, StringComparer.Ordinal);
+                var nearer = new Dictionary<string, ReachableNode?>(StringComparer.Ordinal);
+                foreach (var (file, node) in pages.Take(ImpactListCap))
                 {
-                    builder.AppendLine($"  {page}");
+                    builder.AppendLine($"  {file}{await WayDownAsync(node, reached, nearer, cancellationToken).ConfigureAwait(false)}");
                 }
 
                 AppendMore(builder, pages.Count, ImpactListCap);
@@ -236,7 +312,7 @@ public sealed partial class SlnmapQueries
 
         if (all.Count > 0 && offset == 0)
         {
-            builder.AppendLine(BasisOf(all[0].Node, cutOff));
+            builder.AppendLine(await BasisOfAsync(all[0].Node, cutOff, cancellationToken).ConfigureAwait(false));
         }
     }
 
@@ -253,6 +329,44 @@ public sealed partial class SlnmapQueries
         {
             builder.AppendLine($"  ...and {total - cap} more.");
         }
+    }
+
+    /// <summary>
+    /// " > OrdersPage > OrderTable": the components between a page and the changing symbol, one per hop.
+    /// The page alone says that it is reached; an agent then searches for how.
+    /// </summary>
+    private async Task<string> WayDownAsync(
+        ReachableNode from, IReadOnlyDictionary<string, ReachableNode> reached, Dictionary<string, ReachableNode?> nearer, CancellationToken cancellationToken)
+    {
+        var names = new List<string>();
+        for (var current = from; current.Depth > 1;)
+        {
+            if (!nearer.TryGetValue(current.Node.Id, out var next))
+            {
+                var edges = await _store.GetEdgesAsync(current.Node.Id, EdgeDirection.Outgoing, cancellationToken: cancellationToken).ConfigureAwait(false);
+                next = edges.Where(static e => e.Kind != RelationshipKind.Contains)
+                    .Select(e => reached.GetValueOrDefault(e.TargetId))
+                    .Where(r => r is not null && r.Depth == current.Depth - 1)
+                    .OrderBy(static r => r!.Node.Kind == NodeKind.FrontendModule ? 1 : 0).ThenBy(static r => r!.Node.Fqn, StringComparer.Ordinal)
+                    .FirstOrDefault();
+                nearer[current.Node.Id] = next;
+            }
+
+            if (next is null)
+            {
+                break;
+            }
+
+            // A file on the way (a barrel that re-exports) is not a step a reader can see on the page.
+            if (next.Node.Kind != NodeKind.FrontendModule)
+            {
+                names.Add(ShortName(next.Node));
+            }
+
+            current = next;
+        }
+
+        return names.Count == 0 ? string.Empty : " > " + string.Join(" > ", names);
     }
 
     private static string? RoutePageOf(SymbolNode node)

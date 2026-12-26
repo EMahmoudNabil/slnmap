@@ -587,7 +587,11 @@ public sealed partial class SlnmapQueries
     /// onwards is reachable instead of "...and N more". With or without implementations, the list
     /// is ordered by file, then FQN, then id, so pages never overlap or skip.
     /// </param>
-    public async Task<string> FindUsagesAsync(string fqn, bool includeImplementations, int offset = 0, CancellationToken cancellationToken = default)
+    /// <param name="context">
+    /// Lines of code to show around each usage, with the signature of the member it is in and the
+    /// constants it names: what a review of every caller reads next. 0 shows the line alone.
+    /// </param>
+    public async Task<string> FindUsagesAsync(string fqn, bool includeImplementations, int offset = 0, int context = 0, CancellationToken cancellationToken = default)
     {
         if (await NotAnalyzedAsync(cancellationToken).ConfigureAwait(false) is { } notReady)
         {
@@ -595,12 +599,13 @@ public sealed partial class SlnmapQueries
         }
 
         offset = Math.Max(offset, 0);
+        bool showCode = _style.ShowCode || context > 0;
 
         var resolved = await ResolveNameAsync(fqn, cancellationToken).ConfigureAwait(false);
         var (matches, notFound) = resolved;
         if (notFound is not null)
         {
-            return await PerOverloadAsync(resolved, offset, name => FindUsagesAsync(name, includeImplementations, 0, cancellationToken)).ConfigureAwait(false) ?? notFound;
+            return await PerOverloadAsync(resolved, offset, name => FindUsagesAsync(name, includeImplementations, 0, context, cancellationToken)).ConfigureAwait(false) ?? notFound;
         }
 
         var implementations = new List<SymbolNode>();
@@ -743,10 +748,10 @@ public sealed partial class SlnmapQueries
 
         var lineResolver = new LineResolver();
         var builder = new StringBuilder();
-        if (_style.ShowCode)
+        if (showCode)
         {
             builder.AppendLine($"{ordered.Count} usage(s) of {matches[0].Fqn}{implementationsNote}{contractsNote}; one row per member, with the first line that uses it:");
-            await AppendUsageRowsAsync(builder, [.. ordered.Select(u => new UsageRow(u, firstReference.GetValueOrDefault(u.Id)?.Location, TagsOf(u)))], offset, cancellationToken).ConfigureAwait(false);
+            await AppendUsageRowsAsync(builder, [.. ordered.Select(u => new UsageRow(u, firstReference.GetValueOrDefault(u.Id)?.Location, TagsOf(u)))], offset, context, cancellationToken).ConfigureAwait(false);
             page = [];
         }
         else
@@ -754,7 +759,7 @@ public sealed partial class SlnmapQueries
             builder.AppendLine($"{ordered.Count} usage(s) of {matches[0].Fqn} (by containing member, up to {UsageCap}{implementationsNote}{contractsNote}){pageNote}:");
         }
 
-        if (page.Count == 0 && !_style.ShowCode)
+        if (page.Count == 0 && !showCode)
         {
             int lastPageStart = (ordered.Count - 1) / UsageCap * UsageCap;
             builder.AppendLine($"  offset {offset} is past the end: {ordered.Count} usage(s) in total; the last page starts at offset {lastPageStart}.");
