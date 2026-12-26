@@ -53,4 +53,26 @@ public enum RelationshipKind
 
     /// <summary>Source component, hook (or module) calls target hook, resolved to its declaration.</summary>
     UsesHook = 11,
+
+    /// <summary>
+    /// Source frontend declaration (or module) mentions target declaration, component or hook — a call, a
+    /// type, a value handed over — where <see cref="Renders"/> and <see cref="UsesHook"/> do not say it
+    /// already; and the declaration an HTTP call is written in uses that <see cref="NodeKind.FrontendCallSite"/>.
+    /// </summary>
+    Uses = 12,
+
+    /// <summary>
+    /// Source member changes target property or field: assigns it (object initializers, <c>with</c>,
+    /// <c>++</c>, <c>out</c>/<c>ref</c>, EF Core's <c>SetProperty</c>), or adds to, removes from or clears
+    /// the collection or <c>DbSet</c> it holds. In addition to the <see cref="References"/> edge every
+    /// mention has, located at the first write.
+    /// </summary>
+    Writes = 13,
+
+    /// <summary>
+    /// Source frontend declaration names target only to reach a member of it that has an edge of its own:
+    /// <c>orderService.save()</c> uses <c>save</c> and names <c>orderService</c>. Without the difference,
+    /// everything that uses any function of a service object would seem to reach every other one.
+    /// </summary>
+    UsesMember = 14,
 }

@@ -12,13 +12,37 @@ public static class McpServerHost
 {
     /// <summary>Runs the server until <paramref name="cancellationToken"/> is signalled or stdin closes.</summary>
     public static Task RunAsync(IGraphStore store, CancellationToken cancellationToken = default) =>
-        RunAsync(store, fullOutput: false, cancellationToken);
+        RunAsync(store, fullOutput: false, cancellationToken: cancellationToken);
+
+    /// <summary>
+    /// The tools an agent needs for daily work. Every tool definition is sent with every request the agent
+    /// makes, used or not, so the ones for a rare question are left to <c>slnmap serve --tools all</c>.
+    /// </summary>
+    internal static readonly IReadOnlySet<string> CoreTools = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "find_symbol", "find_usages", "impact_analysis", "find_implementations", "find_endpoint", "explain",
+    };
+
+    /// <summary>Sent once per session. Without it an agent greps first and checks the graph's answers with grep again.</summary>
+    internal const string Instructions =
+        "A compiler-made graph of this solution's C# code and of the frontend analyzed with it: its components and " +
+        "hooks, and its functions, types and constants. Ask it before " +
+        "searching or reading files: find_usages for who calls or uses a symbol and, for a property or a DbSet, who " +
+        "changes it (with context: 10 when each caller has " +
+        "to be reviewed or changed), impact_analysis for what a change " +
+        "reaches (endpoints, frontend calls, route pages), explain for how an endpoint, request, handler, method, " +
+        "entity or frontend function works, and with \"/api/route/*\" for the permissions and checks of a whole feature. explain shows " +
+        "the code itself, whole, with line numbers: ask it first and do not open those files again. The lists are " +
+        "complete and rows show the line of code, so do not search for the same thing again or open a file only to " +
+        "see that line. A unique short name works (Repo.Get). The graph has no text: use text search for labels, " +
+        "messages and configuration.";
 
     /// <param name="fullOutput">
     /// Keeps every path absolute and every parameter type fully qualified, for scripts that read the
     /// answers. By default they are shortened, which is what an agent wants to pay for.
     /// </param>
-    public static async Task RunAsync(IGraphStore store, bool fullOutput, CancellationToken cancellationToken = default)
+    /// <param name="allTools">Offers every tool instead of <see cref="CoreTools"/>.</param>
+    public static async Task RunAsync(IGraphStore store, bool fullOutput, bool allTools = true, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(store);
 
@@ -34,8 +58,9 @@ public static class McpServerHost
         builder.Logging.AddConsole(options => options.LogToStandardErrorThreshold = LogLevel.Trace);
 
         builder.Services.AddSingleton(store);
+        builder.Services.AddSingleton(fullOutput ? AnswerStyle.Full : AnswerStyle.WithCode);
         builder.Services
-            .AddMcpServer()
+            .AddMcpServer(options => options.ServerInstructions = Instructions)
             .WithStdioServerTransport()
             .WithToolsFromAssembly();
 
@@ -51,6 +76,17 @@ public static class McpServerHost
                 typeof(McpServerTool),
                 provider => new ShapedFailureTool((McpServerTool)CreateInner(provider, descriptor), store, heads, fullOutput),
                 descriptor.Lifetime));
+        }
+
+        if (!allTools)
+        {
+            builder.Services.PostConfigure<McpServerOptions>(static options =>
+            {
+                foreach (var tool in options.ToolCollection?.Where(t => !CoreTools.Contains(t.ProtocolTool.Name)).ToList() ?? [])
+                {
+                    options.ToolCollection!.Remove(tool);
+                }
+            });
         }
 
         // stdout is reserved for the JSON-RPC protocol; this readiness note goes to stderr so a human

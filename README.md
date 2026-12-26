@@ -64,13 +64,14 @@ That's it. Ask your agent an architecture question and it will call Slnmap.
 
 ## What you can ask
 
-The server exposes nineteen read-only tools. A fully qualified name always works; a shorter one
+The server exposes twenty read-only tools (`slnmap serve --tools core` offers only the six for daily work). A fully qualified name always works; a shorter one
 (`Repo.Get`, `Order`) works when it can only mean one symbol. Results are paged and counts-first. (A note the tools also carry: an FQN does not reveal whether a member is an explicit
 interface implementation.)
 
 | Tool | Example question |
 |---|---|
 | `find_symbol` | "Find the `IBasketService` interface." |
+| `explain` | "How does `PUT /api/basket/{id}` work, from the page to the handler's code?" "Which endpoints under `/api/basket/*` have no permission?" "How is `Order` stored?" |
 | `get_dependencies` | "What does `CartController.Index` depend on?" |
 | `impact_analysis` | "What breaks if I change `IBasketService`?" |
 | `get_architecture_overview` | "Show me the projects and how they depend on each other." |
@@ -129,14 +130,20 @@ symbol's name, fully qualified or shorter when that is unique (several matches a
 picked) — not `symbol`, `name`, or `type`; a wrong parameter name fails the call.
 
 Answers print paths relative to the solution's directory, or the frontend's repository (the last line
-names them), and parameter types without their namespace. `slnmap serve --full` prints both in full, for scripts that read the answers.
+names them), and parameter types without their namespace. The rows of `find_usages` and `impact_analysis` carry the line
+of code they point at, and tests are listed (or counted) apart from production code.
+`slnmap serve --full` prints names and paths in full and leaves the code out, for scripts that read the answers.
+
+Every tool definition is sent with every request an agent makes, used or not. `slnmap serve --tools core`
+offers six: `find_symbol`, `find_usages`, `impact_analysis`, `find_implementations`, `find_endpoint`, `explain`.
 
 | Tool | Parameters | Description |
 |---|---|---|
 | `find_symbol` | `query` *(required)*, `kind` *(optional)*, `offset` *(optional, default 0)* | Search symbols by name or FQN, case-insensitive substring; returns kind, FQN, and file — 20 per call (50 with a `kind` filter), with the exact total and the `offset` of the next page. |
+| `explain` | `target` *(required)* | Code by what it does instead of by file. **An endpoint** (`PUT /api/basket/{id}`, or the name of its command, query, handler or action): the registration, the frontend calls with the hooks, components and route pages they come from, the request with its attributes, its FluentValidation validator, the handler, the code of the methods it calls that are at most 30 lines (longer ones by name and length), the constants, the mediator pipeline steps around it, and the tests. **A feature** (`/api/basket/*`, or the class that maps its endpoints): every endpoint with its attributes and, for up to 25 endpoints, the lines of its handler that refuse, check or filter. Those lines are picked by how they are written: read one endpoint before calling a check missing. **An entity**: its class, its `IEntityTypeConfiguration` the `DbSet` it is read through, and the members that change it, each with the properties it sets. **A frontend function**: its code, the request it sends with the endpoint behind it, the short functions, types and constants it uses, and every place that uses it with the pages that is on. **A property**: who changes it. **Any other member**: its code (of an interface member, the implementation's), what it calls and the tests. |
 | `get_architecture_overview` | *(none)* | Projects, project-to-project dependencies, node/edge counts by kind, and top-level namespaces. |
 | `get_symbol_source` | `fqn` *(required)*, `context_lines` *(optional, 0–20, default 5)* | Print a symbol's source, body included, up to 120 lines. A longer type comes as an outline: the line each member starts on. |
-| `find_usages` | `fqn` *(required)*, `includeImplementations` *(optional, default false)*, `offset` *(optional, default 0)* | Where a symbol is called or referenced — containing member, and the file and line of its first reference to the symbol (base lists and primary-constructor parameters included); 50 per call, with the `offset` of the next page. Callers that name the interface or base member this one implements or overrides count too, tagged `[via interface]` / `[via base]`. A type naming the symbol as its direct base is tagged `[inherits]` / `[implements]`; a member that never writes the name (`var`, target-typed `new()`) is tagged `[implicit]`. On a property or field, the first page adds a separate, clearly labelled section of DTO members a Mapster / AutoMapper mapping may fill by name. |
+| `find_usages` | `fqn` *(required)*, `includeImplementations` *(optional, default false)*, `offset` *(optional, default 0)*, `context` *(optional, 0-25, default 0)* | Where a symbol is called or referenced — containing member, and the file and line of its first reference to the symbol (base lists and primary-constructor parameters included); 50 per call, with the `offset` of the next page. `context` shows that many lines of code around each usage, 15 members per call. Callers that name the interface or base member this one implements or overrides count too, tagged `[via interface]` / `[via base]`. A type naming the symbol as its direct base is tagged `[inherits]` / `[implements]`; a member that never writes the name (`var`, target-typed `new()`) is tagged `[implicit]`. On a property or field, the members that change it (assign it, or add to or remove from the collection or `DbSet` it holds) come first, tagged `[writes]`; one set through a positional record's constructor or by a mapper is not among them. The first page also adds a separate, clearly labelled section of DTO members a Mapster / AutoMapper mapping may fill by name. |
 | `get_dependencies` | `fqn` *(required)*, `direction` *(optional: `outgoing`/`incoming`, default `outgoing`)*, `depth` *(optional, 1–3, default 1)* | A symbol's dependencies grouped by relationship kind (Calls, Implements, Inherits, References); a type includes those of its members. |
 | `find_implementations` | `fqn` *(required)*, `offset` *(optional, default 0)* | Concrete types implementing an interface / deriving from a base, or members overriding a virtual/interface member — 100 per call, with the exact total and the `offset` of the next page. Also accepts an external type (from a package or the framework) by FQN, with or without its type arguments (`Mediator.IPipelineBehavior`). |
 | `get_type_hierarchy` | `fqn` *(required)*, `direction` *(optional: `up`/`down`/`both`, default `both`)*, `depth` *(optional, 1–10, default 5)*, `offset` *(optional, default 0)* | Base and/or derived type tree as an indented text tree. Going up, base types and interfaces from packages or the framework appear as `[external]` lines (`[unresolved]` when the project isn't restored). |
@@ -249,20 +256,26 @@ hook?" and "who imports this file?" no longer need a grep:
 - `FrontendComponent` / `FrontendHook` — a component (function, arrow, class, `memo`/`forwardRef`-
   wrapped) or a `useXxx` hook declared at a module's top level; FQN = `src/path/File.tsx#Name`
   (`#default` for an anonymous default export).
+- `FrontendFunction` / `FrontendType` / `FrontendValue` — anything else a module declares at its top level:
+  a function (also through a wrapper, `guarded(async () => …)`), a method of a class or of an object
+  (`src/orders/service.ts#orderService.save`), a class, interface, type alias or enum, and any other
+  variable: a constant, a schema, a route map.
 - Edges `Imports` and `ReExports` (module to module; a barrel's `export * from` / `export { x } from`),
   `Renders` (a JSX tag, resolved to the component's declaration — through a barrel, an alias, `lazy()`
   or `next/dynamic` — never to the barrel) and `UsesHook` (a `useXxx()` call, resolved to its declaration).
+  `Uses` is every other mention of a declaration — a call, a type, a value handed over — and runs from a
+  function, hook or component to the HTTP calls written in it.
 - `UnresolvedReference` — an import, tag or hook call it cannot pin to a declaration (a component
   picked from a map at run time, a prop used as a tag, `import(variable)`), each with its category
   and reason, the way `UnresolvedCallSite` works. Packages (React itself, MUI, ...) are not nodes.
 
-No new tools: `find_symbol` (kind `FrontendComponent`, `FrontendHook`, `FrontendModule`),
+No new tools: `find_symbol` (kinds as above),
 `find_usages` (file:line of the JSX tag, call or import, tagged `[renders]`, `[uses-hook]`,
 `[imports]`, `[re-exports]`), `get_dependencies` and `impact_analysis` (a hook's components and
 their parents; a file's importers through any barrel) work on them as they do on C# symbols.
-`--no-structure` skips it. Rendering or hook use inside a component defined within another function,
-and `React.createElement(Foo)` / `component={Foo}` references (a component passed, not rendered),
-are not edges in this version. Like call sites, structure is dropped by the next `analyze`; re-run
+`--no-structure` skips it. Rendering or hook use inside a component defined within another function
+counts for the declaration around it; `React.createElement(Foo)` / `component={Foo}` (a component
+passed, not rendered) is a `Uses` edge, not `Renders`. Like call sites, structure is dropped by the next `analyze`; re-run
 `analyze-ts`. On a large app the structure roughly doubles the extractor's time; `--exclude-tests`
 leaves test helpers out of the component list.
 

@@ -29,6 +29,7 @@ public sealed class McpFailureShapeTests
         // excluded from the advertised parameters. The store is never opened here.
         var services = new ServiceCollection();
         services.AddSingleton<IGraphStore>(new SqliteGraphStore(Path.Combine(Path.GetTempPath(), "never-opened.db")));
+        services.AddSingleton(AnswerStyle.WithCode);
         var provider = services.BuildServiceProvider();
 
         var tools = new List<(string, string, JsonElement)>();
@@ -68,7 +69,7 @@ public sealed class McpFailureShapeTests
     [Fact]
     public void AllToolsAreUnderTest()
     {
-        Assert.Equal(19, Tools.Count); // 15 + find_unused_symbols, get_attribute_usages, get_di_registrations, find_callers_of_external (v0.14.0)
+        Assert.Equal(20, Tools.Count); // 15 + find_unused_symbols, get_attribute_usages, get_di_registrations, find_callers_of_external (v0.14.0) + explain
     }
 
     // ---- valid_parameters has one source: the advertised schema ---------------------------------

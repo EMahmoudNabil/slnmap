@@ -61,6 +61,6 @@ internal static class ToolParameters
         public object? GetService(Type serviceType) =>
             serviceType == typeof(IServiceProviderIsService) ? this : null;
 
-        public bool IsService(Type serviceType) => serviceType == typeof(IGraphStore);
+        public bool IsService(Type serviceType) => serviceType == typeof(IGraphStore) || serviceType == typeof(AnswerStyle);
     }
 }

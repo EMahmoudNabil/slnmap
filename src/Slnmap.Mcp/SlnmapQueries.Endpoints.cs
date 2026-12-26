@@ -359,6 +359,17 @@ public sealed partial class SlnmapQueries
                         string callerList = string.Join(", ", callers
                             .OrderBy(c => c.Fqn, StringComparer.Ordinal)
                             .Select(c => c.Fqn + (inferredLinks.GetValueOrDefault(c.Id) ?? string.Empty)));
+                        if (_style.ShowCode)
+                        {
+                            builder.AppendLine($"    Frontend calls ({callers.Count}){await FrontendFolderAsync(cancellationToken).ConfigureAwait(false)}:");
+                            foreach (var caller in callers.OrderBy(static c => c.Fqn, StringComparer.Ordinal))
+                            {
+                                builder.AppendLine($"      {CallSiteRow(caller, inferredLinks.GetValueOrDefault(caller.Id), resolver)}");
+                            }
+
+                            continue;
+                        }
+
                         builder.AppendLine($"    Called from the frontend by: {callerList}");
                     }
                 }

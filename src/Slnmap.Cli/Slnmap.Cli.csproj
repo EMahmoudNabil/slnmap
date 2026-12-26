@@ -8,7 +8,7 @@
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>slnmap</ToolCommandName>
     <PackageId>Slnmap</PackageId>
-    <Version>0.20.0</Version>
+    <Version>0.21.0</Version>
     <RollForward>Major</RollForward>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageIcon>icon.png</PackageIcon>
@@ -16,21 +16,18 @@
     <Copyright>Copyright (c) 2026 the Slnmap authors. All rights reserved.</Copyright>
     <PackageProjectUrl>https://slnmap.dev</PackageProjectUrl>
     <PackageTags>dotnet;roslyn;mcp;ai;code-analysis;claude-code;knowledge-graph</PackageTags>
-    <PackageReleaseNotes>0.20.0 - answers that were wrong without saying so, found by checking every tool against the source
-of a large solution. No graph schema change; re-run slnmap analyze once.
+    <PackageReleaseNotes>0.21.0 - answers carry the code around each result, and the graph knows more. No graph schema change;
+run slnmap analyze, analyze-ts and link once more to get the new facts.
 
-Fixed: find_usages counts the callers that hold the interface or base; impact_analysis goes through
-interfaces, mediator handlers (MediatR / Mediator) and a class's members, and reaches the Next.js
-pages of a deep component; get_dependencies on a type includes its members; get_symbol_source prints
-the whole body; no false project cycle from generated types; find_callers_of_external takes a type or
-a member; generated frontend folders (.next, .nuxt, ...) stay out of the graph.
+Added: explain (an endpoint, a feature, an entity or a function by what it does: permissions,
+validator, handler, helpers, tests, and the pages it is used on); the functions, types and values of
+the frontend as symbols; who changes a property, an entity or a DbSet, not only who uses it;
+find_usages with lines of code around each usage; slnmap serve --tools core, six tools instead of
+twenty.
 
-Added: short names work when they are unique; paging in every tool that used to stop at a cap;
-slnmap-ts 0.5.0 resolves URLs built before the call, and reports the callers of a helper that takes
-the URL (downloadFile(url), a hand-written fetch client).
-
-Changed: answers use relative paths and short parameter types. slnmap serve --full keeps the old form
-for scripts that read them.
+Changed: rows of find_usages and impact_analysis show the line of code; tests are listed apart.
+slnmap serve --full keeps the old form for scripts. analyze-ts needs slnmap-ts 0.6.0 (fetched by npx),
+and takes about a third longer on a large frontend.
 
 Source: https://github.com/EMahmoudNabil/slnmap</PackageReleaseNotes>
   </PropertyGroup>

@@ -475,6 +475,17 @@ analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
                 + pal.Label(" hook-use edges, ")
                 + pal.Number(structure.Unresolved!.Count.ToString(CultureInfo.InvariantCulture))
                 + pal.Label(" unresolved"));
+            if (structure.Declarations is { } declarations)
+            {
+                Console.WriteLine(
+                    pal.Label("           ")
+                    + string.Join(pal.Label(", "), declarations.GroupBy(d => d.Kind!).OrderBy(g => g.Key, StringComparer.Ordinal)
+                        .Select(g => pal.Number(g.Count().ToString(CultureInfo.InvariantCulture)) + pal.Label($" {g.Key}s")))
+                    + pal.Label("; ")
+                    + pal.Number((Count(RelationshipKind.Uses) + Count(RelationshipKind.UsesMember)).ToString(CultureInfo.InvariantCulture))
+                    + pal.Label(" use edges"));
+            }
+
             if (verbose)
             {
                 foreach (var (category, count) in structure.Unresolved!.GroupBy(u => u.Category!).Select(g => (g.Key, g.Count())).OrderByDescending(p => p.Item2))
@@ -898,10 +909,18 @@ var fullOutputOption = new Option<bool>("--full")
         "By default both are shortened, which costs an agent about a quarter fewer tokens.",
 };
 
+var toolsOption = new Option<string>("--tools")
+{
+    Description = "Which tools to offer: 'core' (the six for daily work; an agent pays for every tool definition on every request) or 'all'.",
+    DefaultValueFactory = _ => "all",
+};
+toolsOption.AcceptOnlyFromAmong("core", "all");
+
 var serveCommand = new Command("serve", "Serve the code graph to MCP clients over stdio.")
 {
     dbOption,
     fullOutputOption,
+    toolsOption,
 };
 serveCommand.SetAction(async (parseResult, cancellationToken) =>
 {
@@ -937,7 +956,8 @@ serveCommand.SetAction(async (parseResult, cancellationToken) =>
         }
     }
 
-    await McpServerHost.RunAsync(store, parseResult.GetValue(fullOutputOption), cancellationToken).ConfigureAwait(false);
+    await McpServerHost.RunAsync(
+        store, parseResult.GetValue(fullOutputOption), parseResult.GetValue(toolsOption) != "core", cancellationToken).ConfigureAwait(false);
     return 0;
 });
 
@@ -1561,7 +1581,7 @@ static string CurrentVersion() =>
 /// two today (they live in different toolchains); a version bump on one side without the other
 /// is a real drift risk worth a manual note in the release checklist.
 /// </summary>
-static string PinnedSlnmapTsVersion() => "0.5.0";
+static string PinnedSlnmapTsVersion() => "0.6.0";
 
 /// <summary>An empty path is usually a script variable that was never set: say so, instead of failing inside Path.</summary>
 static void RejectEmptyPath(System.CommandLine.Parsing.SymbolResult result)

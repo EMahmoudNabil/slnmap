@@ -14,22 +14,20 @@ public static class SlnmapTools
 {
     /// <summary>
     /// Liveness check kept callable in-process (e.g. from tests), but intentionally NOT decorated as an
-    /// MCP tool — the advertised surface is exactly the fifteen documented, read-only tools.
+    /// MCP tool — the advertised surface is exactly the documented, read-only tools.
     /// </summary>
     public static string Ping() => "pong";
 
     [McpServerTool(Name = "find_symbol")]
     [Description(
-        "Search symbols by name or fully qualified name (case-insensitive substring). Each match has " +
-        "its kind, FQN and file, shortest FQN first, 20 per call (50 with a kind filter), with the " +
-        "exact total. After `analyze-ts`, React components, hooks and source files are symbols too " +
-        "(kinds FrontendComponent, FrontendHook, FrontendModule; FQN \"src/path/File.tsx#Name\", or the " +
-        "relative path of a module). The other tools accept a unique short name directly, so this is " +
-        "for when you do not know the name. Example: {\"query\": \"IShape\", \"kind\": \"Interface\"}")]
+        "Search symbols by part of a name (case-insensitive), 20 per call, 50 with a kind filter. Finds C# " +
+        "symbols, endpoints, and what the frontend declares (kinds FrontendComponent, FrontendHook, " +
+        "FrontendFunction, FrontendType, FrontendValue, FrontendModule). Only needed when the name is unknown: the other tools take a unique short name. " +
+        "Example: {\"query\": \"IShape\", \"kind\": \"Interface\"}")]
     public static Task<string> FindSymbol(
         IGraphStore store,
         [Description("Text matched against symbol name and FQN (case-insensitive substring).")] string query,
-        [Description("Optional kind filter: Namespace, Class, Interface, Struct, Record, Enum, EnumMember, Delegate, Method, Constructor, Property, Field, Event, Endpoint, FrontendModule, FrontendComponent, FrontendHook, UnresolvedReference.")] string? kind = null,
+        [Description("Optional kind filter: Namespace, Class, Interface, Struct, Record, Enum, EnumMember, Delegate, Method, Constructor, Property, Field, Event, Endpoint, FrontendModule, FrontendComponent, FrontendHook, FrontendFunction, FrontendType, FrontendValue, UnresolvedReference.")] string? kind = null,
         [Description("Zero-based position to start listing from; the previous page's output names it. Default 0.")] int offset = 0,
         CancellationToken cancellationToken = default)
         => new SlnmapQueries(store).FindSymbolAsync(query, kind, offset, cancellationToken);
@@ -37,7 +35,7 @@ public static class SlnmapTools
     [McpServerTool(Name = "get_dependencies")]
     [Description(
         "Direct dependencies of a symbol grouped by kind (Calls, Implements, Inherits, References; for " +
-        "frontend code Imports, ReExports, Renders, UsesHook), 50 per call, optionally with their " +
+        "frontend code Imports, ReExports, Renders, UsesHook, Uses; Writes is what it changes), 50 per call, optionally with their " +
         "transitive reach. direction: 'outgoing' = what it depends on, 'incoming' = what depends on it. " +
         "A type includes what its members depend on. Framework and package calls are not listed; use " +
         "find_callers_of_external for those. Name: fully qualified, or shorter when it is unique " +
@@ -54,24 +52,38 @@ public static class SlnmapTools
 
     [McpServerTool(Name = "impact_analysis")]
     [Description(
-        "\"What breaks if I change this symbol?\" Every symbol that transitively depends on it (depth 5; " +
-        "30 for a React component or hook; the answer says when it stops at the limit): totals by " +
-        "project and kind, the endpoints and Next.js pages reached, then the dependents nearest first, " +
-        "100 per call. An interface or its member includes the implementations and their dependents; a " +
-        "class or its member includes the callers of the interface or base member it implements or " +
-        "overrides; a mediator handler (MediatR / Mediator) continues from its request type to whatever " +
-        "sends it; a handler of an HTTP endpoint continues to its frontend callers (after `slnmap " +
-        "link`). A React hook, component or source file walks renders, hook uses and imports up to the " +
-        "pages. For a property or field, same-name DTO members a Mapster/AutoMapper mapping may fill " +
-        "are listed apart, inferred and not counted. Name: fully qualified, or shorter when it is " +
-        "unique (`Repo.Get`, `Order`); otherwise the candidates are listed. Example: {\"fqn\": " +
-        "\"Fixture.Lib.IShape.Area()\"}")]
+        "\"What breaks if I change this symbol?\" Everything that depends on it, directly or not: the " +
+        "endpoints, frontend calls and Next.js pages it reaches, then the code, nearest first. Goes through " +
+        "interfaces, base members and mediator requests (MediatR / Mediator), so a service or a handler " +
+        "reaches its endpoints. Works for C# symbols and for React components, hooks and files. For a " +
+        "property, same-name DTO members a Mapster/AutoMapper mapping may fill are listed apart. Name: a " +
+        "unique short name (`Repo.Get`, `Order`) or the full one; otherwise the candidates are listed. " +
+        "Example: {\"fqn\": \"Fixture.Lib.IShape.Area()\"}")]
     public static Task<string> ImpactAnalysis(
         IGraphStore store,
         [Description("Name of the symbol under consideration.")] string fqn,
         [Description("Zero-based position to start listing from; the previous page's output names it. Default 0.")] int offset = 0,
-        CancellationToken cancellationToken = default)
-        => new SlnmapQueries(store).ImpactAnalysisAsync(fqn, offset, cancellationToken);
+        CancellationToken cancellationToken = default,
+        AnswerStyle? style = null)
+        => new SlnmapQueries(store, style).ImpactAnalysisAsync(fqn, offset, cancellationToken);
+
+    [McpServerTool(Name = "explain")]
+    [Description(
+        "Read code by what it does instead of by file. One endpoint (\"PUT /api/sellers/{id}\", or its " +
+        "command, query, handler or action): the registration, the frontend calls with the hooks, components and " +
+        "pages they come from, the request with its attributes (permissions), the validator, the handler and " +
+        "the code of the short methods it calls, the constants, what runs around every request, the tests. " +
+        "A whole feature (\"/api/sellers/*\", or the class that maps its endpoints): every endpoint with its " +
+        "attributes and the lines that refuse, check or filter. An entity: its class, how it is stored " +
+        "(query filter, row version, keys, delete rules) and who changes it. A property: who sets it. Any other " +
+        "method, or a component, hook or function of the frontend: its code, what it calls, and in the " +
+        "frontend who uses it on which page. Example: {\"target\": \"PUT /api/sellers/{id}\"}")]
+    public static Task<string> Explain(
+        IGraphStore store,
+        [Description("A route, with its verb when several share it; the start of a route with /*; or the name of a symbol.")] string target,
+        CancellationToken cancellationToken = default,
+        AnswerStyle? style = null)
+        => new SlnmapQueries(store, style).ExplainAsync(target, cancellationToken);
 
     [McpServerTool(Name = "get_architecture_overview")]
     [Description(
@@ -85,34 +97,28 @@ public static class SlnmapTools
 
     [McpServerTool(Name = "find_usages")]
     [Description(
-        "Where a symbol is used: the containing member of each usage with the file and line of its " +
-        "first reference, 50 per call, with the exact total. A caller that names the interface or base " +
-        "member this one implements or overrides counts too, tagged [via interface] or [via base]. " +
-        "Other tags: [inherits], [implements]; [implicit] = the member never writes the name (var, " +
-        "target-typed new()); for a React component, hook or source file [renders], [uses-hook], " +
-        "[imports], [re-exports]. includeImplementations also counts usages of what implements or " +
-        "derives from the symbol, saying which one. For a property or field, Mapster/AutoMapper mapping " +
-        "sites that may read it by name are listed apart, inferred and not counted. Name: fully " +
-        "qualified, or shorter when it is unique (`Repo.Get`, `Order`); otherwise the candidates are " +
-        "listed. Example: {\"fqn\": \"Fixture.Lib.IShape.Area()\"}")]
+        "Where a symbol is used, in C# and in the frontend (components, hooks, functions, types, constants): " +
+        "every member that uses it, with file and line, 50 per call, with the exact total. Members that " +
+        "change a property, field or DbSet come first, tagged [writes]. Callers that hold the interface or base member count too, tagged [via interface] or [via " +
+        "base]. Other tags: [inherits], [implements], [implicit] (var or new(), the name is not written); " +
+        "in React [renders], [uses-hook], [imports], [re-exports]. For a property, mapping sites that may " +
+        "read it by name are listed apart. Name: a unique short name (`Repo.Get`, `Order`) or the full one; " +
+        "otherwise the candidates are listed. Example: {\"fqn\": \"Fixture.Lib.IShape.Area()\"}")]
     public static Task<string> FindUsages(
         IGraphStore store,
         [Description("Name of the symbol.")] string fqn,
         [Description("Also count usages of the symbol's implementations/overrides. Default false.")] bool includeImplementations = false,
         [Description("Zero-based position to start listing from; the previous page's output names it. Default 0.")] int offset = 0,
-        CancellationToken cancellationToken = default)
-        => new SlnmapQueries(store).FindUsagesAsync(fqn, includeImplementations, offset, cancellationToken);
+        [Description("Lines of code to show around each usage, with its method's signature and the values of the constants it names; 10 is enough to review every caller without opening files. At most 25. Default 0: the line alone.")] int context = 0,
+        CancellationToken cancellationToken = default,
+        AnswerStyle? style = null)
+        => new SlnmapQueries(store, style).FindUsagesAsync(fqn, includeImplementations, offset, context, cancellationToken);
 
     [McpServerTool(Name = "find_implementations")]
     [Description(
-        "The concrete types that implement an interface or derive from a base type, or the members that " +
-        "implement or override an interface, virtual or abstract member. Transitive, grouped by project " +
-        "with file:line, 100 per call, with the exact total. An interface or base class from a package " +
-        "or the framework works too (\"System.IDisposable\", \"System.IComparable\" for every construction, " +
-        "\"System.IComparable<Demo.Order>\" for one). For the tree use get_type_hierarchy; for what the " +
-        "DI container is wired with, get_di_registrations. Name: fully qualified, or shorter when it is " +
-        "unique (`Repo.Get`, `Order`); otherwise the candidates are listed. Example: {\"fqn\": " +
-        "\"Fixture.Lib.IShape\"}")]
+        "The types that implement an interface or derive from a base type, or the members that implement or " +
+        "override a member; transitive, with file:line. A framework interface works too " +
+        "(\"System.IDisposable\", \"System.IComparable<Demo.Order>\"). Example: {\"fqn\": \"Fixture.Lib.IShape\"}")]
     public static Task<string> FindImplementations(
         IGraphStore store,
         [Description("Name of an interface, base type, or interface/virtual member.")] string fqn,
@@ -253,18 +259,16 @@ public static class SlnmapTools
 
     [McpServerTool(Name = "find_endpoint")]
     [Description(
-        "The endpoint(s) matching a route: a template (\"/api/sellers/{id}\") or a concrete path " +
-        "(\"/api/sellers/42\"), matched as the framework does (case-insensitive, constraints, optional " +
-        "and catch-all segments, complex segments such as {name}.{ext}). Each match has its handler and " +
-        "file:line, plus its frontend callers after `slnmap link`; literal siblings a {param} hole also " +
-        "matches are listed apart, and a miss suggests near matches. For the blast radius run " +
-        "impact_analysis on the handler. Example: {\"route\": \"/api/sellers/42\"}")]
+        "The endpoint(s) matching a route template (\"/api/sellers/{id}\") or a concrete path " +
+        "(\"/api/sellers/42\"): handler, file:line and the frontend calls to it. A miss suggests near matches. " +
+        "Example: {\"route\": \"/api/sellers/42\"}")]
     public static Task<string> FindEndpoint(
         IGraphStore store,
         [Description("The route to find: a template or a concrete request path.")] string route,
         [Description("Optional HTTP verb filter: GET, POST, PUT, DELETE, or PATCH.")] string? verb = null,
-        CancellationToken cancellationToken = default)
-        => new SlnmapQueries(store).FindEndpointAsync(route, verb, cancellationToken);
+        CancellationToken cancellationToken = default,
+        AnswerStyle? style = null)
+        => new SlnmapQueries(store, style).FindEndpointAsync(route, verb, cancellationToken);
 
     [McpServerTool(Name = "find_orphan_calls")]
     [Description(

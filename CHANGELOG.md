@@ -2,6 +2,59 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
+## 0.21.0
+
+Answers now carry the code around each result, not only its place, and the graph knows the functions of
+the frontend and who changes a value.
+
+Ships with **slnmap-ts 0.6.0**, which `analyze-ts` now pins. No graph schema change: an existing database
+keeps working and is answered as before. Run `slnmap analyze`, `analyze-ts` and `link` once to get the new facts.
+
+What it saves, measured with a coding agent on a large private solution against searching by hand, every
+answer checked: 7 direct questions ("who calls this", "which pages does it reach"; two runs each, with 0.20.0,
+five of its tools and a short usage note) cost 56% less. Whole tasks (change plan, security, impact and code
+review; 4 tasks not used while building, three runs each, with this version) cost 9% less, which misses the
+10% limit for chance set beforehand. Expect better answers, not a smaller bill.
+
+### Added
+
+- **`explain`**: code by what it does instead of by file.
+  - An endpoint, by its route or any name in its chain: the registration, the frontend calls with the
+    hooks, components and route pages they come from, the request with its attributes, the validator, the
+    handler, the code of the short methods it calls and of what those leave to their own class, the
+    constants, the pipeline steps around it, the tests.
+  - A feature (`/api/orders/*`, or the class that maps its endpoints): every endpoint with its attributes
+    and the lines of its handler that refuse, check or filter.
+  - An entity: its class, its EF Core configuration, the entities that point to it, and the
+    `DbSet` it is read through.
+- **The functions, types and values of the frontend are symbols** (`FrontendFunction`, `FrontendType`,
+  `FrontendValue`), with an edge from each declaration to every other one it mentions (`Uses`), through
+  barrels, renames, namespace imports, service objects and `await import()`. The way from an endpoint to the
+  page is now a chain of edges: HTTP call, the function it is in, the hook or component that calls it, the
+  route page, also through a Next.js route handler. Needs a run of `analyze-ts`; a graph without them is
+  answered as before.
+- **Who changes a value**: a member that assigns a property or field, or adds to or removes from the
+  collection or `DbSet` it holds, has a `Writes` edge next to its `References` edge. `find_usages` puts
+  those rows first, tagged `[writes]`, at the line that writes; `explain` lists them for a property, and
+  for an entity with the properties each one sets. Needs a run of `analyze`.
+- **`slnmap serve --tools core`** offers the six tools for daily work instead of all twenty. An agent
+  pays for every tool definition on every request. The default is still `all`.
+- **`find_usages` takes `context`**: lines of code around each usage, with the signature of the method it is
+  in and the values of the constants it names, to review every caller of a method in one call.
+- A name that fits only the overloads of one member is answered for each overload, instead of asking to
+  call again with one of them.
+- The server sends instructions: which tool answers what, and that text belongs to text search.
+
+### Changed
+
+- **`find_usages`** rows are `path:line Type.Member | the line of code`, and tests come last as one short list.
+- **`impact_analysis`** names the endpoints (with file and line), the frontend calls and the route pages
+  (each with the components on the way to it) first, then the direct dependents with their line of code, then one row per file further out. Test
+  code is counted, not listed.
+- **`impact_analysis`** goes on from the frontend calls to the route pages, past the depth of the C# side.
+- `analyze-ts` takes about a third longer on a large frontend (52 s instead of 40 s for 4,800 modules).
+- `slnmap serve --full` answers both as before, for scripts that read them.
+
 ## 0.20.0
 
 Every tool was asked about a large private solution (99k symbols, 1,419 endpoints, a Next.js frontend)

@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "producer": "slnmap-ts",
-  "producerVersion": "0.5.0",
+  "producerVersion": "0.6.0",
   "project": {
     "root": ".",
     "tsconfig": "tsconfig.json"

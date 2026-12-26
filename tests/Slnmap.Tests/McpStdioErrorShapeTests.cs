@@ -56,7 +56,7 @@ public sealed class McpStdioErrorShapeTests : IClassFixture<AnalyzedFixtureGraph
         // Rules 3/4: the offending parameter, the valid list, and a corrective sentence.
         Assert.Equal("symbol", payload.GetProperty("invalid_parameter").GetString());
         // v0.16.0 added the optional includeImplementations, then offset (paging); fqn is still the only required one.
-        Assert.Equal(["fqn", "includeImplementations", "offset"], payload.GetProperty("valid_parameters").EnumerateArray().Select(static p => p.GetString()!).ToArray());
+        Assert.Equal(["fqn", "includeImplementations", "offset", "context"], payload.GetProperty("valid_parameters").EnumerateArray().Select(static p => p.GetString()!).ToArray());
         Assert.Contains("unknown parameter 'symbol'", payload.GetProperty("message").GetString(), StringComparison.Ordinal);
         Assert.Contains("fqn (required", payload.GetProperty("message").GetString(), StringComparison.Ordinal);
     }
@@ -209,7 +209,20 @@ public sealed class McpStdioErrorShapeTests : IClassFixture<AnalyzedFixtureGraph
         return db;
     }
 
-    private static StdioServer StartServer(string databasePath)
+    [Fact]
+    public async Task CoreTools_AreTheOnlyOnesOffered_AndTheServerSaysWhenToUseThem()
+    {
+        using var core = StartServer(_fixture.Store.DatabasePath, "--tools", "core");
+        var initialized = await core.InitializeAsync();
+        Assert.Equal(McpServerHost.Instructions, initialized.GetProperty("result").GetProperty("instructions").GetString());
+        Assert.Equal(McpServerHost.CoreTools.Order(StringComparer.Ordinal), (await core.ToolNamesAsync()).Order(StringComparer.Ordinal));
+
+        using var all = StartServer(_fixture.Store.DatabasePath);
+        await all.InitializeAsync();
+        Assert.True((await all.ToolNamesAsync()).Count > McpServerHost.CoreTools.Count);
+    }
+
+    private static StdioServer StartServer(string databasePath, params string[] more)
     {
         string config = AppContext.BaseDirectory.Replace('\\', '/')
             .Contains("/Release/", StringComparison.OrdinalIgnoreCase) ? "Release" : "Debug";
@@ -227,6 +240,10 @@ public sealed class McpStdioErrorShapeTests : IClassFixture<AnalyzedFixtureGraph
         psi.ArgumentList.Add("serve");
         psi.ArgumentList.Add("--db");
         psi.ArgumentList.Add(databasePath);
+        foreach (string argument in more)
+        {
+            psi.ArgumentList.Add(argument);
+        }
 
         return new StdioServer(Process.Start(psi) ?? throw new InvalidOperationException("Failed to start slnmap serve."));
     }
@@ -237,11 +254,20 @@ public sealed class McpStdioErrorShapeTests : IClassFixture<AnalyzedFixtureGraph
         private static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(120);
         private int _nextId;
 
-        public async Task InitializeAsync()
+        public async Task<IReadOnlyList<string>> ToolNamesAsync()
+        {
+            int id = ++_nextId;
+            await SendAsync($"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/list\",\"params\":{{}}}}");
+            var response = await ReadResponseAsync(id);
+            return [.. response.GetProperty("result").GetProperty("tools").EnumerateArray().Select(static t => t.GetProperty("name").GetString()!)];
+        }
+
+        public async Task<JsonElement> InitializeAsync()
         {
             await SendAsync("""{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"shape-test","version":"1.0"}}}""");
-            await ReadResponseAsync(0);
+            var response = await ReadResponseAsync(0);
             await SendAsync("""{"jsonrpc":"2.0","method":"notifications/initialized"}""");
+            return response;
         }
 
         public async Task<JsonElement> CallToolAsync(string tool, string argumentsJson)

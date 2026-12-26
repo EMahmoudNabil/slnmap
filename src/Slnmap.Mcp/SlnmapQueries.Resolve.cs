@@ -7,9 +7,35 @@ namespace Slnmap.Mcp;
 public sealed partial class SlnmapQueries
 {
     private const int AmbiguousListCap = 10;
+    private const int OverloadAnswerCap = 4;
 
     /// <summary>What a name written by a caller stands for: its nodes, or the text to answer instead.</summary>
-    private readonly record struct ResolvedName(IReadOnlyList<SymbolNode> Nodes, string? Failure);
+    private readonly record struct ResolvedName(IReadOnlyList<SymbolNode> Nodes, string? Failure)
+    {
+        /// <summary>The full names of the overloads when the name fits nothing but the overloads of one member.</summary>
+        public IReadOnlyList<string> Overloads { get; init; } = [];
+    }
+
+    /// <summary>
+    /// The answer for each overload under one another, when a name without parameters means the overloads
+    /// of one member; null otherwise. Kept apart, because who calls which overload is what matters when one
+    /// of them changes. Scripts still get the list of candidates.
+    /// </summary>
+    private async Task<string?> PerOverloadAsync(ResolvedName resolved, int offset, Func<string, Task<string>> answer)
+    {
+        if (!_style.ShowCode || offset > 0 || resolved.Overloads.Count is 0 or > OverloadAnswerCap)
+        {
+            return null;
+        }
+
+        var answers = new List<string>();
+        foreach (string overload in resolved.Overloads)
+        {
+            answers.Add(await answer(overload).ConfigureAwait(false));
+        }
+
+        return $"{answers.Count} overloads, each on its own:\n" + string.Join("\n\n", answers);
+    }
 
     /// <summary>
     /// Finds the symbol a caller means. The exact FQN comes first and is never second-guessed. A name
@@ -72,7 +98,9 @@ public sealed partial class SlnmapQueries
             builder.AppendLine($"  ...and {names.Count - AmbiguousListCap} more - put the type or namespace in front of the name to narrow it.");
         }
 
-        return new ResolvedName([], builder.ToString().TrimEnd());
+        bool overloadsOnly = names.All(static n => n.Contains('(', StringComparison.Ordinal))
+            && names.Select(static n => n[..n.IndexOf('(', StringComparison.Ordinal)]).Distinct(StringComparer.Ordinal).Count() == 1;
+        return new ResolvedName([], builder.ToString().TrimEnd()) { Overloads = overloadsOnly ? names : [] };
     }
 
     /// <summary>A type before a member before a namespace; kinds nobody asks for by a short name are left out.</summary>
@@ -82,6 +110,9 @@ public sealed partial class SlnmapQueries
             or NodeKind.FrontendComponent or NodeKind.FrontendHook => 0,
         NodeKind.Method or NodeKind.Property or NodeKind.Field or NodeKind.Event or NodeKind.EnumMember or NodeKind.Constructor => 1,
         NodeKind.Namespace or NodeKind.Project or NodeKind.FrontendModule => 2,
+
+        // Last, so that a frontend type named like the C# entity it mirrors does not take its name.
+        NodeKind.FrontendFunction or NodeKind.FrontendType or NodeKind.FrontendValue => 3,
         _ => int.MaxValue,
     };
 
@@ -114,7 +145,12 @@ public sealed partial class SlnmapQueries
             int slash = _text.LastIndexOf('/');
             if (hash >= 0 || slash >= 0)
             {
-                names.Add(_text[(Math.Max(hash, slash) + 1)..]);
+                string last = _text[(Math.Max(hash, slash) + 1)..];
+                names.Add(last);
+                if (hash > slash)
+                {
+                    names.Add(last[(last.LastIndexOf('.') + 1)..]); // "service.ts#orderService.save"
+                }
             }
             else if (_segments.Length > 0)
             {
@@ -134,7 +170,9 @@ public sealed partial class SlnmapQueries
             if (fqn.Contains('/', StringComparison.Ordinal) || fqn.Contains('#', StringComparison.Ordinal))
             {
                 // A frontend symbol: "src/path/File.tsx#Name", or the path of a module.
-                return fqn.EndsWith("/" + _text, StringComparison.Ordinal) || fqn.EndsWith("#" + _text, StringComparison.Ordinal);
+                // A method of a class or an object also answers to its own name: "#orderService.save".
+                return fqn.EndsWith("/" + _text, StringComparison.Ordinal) || fqn.EndsWith("#" + _text, StringComparison.Ordinal)
+                    || (fqn.LastIndexOf('#') is > 0 and var hash && fqn.AsSpan(hash).EndsWith("." + _text, StringComparison.Ordinal));
             }
 
             var (segments, parameters) = Split(fqn);

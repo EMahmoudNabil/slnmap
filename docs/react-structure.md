@@ -3,8 +3,8 @@
 ## Scope
 
 Three questions without a grep: who imports this module, who uses this hook, which components
-render this component. Nothing else (no props, no context, no route tree, no call graph inside
-functions).
+render this component. Later: who uses this function, type or constant (`declarations` and `uses` below).
+Nothing else (no props, no context, no route tree).
 
 ## Artifact (slnmap-ts)
 
@@ -16,8 +16,13 @@ functions).
 | `modules` | every walked source file, project-relative path (excluded files and `.d.ts` are not) |
 | `symbols` | components and hooks declared at module top level: `kind`, `name`, `fqn` (`file#Name`, `file#default`), position/span, `exported` |
 | `edges` | `imports`, `reExports`, `renders`, `usesHook`: `from`/`to` fqns + file/line/spanStart of the first reference |
+| `declarations` | every other top-level declaration, in the shape of `symbols`: `function` (also a method of a top-level class or object, `file#owner.name`), `type`, `value` |
+| `uses` | `from` (the innermost declaration around the mention, else the module), `to`, file/line/spanStart of the first mention; what `renders` and `usesHook` say already is left out. `memberOnly: true` = named only to reach a member with a use of its own (`orderService` in `orderService.save()`) |
 | `unresolved` | category (`unresolved-module`, `dynamic-import`, `unresolved-symbol`, `dynamic-component`, `dynamic-hook`), reason, position |
 | `stats` | counts, `byCategory`, `external` (packages — counted, never unresolved), `skippedLocal` |
+
+`declarations` and `uses` are arrays of their own because a reader up to 0.20.0 refuses a symbol kind it does
+not know, and ignores a property it does not know.
 
 `--no-structure` omits it. Everything is resolved with the program's type checker
 (`resolveModuleName`, alias resolution, `getExportsOfModule`), so tsconfig `paths`, barrels and
@@ -36,7 +41,12 @@ exported declaration.
 - **No schema bump.** `nodes.kind` / `edges.kind` are TEXT and readers fall back to `Unknown` for
   a name they do not know; kinds are only appended. New `NodeKind`: `FrontendModule` (18),
   `FrontendComponent` (19), `FrontendHook` (20), `UnresolvedReference` (21). New `RelationshipKind`:
-  `Imports` (8), `ReExports` (9), `Renders` (10), `UsesHook` (11).
+  `Imports` (8), `ReExports` (9), `Renders` (10), `UsesHook` (11). Later `FrontendFunction` (22),
+  `FrontendType` (23), `FrontendValue` (24) and `Uses` (12), which also runs from the innermost declaration
+  around an HTTP call to its call site: that edge is built here, from the spans. A `memberOnly` use is a
+  `UsesMember` (14) edge, which a walk takes only as its first step: from `save` the way must not lead through
+  the object that holds it to everyone who uses another function of that object. A call whose path is the
+  route of a Next.js route handler (`app/api/orders/route.ts`) has a `Uses` edge to that handler.
 - **No `IGraphStore` change.** Nodes go through `ReplaceNodesAsync` (the structure kinds join the
   call-site kinds only when the artifact has a `structure` section), edges through
   `ReplaceEdgesAsync` per kind. No `Contains` edges are written (that kind is shared with C#, and
@@ -52,14 +62,16 @@ No new tool. `find_symbol` and the kind filter work by name/fqn; `find_usages` a
 kinds to its usage kinds and tags the row (`[renders]`, `[uses-hook]`, `[imports]`,
 `[re-exports]`); `get_dependencies` and `impact_analysis` already traverse every non-`Contains`
 edge, so hook → components → parents and file → barrel → importers fall out. `impact_analysis`
-groups frontend nodes under `(frontend)`. `slnmap viz` skips these nodes (no project to sit under).
+groups frontend nodes under `(frontend)`. A short name means the C# symbol or the component before a
+frontend function, type or value: a frontend type is often named like the entity it mirrors. `slnmap viz` skips these nodes (no project to sit under).
 
 ## Known gaps / follow-ups
 
-- `createElement(Foo)` and a component passed as a prop (`component={Foo}`) are references, not
-  renders; not edges.
+- `createElement(Foo)` and a component passed as a prop (`component={Foo}`) are `Uses` edges, not renders.
 - Components/hooks declared inside another function are skipped (`skippedLocal`).
-- No link from a hook/component to the HTTP call sites inside it: that needs a function-level call
-  graph, and would let `impact_analysis` run handler → endpoint → call site → hook → component.
+- A method reached through a value whose type is written out (`const api: OrderApi = createApi()`) is an edge
+  to that type's declaration, not to the function that runs.
+- In a graph without `Uses` edges `explain` falls back to text: for a call inside a service function it looks
+  for that function by name in the files that import its file. A renamed or destructured one is not found.
 - `viz` does not draw the structure; no per-folder/feature roll-up.
 - Name collisions (two components named `Table`) are distinct nodes; tools take the fqn.

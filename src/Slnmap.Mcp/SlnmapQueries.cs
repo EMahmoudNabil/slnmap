@@ -24,6 +24,7 @@ public sealed partial class SlnmapQueries
     private const int ImpactTraversalCap = 10_000;
     private const int ImpactDepth = 5;
     private const int FrontendImpactDepth = 30; // a shared component is often 8-11 renders away from its page
+    private const int ImpactCallsFollowed = 100;
     private const int MaxIndirectRounds = 4;
     private const int IndirectExpansionCap = 2_000;
     private const int RequestSenderDepth = 3; // request <- endpoint method <- Endpoint <- FrontendCallSite
@@ -42,11 +43,14 @@ public sealed partial class SlnmapQueries
         // Frontend structure: a module that imports/re-exports a module, a component that renders
         // a component, a component or hook that calls a hook (tagged in the row, like [inherits]).
         RelationshipKind.Imports, RelationshipKind.ReExports, RelationshipKind.Renders, RelationshipKind.UsesHook,
+        // Any other mention of a frontend declaration. Writes has no place here: every write is a reference too.
+        RelationshipKind.Uses, RelationshipKind.UsesMember,
     ];
 
     /// <summary>Nodes of the frontend producer: they belong to no C# project, so impact_analysis groups them apart.</summary>
     private static bool IsFrontendKind(NodeKind kind) =>
-        kind is NodeKind.FrontendCallSite or NodeKind.FrontendModule or NodeKind.FrontendComponent or NodeKind.FrontendHook;
+        kind is NodeKind.FrontendCallSite or NodeKind.FrontendModule or NodeKind.FrontendComponent or NodeKind.FrontendHook
+            or NodeKind.FrontendFunction or NodeKind.FrontendType or NodeKind.FrontendValue;
 
     private static string? FrontendUsageTag(RelationshipKind kind) => kind switch
     {
@@ -58,11 +62,13 @@ public sealed partial class SlnmapQueries
     };
 
     private readonly IGraphStore _store;
+    private readonly AnswerStyle _style;
 
-    public SlnmapQueries(IGraphStore store)
+    public SlnmapQueries(IGraphStore store, AnswerStyle? style = null)
     {
         ArgumentNullException.ThrowIfNull(store);
         _store = store;
+        _style = style ?? AnswerStyle.Full;
     }
 
     /// <param name="offset">
@@ -310,17 +316,18 @@ public sealed partial class SlnmapQueries
             return notReady;
         }
 
-        var (matches, notFound) = await ResolveNameAsync(fqn, cancellationToken).ConfigureAwait(false);
+        var resolved = await ResolveNameAsync(fqn, cancellationToken).ConfigureAwait(false);
+        var (matches, notFound) = resolved;
         if (notFound is not null)
         {
-            return notFound;
+            return await PerOverloadAsync(resolved, offset, name => ImpactAnalysisAsync(name, 0, cancellationToken)).ConfigureAwait(false) ?? notFound;
         }
 
         // Seeds are the nodes we traverse dependents from. `changing` is the API surface actually
         // being modified (it is the change, not something impacted by it) and is removed at the end.
         var seeds = matches.ToDictionary(n => n.Id, n => n, StringComparer.Ordinal);
         var changing = new HashSet<string>(matches.Select(m => m.Id), StringComparer.Ordinal);
-        int impactDepth = matches.All(m => m.Kind is NodeKind.FrontendComponent or NodeKind.FrontendHook) ? FrontendImpactDepth : ImpactDepth;
+        int impactDepth = matches.All(m => IsFrontendKind(m.Kind) && m.Kind != NodeKind.FrontendModule) ? FrontendImpactDepth : ImpactDepth;
         var implementers = new List<SymbolNode>();
         var contracts = new List<BaseMember>();
         foreach (var target in matches)
@@ -380,6 +387,17 @@ public sealed partial class SlnmapQueries
             }
         }
 
+        // The depth of the C# side ends about where the frontend begins: go on from the calls to the pages.
+        var calls = impacted.Values.Where(static r => r.Node.Kind == NodeKind.FrontendCallSite).ToDictionary(static r => r.Node.Id, static r => r.Depth, StringComparer.Ordinal);
+        if (calls.Count is > 0 and <= ImpactCallsFollowed && impacted.Count <= IndirectExpansionCap)
+        {
+            int nearest = calls.Values.Min();
+            foreach (var reached in await _store.TraverseAsync(calls.Keys, EdgeDirection.Incoming, FrontendImpactDepth, ImpactTraversalCap, cancellationToken).ConfigureAwait(false))
+            {
+                impacted.TryAdd(reached.Node.Id, reached with { Depth = nearest + reached.Depth });
+            }
+        }
+
         // The symbols under change (the interface and its own members) are not their own dependents.
         foreach (var id in changing)
         {
@@ -403,7 +421,9 @@ public sealed partial class SlnmapQueries
         builder.AppendLine($"Impact of changing {targetLabel}: {all.Count}{countSuffix} dependent symbol(s).");
         if (offset > 0)
         {
-            await AppendDependentsAsync(builder, all, offset, cancellationToken).ConfigureAwait(false);
+            await (_style.ShowCode
+                ? AppendImpactRowsAsync(builder, all, seeds.Keys, false, offset, cancellationToken)
+                : AppendDependentsAsync(builder, all, offset, cancellationToken)).ConfigureAwait(false);
             return builder.ToString().TrimEnd();
         }
 
@@ -427,55 +447,63 @@ public sealed partial class SlnmapQueries
             builder.AppendLine($"Continues through {viaRequests} mediator request type(s): handler -> request -> its senders (by the handler's IRequestHandler<TRequest> base).");
         }
 
-        int atLimit = all.Count(r => r.Depth == impactDepth);
+        var inTests = _style.ShowCode ? await TestCodeFilterAsync(cancellationToken).ConfigureAwait(false) : static _ => false;
+        int atLimit = all.Count(r => r.Depth == impactDepth && !inTests(r.Node));
         if (atLimit > 0)
         {
             builder.AppendLine($"Stops at depth {impactDepth}: {atLimit} symbol(s) sit at the limit, so dependents further out may exist - run impact_analysis on one of them to go on.");
         }
 
-        builder.AppendLine("By project:");
-        foreach (var group in all
-            .GroupBy(r => attributor.ProjectOf(r.Node.FilePath) ?? (IsFrontendKind(r.Node.Kind) ? "(frontend)" : "(unknown)"))
-            .OrderByDescending(g => g.Count())
-            .ThenBy(g => g.Key, StringComparer.Ordinal))
+        if (_style.ShowCode)
         {
-            builder.AppendLine($"  {group.Key}: {group.Count()}");
+            await AppendImpactRowsAsync(builder, all, seeds.Keys, atLimit > 0, offset, cancellationToken).ConfigureAwait(false);
         }
-
-        builder.AppendLine("By kind:");
-        foreach (var group in all.GroupBy(r => r.Node.Kind).OrderByDescending(g => g.Count()).ThenBy(g => g.Key.ToString(), StringComparer.Ordinal))
+        else
         {
-            builder.AppendLine($"  {group.Key}: {group.Count()}");
-        }
-
-        // Endpoints are the far end of the chain, so a long list of nearer symbols (often tests) hides them.
-        var endpoints = all.Where(r => r.Node.Kind == NodeKind.Endpoint).ToList();
-        if (endpoints.Count > 0 && all.Count > ImpactListCap)
-        {
-            builder.AppendLine($"Endpoints reached ({endpoints.Count}): {string.Join(", ", endpoints.Take(ImpactListCap).Select(e => e.Node.Fqn))}");
-        }
-
-        // The same for the route pages of a Next.js app: what the user of a shared component wants to know.
-        var pages = all.Where(r => r.Node.Kind == NodeKind.FrontendComponent)
-            .Select(r => r.Node.Fqn.Split('#')[0])
-            .Where(file => NextRoutePage().IsMatch(file))
-            .Distinct(StringComparer.Ordinal)
-            .ToList();
-        if (pages.Count > 0)
-        {
-            builder.AppendLine($"Route pages reached ({pages.Count}):");
-            foreach (string page in pages.Take(ImpactListCap))
+            builder.AppendLine("By project:");
+            foreach (var group in all
+                .GroupBy(r => attributor.ProjectOf(r.Node.FilePath) ?? (IsFrontendKind(r.Node.Kind) ? "(frontend)" : "(unknown)"))
+                .OrderByDescending(g => g.Count())
+                .ThenBy(g => g.Key, StringComparer.Ordinal))
             {
-                builder.AppendLine($"  {page}");
+                builder.AppendLine($"  {group.Key}: {group.Count()}");
             }
 
-            if (pages.Count > ImpactListCap)
+            builder.AppendLine("By kind:");
+            foreach (var group in all.GroupBy(r => r.Node.Kind).OrderByDescending(g => g.Count()).ThenBy(g => g.Key.ToString(), StringComparer.Ordinal))
             {
-                builder.AppendLine($"  ...and {pages.Count - ImpactListCap} more.");
+                builder.AppendLine($"  {group.Key}: {group.Count()}");
             }
-        }
 
-        await AppendDependentsAsync(builder, all, offset, cancellationToken).ConfigureAwait(false);
+            // Endpoints are the far end of the chain, so a long list of nearer symbols (often tests) hides them.
+            var endpoints = all.Where(r => r.Node.Kind == NodeKind.Endpoint).ToList();
+            if (endpoints.Count > 0 && all.Count > ImpactListCap)
+            {
+                builder.AppendLine($"Endpoints reached ({endpoints.Count}): {string.Join(", ", endpoints.Take(ImpactListCap).Select(e => e.Node.Fqn))}");
+            }
+
+            // The same for the route pages of a Next.js app: what the user of a shared component wants to know.
+            var pages = all.Where(r => r.Node.Kind == NodeKind.FrontendComponent)
+                .Select(r => r.Node.Fqn.Split('#')[0])
+                .Where(file => NextRoutePage().IsMatch(file))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            if (pages.Count > 0)
+            {
+                builder.AppendLine($"Route pages reached ({pages.Count}):");
+                foreach (string page in pages.Take(ImpactListCap))
+                {
+                    builder.AppendLine($"  {page}");
+                }
+
+                if (pages.Count > ImpactListCap)
+                {
+                    builder.AppendLine($"  ...and {pages.Count - ImpactListCap} more.");
+                }
+            }
+
+            await AppendDependentsAsync(builder, all, offset, cancellationToken).ConfigureAwait(false);
+        }
 
         // The cross-stack leg (handler -> endpoint -> frontend call sites) is only as accurate as
         // the endpoint's route template, which a registered route convention can rewrite.
@@ -574,7 +602,11 @@ public sealed partial class SlnmapQueries
     /// onwards is reachable instead of "...and N more". With or without implementations, the list
     /// is ordered by file, then FQN, then id, so pages never overlap or skip.
     /// </param>
-    public async Task<string> FindUsagesAsync(string fqn, bool includeImplementations, int offset = 0, CancellationToken cancellationToken = default)
+    /// <param name="context">
+    /// Lines of code to show around each usage, with the signature of the member it is in and the
+    /// constants it names: what a review of every caller reads next. 0 shows the line alone.
+    /// </param>
+    public async Task<string> FindUsagesAsync(string fqn, bool includeImplementations, int offset = 0, int context = 0, CancellationToken cancellationToken = default)
     {
         if (await NotAnalyzedAsync(cancellationToken).ConfigureAwait(false) is { } notReady)
         {
@@ -582,11 +614,13 @@ public sealed partial class SlnmapQueries
         }
 
         offset = Math.Max(offset, 0);
+        bool showCode = _style.ShowCode || context > 0;
 
-        var (matches, notFound) = await ResolveNameAsync(fqn, cancellationToken).ConfigureAwait(false);
+        var resolved = await ResolveNameAsync(fqn, cancellationToken).ConfigureAwait(false);
+        var (matches, notFound) = resolved;
         if (notFound is not null)
         {
-            return notFound;
+            return await PerOverloadAsync(resolved, offset, name => FindUsagesAsync(name, includeImplementations, 0, context, cancellationToken)).ConfigureAwait(false) ?? notFound;
         }
 
         var implementations = new List<SymbolNode>();
@@ -716,10 +750,40 @@ public sealed partial class SlnmapQueries
             ? $"; {throughContracts} through {string.Join(", ", contracts.Take(ContractListCap).Select(static c => c.Member.Fqn))}"
             : string.Empty;
 
+        // Who changes a value matters more than who reads it: those rows come first, at the line that writes.
+        var writes = await WritesToAsync(matches, cancellationToken).ConfigureAwait(false);
+
+        string TagsOf(SymbolNode user)
+        {
+            string via = !directUsers.Contains(user.Id) && viaImplementation.TryGetValue(user.Id, out var through)
+                ? $" via {string.Join(", ", through)}"
+                : !directUsers.Contains(user.Id) ? viaContract.GetValueOrDefault(user.Id, string.Empty) : string.Empty;
+            string baseTag = baseOf.TryGetValue(user.Id, out var baseKind)
+                ? baseKind == RelationshipKind.Inherits ? " [inherits]" : " [implements]"
+                : frontendTag.GetValueOrDefault(user.Id, string.Empty);
+            string writeTag = writes.ContainsKey(user.Id) ? " [writes]" : string.Empty;
+            return (firstReference.GetValueOrDefault(user.Id) is { IsImplicit: true } ? " [implicit]" : string.Empty) + baseTag + writeTag + via;
+        }
+
         var lineResolver = new LineResolver();
         var builder = new StringBuilder();
-        builder.AppendLine($"{ordered.Count} usage(s) of {matches[0].Fqn} (by containing member, up to {UsageCap}{implementationsNote}{contractsNote}){pageNote}:");
-        if (page.Count == 0)
+        if (showCode)
+        {
+            var isTest = await TestCodeFilterAsync(cancellationToken).ConfigureAwait(false);
+            int writers = writes.Count == 0 ? 0 : ordered.Count(u => writes.ContainsKey(u.Id) && !isTest(u));
+            string writesNote = writers > 0 ? $"; {writers} outside tests change it and come first [writes]" : string.Empty;
+            builder.AppendLine($"{ordered.Count} usage(s) of {matches[0].Fqn}{implementationsNote}{contractsNote}{writesNote}; one row per member, with the first line that uses it:");
+            var rows = ordered.OrderBy(u => writes.ContainsKey(u.Id) ? 0 : 1)
+                .Select(u => new UsageRow(u, (writes.GetValueOrDefault(u.Id) ?? firstReference.GetValueOrDefault(u.Id))?.Location, TagsOf(u)));
+            await AppendUsageRowsAsync(builder, [.. rows], offset, context, cancellationToken).ConfigureAwait(false);
+            page = [];
+        }
+        else
+        {
+            builder.AppendLine($"{ordered.Count} usage(s) of {matches[0].Fqn} (by containing member, up to {UsageCap}{implementationsNote}{contractsNote}){pageNote}:");
+        }
+
+        if (page.Count == 0 && !showCode)
         {
             int lastPageStart = (ordered.Count - 1) / UsageCap * UsageCap;
             builder.AppendLine($"  offset {offset} is past the end: {ordered.Count} usage(s) in total; the last page starts at offset {lastPageStart}.");
@@ -734,15 +798,8 @@ public sealed partial class SlnmapQueries
                 : user.FilePath is { } file
                     ? $"{file}:{lineResolver.LineOf(file, user.Span?.Start ?? 0)}"
                     : "(no source location)";
-            string implicitTag = first is { IsImplicit: true } ? " [implicit]" : string.Empty;
             anyImplicit |= first is { IsImplicit: true };
-            string via = !directUsers.Contains(user.Id) && viaImplementation.TryGetValue(user.Id, out var through)
-                ? $" via {string.Join(", ", through)}"
-                : !directUsers.Contains(user.Id) ? viaContract.GetValueOrDefault(user.Id, string.Empty) : string.Empty;
-            string baseTag = baseOf.TryGetValue(user.Id, out var baseKind)
-                ? baseKind == RelationshipKind.Inherits ? " [inherits]" : " [implements]"
-                : frontendTag.GetValueOrDefault(user.Id, string.Empty);
-            builder.AppendLine($"  [{user.Kind}] {user.Fqn} — {location}{implicitTag}{baseTag}{via}");
+            builder.AppendLine($"  [{user.Kind}] {user.Fqn} — {location}{TagsOf(user)}");
         }
 
         int remaining = ordered.Count - offset - page.Count;
@@ -1429,6 +1486,7 @@ public sealed partial class SlnmapQueries
     private sealed class LineResolver
     {
         private readonly Dictionary<string, string?> _contents = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string[]?> _lines = new(StringComparer.Ordinal);
 
         public string LineOf(string file, int charOffset)
         {
@@ -1453,6 +1511,97 @@ public sealed partial class SlnmapQueries
             }
 
             return line.ToString();
+        }
+
+        public int LengthOf(string file) => _contents.GetValueOrDefault(file)?.Length ?? 0;
+
+        /// <summary>The file as lines, null when it cannot be read.</summary>
+        public string[]? LinesOf(string file)
+        {
+            if (!_lines.TryGetValue(file, out var lines))
+            {
+                lines = _lines[file] = WholeText(file)?.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+            }
+
+            return lines;
+        }
+
+        /// <summary>The file as it is, which is what the offsets of the graph count in; null when it cannot be read.</summary>
+        public string? WholeText(string file)
+        {
+            LineOf(file, 0);
+            return _contents.GetValueOrDefault(file);
+        }
+
+        /// <summary>The line of code at an offset, trimmed and cut to a readable width; empty when the file cannot be read.</summary>
+        public string TextOf(string file, int charOffset)
+        {
+            LineOf(file, charOffset);
+            if (_contents.GetValueOrDefault(file) is not { } text || charOffset < 0 || charOffset >= text.Length)
+            {
+                return string.Empty;
+            }
+
+            int start = charOffset == 0 ? 0 : text.LastIndexOf('\n', charOffset - 1) + 1;
+            int end = text.IndexOf('\n', charOffset);
+            string line = text[start..(end < 0 ? text.Length : end)].Trim();
+            return line.Length <= CodeWidth ? line : line[..CodeWidth] + "...";
+        }
+
+        /// <summary>The nearest line above that opens the block around an offset, skipping the ones that name nothing (<c>try {</c>, <c>if (…) {</c>).</summary>
+        public string EnclosingLineOf(string file, int charOffset)
+        {
+            if (LinesOf(file) is not { } lines)
+            {
+                return string.Empty;
+            }
+
+            int at = int.Parse(LineOf(file, charOffset), System.Globalization.CultureInfo.InvariantCulture) - 1;
+            int indent = IndentOf(lines[at]);
+            for (int i = at - 1; i >= 0 && indent > 0; i--)
+            {
+                string line = lines[i].Trim();
+                if (line.Length == 0 || IndentOf(lines[i]) >= indent)
+                {
+                    continue;
+                }
+
+                // ") {" ends a parameter list written over several lines; what it belongs to starts at the same indentation.
+                if (line[0] == ')')
+                {
+                    indent = IndentOf(lines[i]) + 1;
+                    continue;
+                }
+
+                indent = IndentOf(lines[i]);
+                if (char.IsLetter(line[0]) && !BlocksWithoutName.Contains(line.Split(' ', '(', '{')[0])
+                    && !line.StartsWith("async (", StringComparison.Ordinal) && !line.StartsWith("async(", StringComparison.Ordinal))
+                {
+                    return line.Length <= CodeWidth ? line : line[..CodeWidth] + "...";
+                }
+            }
+
+            return string.Empty;
+        }
+
+        private static readonly HashSet<string> BlocksWithoutName = new(StringComparer.Ordinal)
+        {
+            "try", "if", "else", "for", "while", "switch", "case", "return", "do", "catch", "finally", "await", "default",
+        };
+
+        private static int IndentOf(string line) => line.Length - line.TrimStart().Length;
+
+        /// <summary>The line at an offset, with the next one when the value of a field is written there.</summary>
+        public string DeclarationOf(string file, int charOffset)
+        {
+            string line = TextOf(file, charOffset);
+            if (!line.EndsWith('=') || LinesOf(file) is not { } lines)
+            {
+                return line;
+            }
+
+            int next = int.Parse(LineOf(file, charOffset), System.Globalization.CultureInfo.InvariantCulture);
+            return next < lines.Length ? $"{line} {lines[next].Trim()}" : line;
         }
 
         private static string? SafeRead(string file)
