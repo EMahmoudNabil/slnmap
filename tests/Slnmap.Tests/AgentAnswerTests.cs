@@ -39,6 +39,12 @@ public sealed class AgentAnswerTests : IDisposable
             public void Map() => app.MapPost("/api/orders", Create);
             public Task<int> Create(ISender sender, CreateOrder command) => sender.Send(command);
         }
+        public static class Limits
+        {
+            public const string Folder =
+                "orders";
+            private int _count;
+        }
         """;
 
     private const string OrderTests = """
@@ -125,6 +131,28 @@ public sealed class AgentAnswerTests : IDisposable
         Assert.Contains("return _repo.SaveAsync(request.Id", result, StringComparison.Ordinal);
         Assert.DoesNotContain("Not needed to understand the code", result, StringComparison.Ordinal);
         Assert.Contains($"  IRepo.SaveAsync, implemented — {AppFile}:22", result, StringComparison.Ordinal);
+        Assert.Contains("Constants it uses (1):", result, StringComparison.Ordinal);
+        Assert.Contains($"  Limits.Folder — {AppFile}:31 | public const string Folder = \"orders\";", result, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task NameOfSeveralOverloads_AnswersEachOnItsOwn_ButNotForScripts()
+    {
+        var graph = OrderGraph();
+        graph.AddNode(SymbolNode.Create(NodeKind.Method, "SaveAsync", "App.IRepo.SaveAsync(int, bool)", AppFile, new SourceSpan(0, 1)));
+        await using var test = await TestGraph.CreateAsync(graph);
+        var agent = new SlnmapQueries(test.Store, AnswerStyle.WithCode);
+
+        string usages = await agent.FindUsagesAsync("IRepo.SaveAsync");
+        Assert.StartsWith("2 overloads, each on its own:", usages, StringComparison.Ordinal);
+        Assert.Contains("2 usage(s) of App.IRepo.SaveAsync(int);", usages, StringComparison.Ordinal);
+        Assert.Contains("No usages found for App.IRepo.SaveAsync(int, bool)", usages, StringComparison.Ordinal);
+        Assert.StartsWith("2 overloads, each on its own:", await agent.ImpactAnalysisAsync("IRepo.SaveAsync"), StringComparison.Ordinal);
+        Assert.StartsWith("2 overloads, each on its own:", await agent.ExplainAsync("IRepo.SaveAsync"), StringComparison.Ordinal);
+
+        // "SaveAsync" alone also fits App.Repo's: different members are still for the caller to choose from.
+        Assert.Contains("matches 3 symbols - call again", await agent.FindUsagesAsync("SaveAsync"), StringComparison.Ordinal);
+        Assert.Contains("matches 2 symbols - call again", await test.Queries.FindUsagesAsync("IRepo.SaveAsync"), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -195,7 +223,7 @@ public sealed class AgentAnswerTests : IDisposable
         var save = Add(graph, NodeKind.Method, "App.IRepo.SaveAsync(int)", "Task<int> SaveAsync(int id);");
         var repo = Add(graph, NodeKind.Class, "App.Repo", Slice("public class Repo ", "\npublic class OrderEndpoints"));
         var repoSave = Add(graph, NodeKind.Method, "App.Repo.SaveAsync(int)", "public Task<int> SaveAsync(int id) => Task.FromResult(id);");
-        var endpoints = Add(graph, NodeKind.Class, "App.OrderEndpoints", Slice("public class OrderEndpoints", null));
+        var endpoints = Add(graph, NodeKind.Class, "App.OrderEndpoints", Slice("public class OrderEndpoints", "\npublic static class Limits"));
         var create = Add(graph, NodeKind.Method, "App.OrderEndpoints.Create(App.CreateOrder)", "public Task<int> Create(ISender sender, CreateOrder command) => sender.Send(command);");
         var endpoint = SymbolNode.Create(NodeKind.Endpoint, "/api/orders", "POST /api/orders", AppFile, SpanOf("app.MapPost("));
         graph.AddNode(endpoint);
@@ -207,6 +235,10 @@ public sealed class AgentAnswerTests : IDisposable
             Build.Edge(graph, owner, member, RelationshipKind.Contains);
         }
 
+        var folder = Add(graph, NodeKind.Field, "App.Limits.Folder", "Folder =\n        \"orders\"");
+        var count = Add(graph, NodeKind.Field, "App.Limits._count", "_count");
+        Build.Edge(graph, handle, folder, RelationshipKind.References);
+        Build.Edge(graph, handle, count, RelationshipKind.References);
         Build.Edge(graph, repo, contract, RelationshipKind.Implements);
         Build.Edge(graph, validator, request, RelationshipKind.References);
         Build.Edge(graph, handle, request, RelationshipKind.References);
@@ -233,11 +265,11 @@ public sealed class AgentAnswerTests : IDisposable
         return node;
     }
 
-    private static string Slice(string from, string? to)
+    private static string Slice(string from, string to)
     {
         string text = Orders;
         int start = text.IndexOf(from, StringComparison.Ordinal);
-        return to is null ? text[start..] : text[start..text.IndexOf(to, start, StringComparison.Ordinal)];
+        return text[start..text.IndexOf(to, start, StringComparison.Ordinal)];
     }
 
     private string FileOf(string code) => Orders.Contains(code, StringComparison.Ordinal) ? AppFile : TestFile;

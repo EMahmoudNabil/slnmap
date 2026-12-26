@@ -72,14 +72,15 @@ public static class SlnmapTools
         "Read one endpoint, request, handler or method without opening files. For a route " +
         "(\"PUT /api/sellers/{id}\") or the name of its command, query, handler or controller action: the " +
         "registration, the frontend calls to it, the request with its attributes (permissions), the " +
-        "validator, the handler's code, what the handler calls with file:line, and the tests. For any " +
+        "validator, the handler's code, what it calls with file:line, the constants it uses, and the tests. For any " +
         "other method, React component or hook: its code, what it calls and the tests. Example: " +
         "{\"target\": \"PUT /api/sellers/{id}\"}")]
     public static Task<string> Explain(
         IGraphStore store,
         [Description("A route, with its verb when several share it, or the name of a symbol.")] string target,
-        CancellationToken cancellationToken = default)
-        => new SlnmapQueries(store).ExplainAsync(target, cancellationToken);
+        CancellationToken cancellationToken = default,
+        AnswerStyle? style = null)
+        => new SlnmapQueries(store, style).ExplainAsync(target, cancellationToken);
 
     [McpServerTool(Name = "get_architecture_overview")]
     [Description(

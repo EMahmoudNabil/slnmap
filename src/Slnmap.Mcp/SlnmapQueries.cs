@@ -312,10 +312,11 @@ public sealed partial class SlnmapQueries
             return notReady;
         }
 
-        var (matches, notFound) = await ResolveNameAsync(fqn, cancellationToken).ConfigureAwait(false);
+        var resolved = await ResolveNameAsync(fqn, cancellationToken).ConfigureAwait(false);
+        var (matches, notFound) = resolved;
         if (notFound is not null)
         {
-            return notFound;
+            return await PerOverloadAsync(resolved, offset, name => ImpactAnalysisAsync(name, 0, cancellationToken)).ConfigureAwait(false) ?? notFound;
         }
 
         // Seeds are the nodes we traverse dependents from. `changing` is the API surface actually
@@ -595,10 +596,11 @@ public sealed partial class SlnmapQueries
 
         offset = Math.Max(offset, 0);
 
-        var (matches, notFound) = await ResolveNameAsync(fqn, cancellationToken).ConfigureAwait(false);
+        var resolved = await ResolveNameAsync(fqn, cancellationToken).ConfigureAwait(false);
+        var (matches, notFound) = resolved;
         if (notFound is not null)
         {
-            return notFound;
+            return await PerOverloadAsync(resolved, offset, name => FindUsagesAsync(name, includeImplementations, 0, cancellationToken)).ConfigureAwait(false) ?? notFound;
         }
 
         var implementations = new List<SymbolNode>();
@@ -1503,6 +1505,19 @@ public sealed partial class SlnmapQueries
             int end = text.IndexOf('\n', charOffset);
             string line = text[start..(end < 0 ? text.Length : end)].Trim();
             return line.Length <= CodeWidth ? line : line[..CodeWidth] + "...";
+        }
+
+        /// <summary>The line at an offset, with the next one when the value of a field is written there.</summary>
+        public string DeclarationOf(string file, int charOffset)
+        {
+            string line = TextOf(file, charOffset);
+            if (!line.EndsWith('=') || LinesOf(file) is not { } lines)
+            {
+                return line;
+            }
+
+            int next = int.Parse(LineOf(file, charOffset), System.Globalization.CultureInfo.InvariantCulture);
+            return next < lines.Length ? $"{line} {lines[next].Trim()}" : line;
         }
 
         private static string? SafeRead(string file)

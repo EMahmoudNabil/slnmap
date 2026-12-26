@@ -50,10 +50,11 @@ public sealed partial class SlnmapQueries
             return await ExplainEndpointAsync(found[0], cancellationToken).ConfigureAwait(false);
         }
 
-        var (matches, notFound) = await ResolveNameAsync(asked, cancellationToken).ConfigureAwait(false);
+        var resolved = await ResolveNameAsync(asked, cancellationToken).ConfigureAwait(false);
+        var (matches, notFound) = resolved;
         if (notFound is not null)
         {
-            return notFound;
+            return await PerOverloadAsync(resolved, 0, name => ExplainAsync(name, cancellationToken)).ConfigureAwait(false) ?? notFound;
         }
 
         var symbol = matches.FirstOrDefault(static m => m.FilePath is not null && m.Span is not null) ?? matches[0];
@@ -164,6 +165,7 @@ public sealed partial class SlnmapQueries
 
         if (!IsFrontendKind(symbol.Kind))
         {
+            await AppendConstantsAsync(builder, [symbol, .. implementations.Take(ExplainImplementationCap)], source, cancellationToken).ConfigureAwait(false);
             await AppendTestsAsync(builder, [symbol.Id], cancellationToken).ConfigureAwait(false);
         }
 
@@ -209,7 +211,45 @@ public sealed partial class SlnmapQueries
             await AppendCalleesAsync(builder, handle, source, cancellationToken).ConfigureAwait(false);
         }
 
+        await AppendConstantsAsync(builder, [request, .. built.Validators, .. built.Handlers.Count > 0 ? await _store.GetNodesByIdsAsync(handles.Skip(1), cancellationToken).ConfigureAwait(false) : []], source, cancellationToken).ConfigureAwait(false);
         await AppendTestsAsync(builder, handles, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The declaration of each constant the code above names: a permission, a folder, a message key. The
+    /// name alone does not say the value, and it is one line.
+    /// </summary>
+    private async Task AppendConstantsAsync(StringBuilder builder, IReadOnlyList<SymbolNode> users, LineResolver source, CancellationToken cancellationToken)
+    {
+        var fields = new Dictionary<string, SymbolNode>(StringComparer.Ordinal);
+        foreach (var user in users)
+        {
+            var members = IsTypeKind(user.Kind) ? await MembersOfAsync(user.Id, cancellationToken).ConfigureAwait(false) : [];
+            foreach (string id in members.Select(static m => m.Id).Append(user.Id))
+            {
+                foreach (var field in (await TargetsOfAsync(id, [RelationshipKind.References], cancellationToken).ConfigureAwait(false)).Where(static n => n.Kind == NodeKind.Field && n.FilePath is not null))
+                {
+                    fields[field.Id] = field;
+                }
+            }
+        }
+
+        var rows = fields.Values
+            .Select(f => (Field: f, Code: source.DeclarationOf(f.FilePath!, f.Span?.Start ?? 0)))
+            .Where(static f => f.Code.Contains("const ", StringComparison.Ordinal) || f.Code.Contains("static readonly ", StringComparison.Ordinal))
+            .OrderBy(static f => f.Field.Fqn, StringComparer.Ordinal).ToList();
+        if (rows.Count == 0)
+        {
+            return;
+        }
+
+        builder.AppendLine($"Constants it uses ({rows.Count}):");
+        foreach (var (field, code) in rows.Take(ExplainListCap))
+        {
+            builder.AppendLine($"  {ShortName(field)}{LocationSuffix(field, source)}{CodeSeparator}{code}");
+        }
+
+        AppendMore(builder, rows.Count, ExplainListCap);
     }
 
     /// <summary>The declaration with its attributes, without documentation comments and shared indentation.</summary>
