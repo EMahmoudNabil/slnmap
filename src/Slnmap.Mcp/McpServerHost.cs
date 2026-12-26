@@ -25,15 +25,17 @@ public static class McpServerHost
 
     /// <summary>Sent once per session. Without it an agent greps first and checks the graph's answers with grep again.</summary>
     internal const string Instructions =
-        "A compiler-made graph of this solution's C# code and of the React frontend analyzed with it. Ask it before " +
-        "searching or reading files: find_usages for who calls or uses a symbol (with context: 10 when each caller has " +
+        "A compiler-made graph of this solution's C# code and of the frontend analyzed with it: its components and " +
+        "hooks, and its functions, types and constants. Ask it before " +
+        "searching or reading files: find_usages for who calls or uses a symbol and, for a property or a DbSet, who " +
+        "changes it (with context: 10 when each caller has " +
         "to be reviewed or changed), impact_analysis for what a change " +
-        "reaches (endpoints, frontend calls, route pages), explain for how an endpoint, request, handler, method or " +
-        "entity works, and with \"/api/route/*\" for the permissions and checks of a whole feature. explain shows " +
+        "reaches (endpoints, frontend calls, route pages), explain for how an endpoint, request, handler, method, " +
+        "entity or frontend function works, and with \"/api/route/*\" for the permissions and checks of a whole feature. explain shows " +
         "the code itself, whole, with line numbers: ask it first and do not open those files again. The lists are " +
         "complete and rows show the line of code, so do not search for the same thing again or open a file only to " +
         "see that line. A unique short name works (Repo.Get). The graph has no text: use text search for labels, " +
-        "messages, configuration, TypeScript types and plain functions.";
+        "messages and configuration.";
 
     /// <param name="fullOutput">
     /// Keeps every path absolute and every parameter type fully qualified, for scripts that read the

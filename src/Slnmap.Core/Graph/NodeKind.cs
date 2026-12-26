@@ -78,4 +78,18 @@ public enum NodeKind
     /// <see cref="UnresolvedCallSite"/>, a first-class node so coverage is queryable.
     /// </summary>
     UnresolvedReference = 21,
+
+    /// <summary>
+    /// A function a frontend module declares at its top level that is neither a component nor a hook, or a
+    /// method of a top-level class or object literal: fqn = "relativeFile#name" or
+    /// "relativeFile#owner.name", member_flags as <see cref="FrontendComponent"/>. A variable that holds a
+    /// function, also through a wrapper (<c>guarded(async () => …)</c>), is one.
+    /// </summary>
+    FrontendFunction = 22,
+
+    /// <summary>A class, interface, type alias or enum at a frontend module's top level; fqn as <see cref="FrontendFunction"/>.</summary>
+    FrontendType = 23,
+
+    /// <summary>Any other top-level variable of a frontend module: a constant, a schema, a route map, a service object.</summary>
+    FrontendValue = 24,
 }

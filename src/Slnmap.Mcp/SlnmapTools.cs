@@ -21,13 +21,13 @@ public static class SlnmapTools
     [McpServerTool(Name = "find_symbol")]
     [Description(
         "Search symbols by part of a name (case-insensitive), 20 per call, 50 with a kind filter. Finds C# " +
-        "symbols, endpoints, and React components, hooks and files (kinds FrontendComponent, FrontendHook, " +
-        "FrontendModule). Only needed when the name is unknown: the other tools take a unique short name. " +
+        "symbols, endpoints, and what the frontend declares (kinds FrontendComponent, FrontendHook, " +
+        "FrontendFunction, FrontendType, FrontendValue, FrontendModule). Only needed when the name is unknown: the other tools take a unique short name. " +
         "Example: {\"query\": \"IShape\", \"kind\": \"Interface\"}")]
     public static Task<string> FindSymbol(
         IGraphStore store,
         [Description("Text matched against symbol name and FQN (case-insensitive substring).")] string query,
-        [Description("Optional kind filter: Namespace, Class, Interface, Struct, Record, Enum, EnumMember, Delegate, Method, Constructor, Property, Field, Event, Endpoint, FrontendModule, FrontendComponent, FrontendHook, UnresolvedReference.")] string? kind = null,
+        [Description("Optional kind filter: Namespace, Class, Interface, Struct, Record, Enum, EnumMember, Delegate, Method, Constructor, Property, Field, Event, Endpoint, FrontendModule, FrontendComponent, FrontendHook, FrontendFunction, FrontendType, FrontendValue, UnresolvedReference.")] string? kind = null,
         [Description("Zero-based position to start listing from; the previous page's output names it. Default 0.")] int offset = 0,
         CancellationToken cancellationToken = default)
         => new SlnmapQueries(store).FindSymbolAsync(query, kind, offset, cancellationToken);
@@ -35,7 +35,7 @@ public static class SlnmapTools
     [McpServerTool(Name = "get_dependencies")]
     [Description(
         "Direct dependencies of a symbol grouped by kind (Calls, Implements, Inherits, References; for " +
-        "frontend code Imports, ReExports, Renders, UsesHook), 50 per call, optionally with their " +
+        "frontend code Imports, ReExports, Renders, UsesHook, Uses; Writes is what it changes), 50 per call, optionally with their " +
         "transitive reach. direction: 'outgoing' = what it depends on, 'incoming' = what depends on it. " +
         "A type includes what its members depend on. Framework and package calls are not listed; use " +
         "find_callers_of_external for those. Name: fully qualified, or shorter when it is unique " +
@@ -74,9 +74,10 @@ public static class SlnmapTools
         "pages they come from, the request with its attributes (permissions), the validator, the handler and " +
         "the code of the short methods it calls, the constants, what runs around every request, the tests. " +
         "A whole feature (\"/api/sellers/*\", or the class that maps its endpoints): every endpoint with its " +
-        "attributes and the lines that refuse, check or filter. An entity: its class and how it is stored " +
-        "(query filter, row version, keys, delete rules). Any other method, component or hook: its code and " +
-        "what it calls. Example: {\"target\": \"PUT /api/sellers/{id}\"}")]
+        "attributes and the lines that refuse, check or filter. An entity: its class, how it is stored " +
+        "(query filter, row version, keys, delete rules) and who changes it. A property: who sets it. Any other " +
+        "method, or a component, hook or function of the frontend: its code, what it calls, and in the " +
+        "frontend who uses it on which page. Example: {\"target\": \"PUT /api/sellers/{id}\"}")]
     public static Task<string> Explain(
         IGraphStore store,
         [Description("A route, with its verb when several share it; the start of a route with /*; or the name of a symbol.")] string target,
@@ -96,8 +97,9 @@ public static class SlnmapTools
 
     [McpServerTool(Name = "find_usages")]
     [Description(
-        "Where a symbol is used: every member that uses it, with file and line, 50 per call, with the exact " +
-        "total. Callers that hold the interface or base member count too, tagged [via interface] or [via " +
+        "Where a symbol is used, in C# and in the frontend (components, hooks, functions, types, constants): " +
+        "every member that uses it, with file and line, 50 per call, with the exact total. Members that " +
+        "change a property, field or DbSet come first, tagged [writes]. Callers that hold the interface or base member count too, tagged [via interface] or [via " +
         "base]. Other tags: [inherits], [implements], [implicit] (var or new(), the name is not written); " +
         "in React [renders], [uses-hook], [imports], [re-exports]. For a property, mapping sites that may " +
         "read it by name are listed apart. Name: a unique short name (`Repo.Get`, `Order`) or the full one; " +

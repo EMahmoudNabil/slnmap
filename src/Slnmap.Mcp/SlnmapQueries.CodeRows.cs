@@ -371,7 +371,7 @@ public sealed partial class SlnmapQueries
 
     private static string? RoutePageOf(SymbolNode node)
     {
-        if (node.Kind is not (NodeKind.FrontendComponent or NodeKind.FrontendModule))
+        if (node.Kind is not (NodeKind.FrontendComponent or NodeKind.FrontendFunction or NodeKind.FrontendModule))
         {
             return null;
         }

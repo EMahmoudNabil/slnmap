@@ -99,6 +99,24 @@ export interface StructureSymbol {
   exported: boolean;
 }
 
+/** A module-scope declaration that is neither a component nor a hook, or a method of a module-scope
+ * class or object literal (`fqn` = `<file>#orderService.save`). `function` also covers a variable
+ * that holds one, directly or through a wrapper (`guarded(async () => …)`); `type` is a class,
+ * interface, type alias or enum; `value` is every other variable. */
+export type StructureDeclarationKind = 'function' | 'type' | 'value';
+
+export interface StructureDeclaration extends Omit<StructureSymbol, 'kind'> {
+  kind: StructureDeclarationKind;
+}
+
+/** A mention of a declaration, a component or a hook, bound by the type checker: the FIRST one inside
+ * `from`, which is the innermost declaration around it or the module. A JSX tag and a hook call are
+ * `renders` / `usesHook` edges instead. */
+export interface StructureUse extends Omit<StructureEdge, 'kind'> {
+  /** Named only to reach a member that has a use of its own: `orderService` in `orderService.save()`. */
+  memberOnly?: boolean;
+}
+
 export interface StructureEdge {
   kind: StructureEdgeKind;
   /** fqn of the importing module / the rendering or hook-calling component, hook or module. */
@@ -133,12 +151,17 @@ export interface StructureStats {
   external: { imports: number; renders: number; hookCalls: number };
   /** Tags/calls resolved to a declaration nested inside another function — no node for those. */
   skippedLocal: number;
+  declarations: { functions: number; types: number; values: number };
+  uses: number;
 }
 
 export interface StructureSection {
   modules: string[];
   symbols: StructureSymbol[];
   edges: StructureEdge[];
+  /** After 0.5.0; additive, like the section itself. */
+  declarations: StructureDeclaration[];
+  uses: StructureUse[];
   unresolved: StructureUnresolved[];
   stats: StructureStats;
 }

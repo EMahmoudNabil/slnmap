@@ -268,6 +268,25 @@ public sealed class SqliteGraphStoreTests : IDisposable
 
         // Several starts in one walk: each node at its shortest depth from ANY start, and no start
         // is returned — M8 is a start, so M7 is 1 hop away (not 3 from M10) and M8 is not listed.
+        // "service.save()" names the service only to reach save: the first step of a walk, never a later one.
+        var service = SymbolNode.Create(NodeKind.FrontendValue, "service", "s.ts#service");
+        var save = SymbolNode.Create(NodeKind.FrontendFunction, "save", "s.ts#save");
+        var other = SymbolNode.Create(NodeKind.FrontendFunction, "other", "o.ts#other");
+        var naming = new CodeGraph();
+        foreach (var node in new[] { service, save, other })
+        {
+            naming.AddNode(node);
+        }
+
+        naming.AddEdge(new RelationshipEdge(service.Id, save.Id, RelationshipKind.Uses));
+        naming.AddEdge(new RelationshipEdge(other.Id, service.Id, RelationshipKind.UsesMember));
+        await using (var held = await TestGraph.CreateAsync(naming))
+        {
+            Assert.Equal([service.Id], (await held.Store.TraverseAsync(save.Id, EdgeDirection.Incoming)).Select(static r => r.Node.Id));
+            Assert.Equal([other.Id], (await held.Store.TraverseAsync(service.Id, EdgeDirection.Incoming)).Select(static r => r.Node.Id));
+            Assert.Empty(await held.Store.TraverseAsync(other.Id, EdgeDirection.Outgoing));
+        }
+
         var fromMany = await store.TraverseAsync([chain[10].Id, chain[8].Id], EdgeDirection.Incoming, maxDepth: 2, maxResults: 500);
         Assert.Equal(
             new[] { (chain[7].Id, 1), (chain[9].Id, 1), (chain[6].Id, 2) },

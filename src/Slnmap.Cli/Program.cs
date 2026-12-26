@@ -475,6 +475,17 @@ analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
                 + pal.Label(" hook-use edges, ")
                 + pal.Number(structure.Unresolved!.Count.ToString(CultureInfo.InvariantCulture))
                 + pal.Label(" unresolved"));
+            if (structure.Declarations is { } declarations)
+            {
+                Console.WriteLine(
+                    pal.Label("           ")
+                    + string.Join(pal.Label(", "), declarations.GroupBy(d => d.Kind!).OrderBy(g => g.Key, StringComparer.Ordinal)
+                        .Select(g => pal.Number(g.Count().ToString(CultureInfo.InvariantCulture)) + pal.Label($" {g.Key}s")))
+                    + pal.Label("; ")
+                    + pal.Number((Count(RelationshipKind.Uses) + Count(RelationshipKind.UsesMember)).ToString(CultureInfo.InvariantCulture))
+                    + pal.Label(" use edges"));
+            }
+
             if (verbose)
             {
                 foreach (var (category, count) in structure.Unresolved!.GroupBy(u => u.Category!).Select(g => (g.Key, g.Count())).OrderByDescending(p => p.Item2))

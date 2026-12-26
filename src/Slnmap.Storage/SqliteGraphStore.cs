@@ -564,10 +564,11 @@ public sealed partial class SqliteGraphStore : IGraphStore
             FROM edges e
             JOIN node_container s ON s.id = e.source_id
             JOIN node_container t ON t.id = e.target_id
-            WHERE e.kind <> $contains AND s.container <> t.container
+            WHERE e.kind <> $contains AND e.kind <> $writes AND s.container <> t.container
             GROUP BY s.container, t.container;
             """;
         command.Parameters.AddWithValue("$contains", nameof(RelationshipKind.Contains));
+        command.Parameters.AddWithValue("$writes", nameof(RelationshipKind.Writes)); // each is counted as a reference
         var counts = new Dictionary<(string From, string To), int>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -719,12 +720,12 @@ public sealed partial class SqliteGraphStore : IGraphStore
             WITH RECURSIVE reach(id, depth) AS (
                 SELECT {next}, 1
                 FROM edges
-                WHERE {prev} IN ({placeholders}) AND kind <> $containment
+                WHERE {prev} IN ({placeholders}) AND kind <> $containment {(direction == EdgeDirection.Incoming ? string.Empty : "AND kind <> $naming")}
                 UNION
                 SELECT e.{next}, r.depth + 1
                 FROM edges e
                 JOIN reach r ON e.{prev} = r.id
-                WHERE e.kind <> $containment AND r.depth < $maxDepth
+                WHERE e.kind <> $containment AND e.kind <> $naming AND r.depth < $maxDepth
             )
             SELECT n.id, n.kind, n.name, n.fqn, n.file, n.span_start, n.span_end, MIN(r.depth) AS depth
             FROM reach r
@@ -739,6 +740,9 @@ public sealed partial class SqliteGraphStore : IGraphStore
             command.Parameters.AddWithValue($"$s{i}", starts[i]);
         }
 
+        // "service.save()" names the service only to reach save: a way that leads from one function of
+        // the service to the users of another one is none. Who names the service itself is its first step.
+        command.Parameters.AddWithValue("$naming", nameof(RelationshipKind.UsesMember));
         command.Parameters.AddWithValue("$containment", containment);
         command.Parameters.AddWithValue("$maxDepth", maxDepth);
         command.Parameters.AddWithValue("$maxResults", maxResults);

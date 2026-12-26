@@ -17,6 +17,16 @@ Answers now carry the code around each result, not only its place.
     and the lines of its handler that refuse, check or filter.
   - An entity: its class, its EF Core configuration, the entities that point to it, and the
     `DbSet` it is read through.
+- **The functions, types and values of the frontend are symbols** (`FrontendFunction`, `FrontendType`,
+  `FrontendValue`), with an edge from each declaration to every other one it mentions (`Uses`), through
+  barrels, renames, namespace imports, service objects and `await import()`. The way from an endpoint to the
+  page is now a chain of edges: HTTP call, the function it is in, the hook or component that calls it, the
+  route page. Needs a run of `analyze-ts` with the slnmap-ts of this release; a graph without them is
+  answered as before.
+- **Who changes a value**: a member that assigns a property or field, or adds to or removes from the
+  collection or `DbSet` it holds, has a `Writes` edge next to its `References` edge. `find_usages` puts
+  those rows first, tagged `[writes]`, at the line that writes; `explain` lists them for a property, and
+  for an entity with the properties each one sets. Needs a run of `analyze`.
 - **`slnmap serve --tools core`** offers the six tools for daily work instead of all twenty. An agent
   pays for every tool definition on every request. The default is still `all`.
 - **`find_usages` takes `context`**: lines of code around each usage, with the signature of the method it is

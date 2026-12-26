@@ -16,10 +16,95 @@ public sealed partial class SlnmapQueries
 
     /// <summary>
     /// Who calls the function an HTTP call sits in, and which hooks, components and route pages that
-    /// reaches. A service function is neither a component nor a hook, so the graph has no node for it;
-    /// what it has is who imports its file, and in those files the function is called by name.
+    /// reaches. <paramref name="withCode"/>: show that function, which says what the call sends.
     /// </summary>
     private async Task AppendWayToPagesAsync(
+        StringBuilder builder, SymbolNode call, ILookup<string, SymbolNode> frontend, LineResolver source, Func<SymbolNode, bool> isTest, bool withCode, CancellationToken cancellationToken)
+    {
+        var held = await _store.GetEdgesAsync(call.Id, EdgeDirection.Incoming, RelationshipKind.Uses, cancellationToken).ConfigureAwait(false);
+        if (held.Count == 0)
+        {
+            await AppendWayByTextAsync(builder, call, frontend, source, isTest, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        foreach (var holder in await _store.GetNodesByIdsAsync(held.Select(static e => e.SourceId), cancellationToken).ConfigureAwait(false))
+        {
+            if (holder.Kind is NodeKind.FrontendComponent or NodeKind.FrontendHook)
+            {
+                builder.AppendLine($"    in {holder.Name}{await UsersAndPagesAsync(holder, isTest, cancellationToken).ConfigureAwait(false)}");
+            }
+            else if (holder.Kind != NodeKind.FrontendModule)
+            {
+                if (withCode && SourceLinesOf(holder, source).Lines.Count <= HelperLinesMax)
+                {
+                    AppendSource(builder, "Function", holder, source, HelperLinesMax);
+                }
+
+                await AppendUsersOfAsync(builder, holder, "    ", source, isTest, cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>One row per place that uses a frontend declaration: the line, what it is in, and the pages that shows it on.</summary>
+    private async Task AppendUsersOfAsync(
+        StringBuilder builder, SymbolNode used, string indent, LineResolver source, Func<SymbolNode, bool> isTest, CancellationToken cancellationToken)
+    {
+        var edges = (await _store.GetEdgesAsync(used.Id, EdgeDirection.Incoming, null, cancellationToken).ConfigureAwait(false))
+            .Where(static e => e.Kind is RelationshipKind.Uses or RelationshipKind.UsesMember or RelationshipKind.Renders or RelationshipKind.UsesHook)
+            .DistinctBy(static e => e.SourceId).ToList();
+        var users = (await _store.GetNodesByIdsAsync(edges.Select(static e => e.SourceId), cancellationToken).ConfigureAwait(false)).ToDictionary(static n => n.Id, StringComparer.Ordinal);
+        var rows = new List<string>();
+        int tests = 0;
+        foreach (var edge in edges.OrderBy(e => users[e.SourceId].Fqn, StringComparer.Ordinal))
+        {
+            var user = users[edge.SourceId];
+            if (isTest(user))
+            {
+                tests++;
+                continue;
+            }
+
+            // "export const orderApi = { save }" hands the function on; who uses it from there has an edge of its own.
+            string code = edge.Location is { } at ? source.TextOf(at.FilePath, at.SpanStart) : string.Empty;
+            if (user.Kind == NodeKind.FrontendValue && NotACall().IsMatch(code))
+            {
+                continue;
+            }
+
+            string place = edge.Location is { } location ? $"{FileOfFrontend(user)}:{source.LineOf(location.FilePath, location.SpanStart)}" : user.Fqn;
+            string inside = user.Kind == NodeKind.FrontendModule
+                ? string.Empty
+                : $"  (in {ShortName(user)}{(rows.Count < CallerRowCap ? await UsersAndPagesAsync(user, isTest, cancellationToken).ConfigureAwait(false) : string.Empty)})";
+            rows.Add($"{indent}used by {place}{CodeSeparator}{code}{inside}");
+        }
+
+        string inTests = tests > 0 ? $" ({tests} in tests)" : string.Empty;
+        if (rows.Count == 0)
+        {
+            builder.AppendLine($"{indent}nothing in the frontend code uses {ShortName(used)}{inTests}.");
+        }
+
+        foreach (string row in rows.Take(CallerRowCap))
+        {
+            builder.AppendLine(row);
+        }
+
+        if (rows.Count > CallerRowCap)
+        {
+            builder.AppendLine($"{indent}...and {rows.Count - CallerRowCap} more places{inTests}: find_usages {ShortName(used)}.");
+        }
+    }
+
+    /// <summary>"src/a.ts" of "src/a.ts#name", of "src/a.ts" and of the call "GET src/a.ts:3:9".</summary>
+    private static string FileOfFrontend(SymbolNode node) =>
+        node.Kind == NodeKind.FrontendCallSite ? node.Fqn[(node.Fqn.IndexOf(' ') + 1)..].Split(':')[0] : node.Fqn.Split('#')[0];
+
+    /// <summary>
+    /// The same from a graph without the functions of the frontend (slnmap-ts up to 0.5.0): what it has is
+    /// who imports the file of a service function, and in those files the function is called by name.
+    /// </summary>
+    private async Task AppendWayByTextAsync(
         StringBuilder builder, SymbolNode call, ILookup<string, SymbolNode> frontend, LineResolver source, Func<SymbolNode, bool> isTest, CancellationToken cancellationToken)
     {
         if (call.FilePath is not { } file || call.Span is not { } span || CallPlace().Match(call.Fqn) is not { Success: true } place)
@@ -116,7 +201,7 @@ public sealed partial class SlnmapQueries
     /// <summary>"; used by A, B; pages: src/app/…/page.tsx".</summary>
     private async Task<string> UsersAndPagesAsync(SymbolNode holder, Func<SymbolNode, bool> isTest, CancellationToken cancellationToken)
     {
-        // Only what uses the hook or renders the component: that a file imports a barrel says nothing about one name in it.
+        // Only what uses the name itself: that a file imports a barrel says nothing about one name in it.
         var visited = new HashSet<string>(StringComparer.Ordinal) { holder.Id };
         var users = new List<string>();
         var pages = new SortedSet<string>(StringComparer.Ordinal);
@@ -125,7 +210,7 @@ public sealed partial class SlnmapQueries
         {
             pages.UnionWith(level.Select(RoutePageOf).OfType<string>());
             var ids = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var kind in new[] { RelationshipKind.UsesHook, RelationshipKind.Renders })
+            foreach (var kind in new[] { RelationshipKind.UsesHook, RelationshipKind.Renders, RelationshipKind.Uses })
             {
                 ids.UnionWith((await _store.GetEdgesAsync(level.Select(static n => n.Id).ToList(), EdgeDirection.Incoming, kind, cancellationToken).ConfigureAwait(false)).Select(static e => e.SourceId));
             }

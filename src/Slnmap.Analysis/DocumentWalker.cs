@@ -698,6 +698,10 @@ internal sealed partial class DocumentWalker
                     Location = At(name),
                     IsImplicit = name is IdentifierNameSyntax { IsVar: true } && symbol is INamedTypeSymbol { Name: not "var" },
                 });
+                if (IsWritten(name, symbol))
+                {
+                    _edges.Add(new RelationshipEdge(source.Id, target.Id, RelationshipKind.Writes) { Location = At(name) });
+                }
             }
 
             return;

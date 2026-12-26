@@ -12,6 +12,7 @@ public sealed partial class SlnmapQueries
     private const int ExplainListCap = 40;
     private const int ExplainCandidateCap = 12;
     private const int ExplainImplementationCap = 2;
+    private const int ExplainCallersWithCode = 3;
 
     private const string ValidatorBase = "FluentValidation.AbstractValidator<";
 
@@ -189,8 +190,14 @@ public sealed partial class SlnmapQueries
             builder.AppendLine($"...and {implementations.Count - ExplainImplementationCap} more implementation(s): find_implementations lists them.");
         }
 
-        if (!IsFrontendKind(symbol.Kind))
+        if (IsFrontendKind(symbol.Kind))
         {
+            builder.AppendLine("Where it is used:");
+            await AppendUsersOfAsync(builder, symbol, "  ", source, await TestCodeFilterAsync(cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await AppendWritersAsync(builder, symbol, source, cancellationToken).ConfigureAwait(false);
             await AppendConstantsAsync(builder, [symbol, .. implementations.Take(ExplainImplementationCap), .. helpers], source, cancellationToken).ConfigureAwait(false);
             await AppendTestsAsync(builder, [symbol.Id], cancellationToken).ConfigureAwait(false);
         }
@@ -220,7 +227,7 @@ public sealed partial class SlnmapQueries
         foreach (var caller in callers.Take(ExplainListCap))
         {
             builder.AppendLine($"  {CallSiteRow(caller, inferred.GetValueOrDefault(caller.Id), source)}");
-            await AppendWayToPagesAsync(builder, caller, frontend, source, isTest, cancellationToken).ConfigureAwait(false);
+            await AppendWayToPagesAsync(builder, caller, frontend, source, isTest, callers.Count <= ExplainCallersWithCode, cancellationToken).ConfigureAwait(false);
         }
 
         AppendMore(builder, callers.Count, ExplainListCap);

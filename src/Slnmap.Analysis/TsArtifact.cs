@@ -61,7 +61,8 @@ public sealed record TsStructureEdge(
     [property: JsonPropertyName("to")] string? To,
     [property: JsonPropertyName("file")] string? File,
     [property: JsonPropertyName("line")] int Line,
-    [property: JsonPropertyName("spanStart")] int SpanStart);
+    [property: JsonPropertyName("spanStart")] int SpanStart,
+    [property: JsonPropertyName("memberOnly")] bool MemberOnly = false);
 
 public sealed record TsStructureUnresolved(
     [property: JsonPropertyName("category")] string? Category,
@@ -82,14 +83,18 @@ public sealed record TsStructureStats(
 /// <summary>
 /// The structural React/TypeScript graph (imports, hook usage, component renders). Additive to
 /// schemaVersion 2: an artifact from a slnmap-ts that predates it, or that ran with
-/// <c>--no-structure</c>, has no <c>structure</c> object, which reads as <see langword="null"/>.
+/// <c>--no-structure</c>, has no <c>structure</c> object, which reads as <see langword="null"/>. The same
+/// for <c>declarations</c> (functions, types and values; <c>kind</c> says which) and <c>uses</c> (edges
+/// without a <c>kind</c>), which slnmap-ts has after 0.5.0.
 /// </summary>
 public sealed record TsStructure(
     [property: JsonPropertyName("modules")] IReadOnlyList<string>? Modules,
     [property: JsonPropertyName("symbols")] IReadOnlyList<TsStructureSymbol>? Symbols,
     [property: JsonPropertyName("edges")] IReadOnlyList<TsStructureEdge>? Edges,
     [property: JsonPropertyName("unresolved")] IReadOnlyList<TsStructureUnresolved>? Unresolved,
-    [property: JsonPropertyName("stats")] TsStructureStats? Stats);
+    [property: JsonPropertyName("stats")] TsStructureStats? Stats,
+    [property: JsonPropertyName("declarations")] IReadOnlyList<TsStructureSymbol>? Declarations = null,
+    [property: JsonPropertyName("uses")] IReadOnlyList<TsStructureEdge>? Uses = null);
 
 public sealed record TsArtifact(
     [property: JsonPropertyName("schemaVersion")] int SchemaVersion,
@@ -119,11 +124,14 @@ public static class TsArtifactFacts
     /// artifact has a structure section: an artifact without one leaves the stored structure alone.
     /// </summary>
     public static IReadOnlyList<NodeKind> StructureNodeKinds { get; } =
-        [NodeKind.FrontendModule, NodeKind.FrontendComponent, NodeKind.FrontendHook, NodeKind.UnresolvedReference];
+    [
+        NodeKind.FrontendModule, NodeKind.FrontendComponent, NodeKind.FrontendHook, NodeKind.UnresolvedReference,
+        NodeKind.FrontendFunction, NodeKind.FrontendType, NodeKind.FrontendValue,
+    ];
 
     /// <summary>The edge kinds the structure section owns, each replaced as a whole on ingestion.</summary>
     public static IReadOnlyList<RelationshipKind> StructureEdgeKinds { get; } =
-        [RelationshipKind.Imports, RelationshipKind.ReExports, RelationshipKind.Renders, RelationshipKind.UsesHook];
+        [RelationshipKind.Imports, RelationshipKind.ReExports, RelationshipKind.Renders, RelationshipKind.UsesHook, RelationshipKind.Uses, RelationshipKind.UsesMember];
 
     /// <summary>The node kinds an ingestion of <paramref name="artifact"/> replaces.</summary>
     public static IReadOnlyList<NodeKind> NodeKindsFor(TsArtifact artifact) =>
@@ -247,7 +255,9 @@ public static class TsArtifactFacts
                         symbols.Count(static s => s.Kind == "component"),
                         symbols.Count(static s => s.Kind == "hook"),
                         unresolved.Count,
-                        CountByCategory(unresolved.Select(static u => u.Category!)))),
+                        CountByCategory(unresolved.Select(static u => u.Category!))),
+                    structure.Declarations?.Where(static d => !IsGenerated(d.File!)).ToList(),
+                    structure.Uses?.Where(static u => !IsGenerated(u.File!) && !IsGenerated(u.To!)).ToList()),
             };
         }
 
@@ -328,6 +338,25 @@ public static class TsArtifactFacts
             {
                 throw new TsArtifactException(
                     $"Malformed slnmap-ts artifact: structure.symbols[{i}] has unrecognized kind '{symbol.Kind ?? "(none)"}'.");
+            }
+        }
+
+        for (int i = 0; i < (structure.Declarations?.Count ?? 0); i++)
+        {
+            // A kind this slnmap does not know is skipped when the nodes are built, like an unknown edge kind.
+            var declaration = structure.Declarations![i];
+            if (string.IsNullOrEmpty(declaration.Kind) || string.IsNullOrEmpty(declaration.Fqn) || string.IsNullOrEmpty(declaration.Name) || string.IsNullOrEmpty(declaration.File))
+            {
+                throw new TsArtifactException($"Malformed slnmap-ts artifact: structure.declarations[{i}] is missing 'kind', 'fqn', 'name' or 'file'.");
+            }
+        }
+
+        for (int i = 0; i < (structure.Uses?.Count ?? 0); i++)
+        {
+            var use = structure.Uses![i];
+            if (string.IsNullOrEmpty(use.From) || string.IsNullOrEmpty(use.To) || string.IsNullOrEmpty(use.File))
+            {
+                throw new TsArtifactException($"Malformed slnmap-ts artifact: structure.uses[{i}] is missing 'from', 'to' or 'file'.");
             }
         }
 
@@ -458,10 +487,10 @@ public static class TsArtifactFacts
                 filePath: AbsolutePath(frontendRoot, module)));
         }
 
-        foreach (var symbol in structure.Symbols!)
+        foreach (var (symbol, kind) in DeclaredBy(structure))
         {
             nodes.Add(SymbolNode.Create(
-                symbol.Kind == "hook" ? NodeKind.FrontendHook : NodeKind.FrontendComponent,
+                kind,
                 name: symbol.Name!,
                 fqn: symbol.Fqn!,
                 filePath: AbsolutePath(frontendRoot, symbol.File!),
@@ -481,6 +510,20 @@ public static class TsArtifactFacts
 
         return nodes;
     }
+
+    /// <summary>The components, hooks and other declarations of the section, each with its node kind.</summary>
+    private static IEnumerable<(TsStructureSymbol Symbol, NodeKind Kind)> DeclaredBy(TsStructure structure) =>
+        structure.Symbols!.Concat(structure.Declarations ?? [])
+            .Select(static symbol => (symbol, symbol.Kind switch
+            {
+                "component" => NodeKind.FrontendComponent,
+                "hook" => NodeKind.FrontendHook,
+                "function" => NodeKind.FrontendFunction,
+                "type" => NodeKind.FrontendType,
+                "value" => NodeKind.FrontendValue,
+                _ => NodeKind.Unknown,
+            }))
+            .Where(static declared => declared.Item2 != NodeKind.Unknown);
 
     /// <summary>
     /// The edges of the structure section, one list per kind (what <c>ReplaceEdgesAsync</c>
@@ -503,9 +546,27 @@ public static class TsArtifactFacts
             ids[module] = SymbolNode.CreateId(NodeKind.FrontendModule, module);
         }
 
-        foreach (var symbol in structure.Symbols!)
+        foreach (var (symbol, kind) in DeclaredBy(structure))
         {
-            ids[symbol.Fqn!] = SymbolNode.CreateId(symbol.Kind == "hook" ? NodeKind.FrontendHook : NodeKind.FrontendComponent, symbol.Fqn!);
+            ids[symbol.Fqn!] = SymbolNode.CreateId(kind, symbol.Fqn!);
+        }
+
+        foreach (var use in structure.Uses ?? [])
+        {
+            if (ids.TryGetValue(use.From!, out string? user) && ids.TryGetValue(use.To!, out string? used))
+            {
+                var kind = use.MemberOnly ? RelationshipKind.UsesMember : RelationshipKind.Uses;
+                result[kind].Add(new RelationshipEdge(user, used, kind)
+                {
+                    Location = new EdgeLocation(AbsolutePath(frontendRoot, use.File!), use.SpanStart),
+                });
+            }
+        }
+
+        if (structure.Uses is not null)
+        {
+            result[RelationshipKind.Uses].AddRange(CallSiteHolders(artifact, structure, ids, frontendRoot));
+            result[RelationshipKind.Uses].AddRange(RouteHandlerCalls(artifact, structure, ids, frontendRoot));
         }
 
         foreach (var edge in structure.Edges!)
@@ -530,6 +591,58 @@ public static class TsArtifactFacts
         }
 
         return result.ToDictionary(static e => e.Key, static e => (IReadOnlyList<RelationshipEdge>)e.Value);
+    }
+
+    /// <summary>
+    /// From the innermost declaration around each HTTP call (or its module) to the call: the step between
+    /// "this endpoint is called here" and "this function is what the page runs".
+    /// </summary>
+    private static IEnumerable<RelationshipEdge> CallSiteHolders(TsArtifact artifact, TsStructure structure, Dictionary<string, string> ids, string frontendRoot)
+    {
+        var byFile = DeclaredBy(structure).Select(static d => d.Symbol).ToLookup(static s => s.File!, StringComparer.Ordinal);
+        var sites = artifact.CallSites!.Zip(BuildNodes(artifact with { Structure = null }, frontendRoot));
+        foreach (var (site, node) in sites)
+        {
+            var holder = byFile[site.File!].Where(s => s.SpanStart <= site.SpanStart && site.SpanEnd <= s.SpanEnd).MinBy(static s => s.SpanEnd - s.SpanStart);
+            if (ids.TryGetValue(holder?.Fqn ?? site.File!, out string? holderId))
+            {
+                yield return new RelationshipEdge(holderId, node.Id, RelationshipKind.Uses) { Location = new EdgeLocation(node.FilePath!, site.SpanStart) };
+            }
+        }
+    }
+
+    /// <summary>
+    /// From a call of the frontend's own server to the Next.js route handler that answers it:
+    /// <c>fetch('/api/auth/login', { method: 'POST' })</c> runs <c>app/api/auth/login/route.ts#POST</c>.
+    /// Without it the way from an endpoint to a page ends at such a handler, which nothing imports.
+    /// </summary>
+    private static IEnumerable<RelationshipEdge> RouteHandlerCalls(TsArtifact artifact, TsStructure structure, Dictionary<string, string> ids, string frontendRoot)
+    {
+        var handlers = DeclaredBy(structure)
+            .Where(static d => d.Kind == NodeKind.FrontendFunction && RouteHandlerUrl(d.Symbol.File!) is not null)
+            .ToLookup(static d => $"{d.Symbol.Name} {RouteHandlerUrl(d.Symbol.File!)}", static d => d.Symbol, StringComparer.Ordinal);
+        foreach (var (site, node) in artifact.CallSites!.Zip(BuildNodes(artifact with { Structure = null }, frontendRoot)))
+        {
+            if (site is not { Verb: { } verb, Template: { } template })
+            {
+                continue;
+            }
+
+            foreach (var handler in handlers[$"{verb} {template.Split('?')[0]}"])
+            {
+                yield return new RelationshipEdge(node.Id, ids[handler.Fqn!], RelationshipKind.Uses) { Location = new EdgeLocation(node.FilePath!, site.SpanStart) };
+            }
+        }
+    }
+
+    /// <summary>"src/app/(auth)/api/sessions/[id]/route.ts" answers "/api/sessions/{*}"; null for any other file, and for a catch-all.</summary>
+    private static string? RouteHandlerUrl(string file)
+    {
+        string[] parts = file.Split('/');
+        int app = Array.IndexOf(parts, "app");
+        return app < 0 || app > 1 || Path.GetFileNameWithoutExtension(parts[^1]) != "route" || file.Contains("[...", StringComparison.Ordinal)
+            ? null
+            : "/" + string.Join('/', parts[(app + 1)..^1].Where(static p => !p.StartsWith('(') && !p.StartsWith('@')).Select(static p => p.StartsWith('[') ? "{*}" : p));
     }
 
     /// <summary>

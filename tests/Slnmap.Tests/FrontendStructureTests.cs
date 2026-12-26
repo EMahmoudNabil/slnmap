@@ -129,6 +129,167 @@ public sealed class FrontendStructureTests
         Assert.Contains(expected, e.Message, StringComparison.Ordinal);
     }
 
+    // ---- functions, types and values -----------------------------------------------------------
+
+    private const string OrdersService = """
+        const base = '/orders'
+        export const deleteOrder = async (id) => {
+          return http.delete(base + '/' + id)
+        }
+        export const NOTE_MIN = 10
+        """;
+
+    private const string OrdersPage = """
+        import { deleteOrder, NOTE_MIN } from '../service'
+        export function OrdersPage() {
+          return save(() => deleteOrder(1), NOTE_MIN)
+        }
+        """;
+
+    private static string Declared(string kind, string name, string file, string code, string start, string end) =>
+        $$"""{ "kind": "{{kind}}", "name": "{{name}}", "fqn": "{{file}}#{{name}}", "file": "{{file}}", "line": 1, "column": 1, "spanStart": {{code.IndexOf(start, StringComparison.Ordinal)}}, "spanEnd": {{code.IndexOf(end, StringComparison.Ordinal) + end.Length}}, "exported": true }""";
+
+    /// <summary>A page that calls a service function that sends the request, written to disk so that answers can show its code.</summary>
+    private static (string Root, TsArtifact Artifact) OrdersFrontend(string extraDeclaration = "")
+    {
+        string root = Path.Combine(Path.GetTempPath(), "slnmap-frontend", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(root, "app", "orders"));
+        File.WriteAllText(Path.Combine(root, "service.ts"), OrdersService);
+        File.WriteAllText(Path.Combine(root, "app", "orders", "page.tsx"), OrdersPage);
+        int At(string text) => OrdersPage.LastIndexOf(text, StringComparison.Ordinal);
+        int call = OrdersService.IndexOf("http.delete", StringComparison.Ordinal);
+        const string page = "app/orders/page.tsx";
+        return (root, TsArtifactFacts.Parse($$"""
+            {
+              "schemaVersion": 2, "producer": "slnmap-ts", "producerVersion": "0.5.0",
+              "stats": { "resolvedCount": 1, "unresolvedCount": 0, "coveragePercent": 100, "byCategory": {} },
+              "callSites": [{ "file": "service.ts", "line": 3, "column": 10, "spanStart": {{call}}, "spanEnd": {{call + 11}}, "kind": "FrontendCallSite", "verb": "DELETE", "template": "/orders/{*}", "resolutionTier": "literal" }],
+              "structure": {
+                "modules": ["service.ts", "{{page}}"],
+                "symbols": [{{Declared("component", "OrdersPage", page, OrdersPage, "export function", "NOTE_MIN)\n}")}}],
+                "declarations": [
+                  {{Declared("function", "deleteOrder", "service.ts", OrdersService, "export const deleteOrder", "id)\n}")}},
+                  {{Declared("value", "NOTE_MIN", "service.ts", OrdersService, "export const NOTE_MIN", "= 10")}}{{extraDeclaration}}
+                ],
+                "edges": [{ "kind": "imports", "from": "{{page}}", "to": "service.ts", "file": "{{page}}", "line": 1, "spanStart": 0 }],
+                "uses": [
+                  { "from": "{{page}}#OrdersPage", "to": "service.ts#deleteOrder", "file": "{{page}}", "line": 3, "spanStart": {{At("deleteOrder")}} },
+                  { "from": "{{page}}#OrdersPage", "to": "service.ts#NOTE_MIN", "file": "{{page}}", "line": 3, "spanStart": {{At("NOTE_MIN")}} },
+                  { "from": "{{page}}#OrdersPage", "to": "service.ts#gone", "file": "{{page}}", "line": 3, "spanStart": 0 }
+                ],
+                "unresolved": []
+              }
+            }
+            """));
+    }
+
+    private static CodeGraph GraphOf(string root, TsArtifact artifact)
+    {
+        var graph = new CodeGraph();
+        foreach (var node in TsArtifactFacts.BuildNodes(artifact, root))
+        {
+            graph.AddNode(node);
+        }
+
+        foreach (var edge in TsArtifactFacts.BuildStructureEdges(artifact, root).Values.SelectMany(static e => e))
+        {
+            graph.AddEdge(edge);
+        }
+
+        return graph;
+    }
+
+    [Fact]
+    public void Declarations_BecomeNodes_AndTheFunctionAroundARequest_UsesIt()
+    {
+        var (root, artifact) = OrdersFrontend(""", { "kind": "namespace", "name": "Later", "fqn": "service.ts#Later", "file": "service.ts", "line": 9, "column": 1, "spanStart": 0, "spanEnd": 1, "exported": true }""");
+        try
+        {
+            var graph = GraphOf(root, artifact);
+
+            var function = GraphAssert.Node(graph, NodeKind.FrontendFunction, "service.ts#deleteOrder");
+            var page = GraphAssert.Node(graph, NodeKind.FrontendComponent, "app/orders/page.tsx#OrdersPage");
+            GraphAssert.Node(graph, NodeKind.FrontendValue, "service.ts#NOTE_MIN");
+            Assert.DoesNotContain(graph.Nodes, static n => n.Name == "Later"); // a kind of a newer slnmap-ts
+            GraphAssert.Edge(graph, page, function, RelationshipKind.Uses);
+            GraphAssert.Edge(graph, function, Assert.Single(graph.Nodes, static n => n.Kind == NodeKind.FrontendCallSite), RelationshipKind.Uses);
+            Assert.Equal(3, graph.Edges.Count(static e => e.Kind == RelationshipKind.Uses)); // the one to "gone" has no target
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("\"declarations\": [{ \"kind\": \"function\", \"name\": \"f\" }]", "structure.declarations[0]")]
+    [InlineData("\"uses\": [{ \"from\": \"a.ts\", \"file\": \"a.ts\" }]", "structure.uses[0]")]
+    public void AMalformedDeclarationOrUse_IsACleanError(string section, string expected)
+    {
+        var e = Assert.Throws<TsArtifactException>(() => TsArtifactFacts.Parse(
+            ArtifactWithStructure($$"""{ "modules": ["a.ts"], "symbols": [], "edges": [], "unresolved": [], {{section}} }""")));
+        Assert.Contains(expected, e.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("src/app/api/sessions/[id]/route.ts", "/api/sessions/{*}", true)]
+    [InlineData("app/(auth)/api/login/route.ts", "/api/login?next=1", true)]
+    [InlineData("src/app/api/[...path]/route.ts", "/api/{*}", false)]
+    [InlineData("src/lib/api/login/route.ts", "/api/login", false)]
+    public void ACallOfTheFrontendsOwnServer_UsesTheRouteHandlerThatAnswersIt(string file, string url, bool found)
+    {
+        var artifact = TsArtifactFacts.Parse($$"""
+            {
+              "schemaVersion": 2, "producer": "slnmap-ts", "producerVersion": "0.5.0",
+              "stats": { "resolvedCount": 1, "unresolvedCount": 0, "coveragePercent": 100, "byCategory": {} },
+              "callSites": [{ "file": "src/a.ts", "line": 3, "column": 10, "spanStart": 20, "spanEnd": 30, "kind": "FrontendCallSite", "verb": "POST", "template": "{{url}}", "resolutionTier": "literal" }],
+              "structure": {
+                "modules": ["src/a.ts", "{{file}}"], "symbols": [], "edges": [], "uses": [], "unresolved": [],
+                "declarations": [
+                  { "kind": "function", "name": "POST", "fqn": "{{file}}#POST", "file": "{{file}}", "line": 1, "column": 1, "spanStart": 0, "spanEnd": 10, "exported": true },
+                  { "kind": "function", "name": "GET", "fqn": "{{file}}#GET", "file": "{{file}}", "line": 2, "column": 1, "spanStart": 11, "spanEnd": 20, "exported": true }
+                ]
+              }
+            }
+            """);
+
+        var graph = GraphOf(Path.GetTempPath(), artifact);
+        var call = Assert.Single(graph.Nodes, static n => n.Kind == NodeKind.FrontendCallSite);
+
+        Assert.Equal(found ? [$"{file}#POST"] : [], graph.Edges.Where(e => e.SourceId == call.Id).Select(e => graph.TryGetNode(e.TargetId, out var target) ? target.Fqn : "?"));
+    }
+
+    [Fact]
+    public async Task AFunction_IsFoundByItsName_WithItsRequestItsUsersAndTheirPages()
+    {
+        var (root, artifact) = OrdersFrontend();
+        try
+        {
+            await using var test = await TestGraph.CreateAsync(GraphOf(root, artifact));
+            var queries = new SlnmapQueries(test.Store, AnswerStyle.WithCode);
+
+            string usages = await queries.FindUsagesAsync("deleteOrder");
+            Assert.Contains("1 usage(s) of service.ts#deleteOrder", usages, StringComparison.Ordinal);
+            Assert.Contains("return save(() => deleteOrder(1), NOTE_MIN)", usages, StringComparison.Ordinal);
+
+            string explained = await queries.ExplainAsync("deleteOrder");
+            Assert.Contains("return http.delete(base + '/' + id)", explained, StringComparison.Ordinal);
+            Assert.Contains("Sends DELETE /orders/{*} -> no endpoint of this solution", explained, StringComparison.Ordinal);
+            Assert.Contains("page.tsx:3 | return save(() => deleteOrder(1), NOTE_MIN)  (in OrdersPage", explained, StringComparison.Ordinal);
+
+            string page = await queries.ExplainAsync("OrdersPage");
+            Assert.Contains("NOTE_MIN", page, StringComparison.Ordinal);
+            Assert.Contains("| export const NOTE_MIN = 10", page, StringComparison.Ordinal);
+
+            string impact = await queries.ImpactAnalysisAsync("deleteOrder");
+            Assert.Contains("app/orders/page.tsx", impact, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     // ---- the CLI with a fake extractor -------------------------------------------------------
 
     [Fact]
@@ -219,6 +380,7 @@ public sealed class FrontendStructureTests
                 var run = AnalyzeTsCommandTests.RunCli(["analyze-ts", FixtureDir, "--db", db, "--verbose"], extractor.PathPrependedEnvironment());
                 Assert.True(run.ExitCode == 0, $"{run.Stdout}\n{run.Stderr}");
                 Assert.Contains("Structure: 11 modules, 7 components, 2 hooks; 12 import, 5 render, 3 hook-use edges, 4 unresolved", run.Stdout, StringComparison.Ordinal);
+                Assert.Contains("1 values; 2 use edges", run.Stdout, StringComparison.Ordinal);
             }
 
             await using var store = new SqliteGraphStore(db);

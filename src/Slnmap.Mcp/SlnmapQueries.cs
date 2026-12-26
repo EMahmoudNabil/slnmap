@@ -24,6 +24,7 @@ public sealed partial class SlnmapQueries
     private const int ImpactTraversalCap = 10_000;
     private const int ImpactDepth = 5;
     private const int FrontendImpactDepth = 30; // a shared component is often 8-11 renders away from its page
+    private const int ImpactCallsFollowed = 100;
     private const int MaxIndirectRounds = 4;
     private const int IndirectExpansionCap = 2_000;
     private const int RequestSenderDepth = 3; // request <- endpoint method <- Endpoint <- FrontendCallSite
@@ -42,11 +43,14 @@ public sealed partial class SlnmapQueries
         // Frontend structure: a module that imports/re-exports a module, a component that renders
         // a component, a component or hook that calls a hook (tagged in the row, like [inherits]).
         RelationshipKind.Imports, RelationshipKind.ReExports, RelationshipKind.Renders, RelationshipKind.UsesHook,
+        // Any other mention of a frontend declaration. Writes has no place here: every write is a reference too.
+        RelationshipKind.Uses, RelationshipKind.UsesMember,
     ];
 
     /// <summary>Nodes of the frontend producer: they belong to no C# project, so impact_analysis groups them apart.</summary>
     private static bool IsFrontendKind(NodeKind kind) =>
-        kind is NodeKind.FrontendCallSite or NodeKind.FrontendModule or NodeKind.FrontendComponent or NodeKind.FrontendHook;
+        kind is NodeKind.FrontendCallSite or NodeKind.FrontendModule or NodeKind.FrontendComponent or NodeKind.FrontendHook
+            or NodeKind.FrontendFunction or NodeKind.FrontendType or NodeKind.FrontendValue;
 
     private static string? FrontendUsageTag(RelationshipKind kind) => kind switch
     {
@@ -323,7 +327,7 @@ public sealed partial class SlnmapQueries
         // being modified (it is the change, not something impacted by it) and is removed at the end.
         var seeds = matches.ToDictionary(n => n.Id, n => n, StringComparer.Ordinal);
         var changing = new HashSet<string>(matches.Select(m => m.Id), StringComparer.Ordinal);
-        int impactDepth = matches.All(m => m.Kind is NodeKind.FrontendComponent or NodeKind.FrontendHook) ? FrontendImpactDepth : ImpactDepth;
+        int impactDepth = matches.All(m => IsFrontendKind(m.Kind) && m.Kind != NodeKind.FrontendModule) ? FrontendImpactDepth : ImpactDepth;
         var implementers = new List<SymbolNode>();
         var contracts = new List<BaseMember>();
         foreach (var target in matches)
@@ -380,6 +384,17 @@ public sealed partial class SlnmapQueries
             if (impacted.Count == before)
             {
                 break;
+            }
+        }
+
+        // The depth of the C# side ends about where the frontend begins: go on from the calls to the pages.
+        var calls = impacted.Values.Where(static r => r.Node.Kind == NodeKind.FrontendCallSite).ToDictionary(static r => r.Node.Id, static r => r.Depth, StringComparer.Ordinal);
+        if (calls.Count is > 0 and <= ImpactCallsFollowed && impacted.Count <= IndirectExpansionCap)
+        {
+            int nearest = calls.Values.Min();
+            foreach (var reached in await _store.TraverseAsync(calls.Keys, EdgeDirection.Incoming, FrontendImpactDepth, ImpactTraversalCap, cancellationToken).ConfigureAwait(false))
+            {
+                impacted.TryAdd(reached.Node.Id, reached with { Depth = nearest + reached.Depth });
             }
         }
 
@@ -735,6 +750,9 @@ public sealed partial class SlnmapQueries
             ? $"; {throughContracts} through {string.Join(", ", contracts.Take(ContractListCap).Select(static c => c.Member.Fqn))}"
             : string.Empty;
 
+        // Who changes a value matters more than who reads it: those rows come first, at the line that writes.
+        var writes = await WritesToAsync(matches, cancellationToken).ConfigureAwait(false);
+
         string TagsOf(SymbolNode user)
         {
             string via = !directUsers.Contains(user.Id) && viaImplementation.TryGetValue(user.Id, out var through)
@@ -743,15 +761,21 @@ public sealed partial class SlnmapQueries
             string baseTag = baseOf.TryGetValue(user.Id, out var baseKind)
                 ? baseKind == RelationshipKind.Inherits ? " [inherits]" : " [implements]"
                 : frontendTag.GetValueOrDefault(user.Id, string.Empty);
-            return (firstReference.GetValueOrDefault(user.Id) is { IsImplicit: true } ? " [implicit]" : string.Empty) + baseTag + via;
+            string writeTag = writes.ContainsKey(user.Id) ? " [writes]" : string.Empty;
+            return (firstReference.GetValueOrDefault(user.Id) is { IsImplicit: true } ? " [implicit]" : string.Empty) + baseTag + writeTag + via;
         }
 
         var lineResolver = new LineResolver();
         var builder = new StringBuilder();
         if (showCode)
         {
-            builder.AppendLine($"{ordered.Count} usage(s) of {matches[0].Fqn}{implementationsNote}{contractsNote}; one row per member, with the first line that uses it:");
-            await AppendUsageRowsAsync(builder, [.. ordered.Select(u => new UsageRow(u, firstReference.GetValueOrDefault(u.Id)?.Location, TagsOf(u)))], offset, context, cancellationToken).ConfigureAwait(false);
+            var isTest = await TestCodeFilterAsync(cancellationToken).ConfigureAwait(false);
+            int writers = writes.Count == 0 ? 0 : ordered.Count(u => writes.ContainsKey(u.Id) && !isTest(u));
+            string writesNote = writers > 0 ? $"; {writers} outside tests change it and come first [writes]" : string.Empty;
+            builder.AppendLine($"{ordered.Count} usage(s) of {matches[0].Fqn}{implementationsNote}{contractsNote}{writesNote}; one row per member, with the first line that uses it:");
+            var rows = ordered.OrderBy(u => writes.ContainsKey(u.Id) ? 0 : 1)
+                .Select(u => new UsageRow(u, (writes.GetValueOrDefault(u.Id) ?? firstReference.GetValueOrDefault(u.Id))?.Location, TagsOf(u)));
+            await AppendUsageRowsAsync(builder, [.. rows], offset, context, cancellationToken).ConfigureAwait(false);
             page = [];
         }
         else

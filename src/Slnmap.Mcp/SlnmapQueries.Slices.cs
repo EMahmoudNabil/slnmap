@@ -37,6 +37,15 @@ public sealed partial class SlnmapQueries
             return [];
         }
 
+        // What a frontend function is for is the request it sends, so that comes first and with its endpoint.
+        foreach (var call in callees.Where(static c => c.Kind == NodeKind.FrontendCallSite))
+        {
+            var endpoints = await TargetsOfAsync(call.Id, [RelationshipKind.CallsEndpoint, RelationshipKind.Uses], cancellationToken).ConfigureAwait(false);
+            string target = endpoints.Count > 0 ? string.Join(", ", endpoints.Select(e => e.Fqn + LocationSuffix(e, source))) : "no endpoint of this solution";
+            builder.AppendLine($"Sends {VerbOf(call)} {call.Name} -> {target}");
+        }
+
+        callees = [.. callees.Where(static c => c.Kind != NodeKind.FrontendCallSite)];
         var helpers = new List<SymbolNode>();
         var code = new StringBuilder();
         var rows = new List<string>();
@@ -45,7 +54,7 @@ public sealed partial class SlnmapQueries
         {
             var implementations = callee.Kind == NodeKind.Method ? await ProductionImplementationsOfAsync(callee, cancellationToken).ConfigureAwait(false) : [];
             var runs = implementations.Count == 1 ? implementations[0] : callee;
-            var body = implementations.Count > 1 || callee.Kind != NodeKind.Method ? [] : SourceLinesOf(runs, source).Lines;
+            var body = implementations.Count > 1 || callee.Kind is not (NodeKind.Method or NodeKind.FrontendFunction or NodeKind.FrontendType) ? [] : SourceLinesOf(runs, source).Lines;
             int lines = body.Count;
 
             // A declaration without a body (an interface member the framework implements) shows nothing the call does not.
@@ -54,14 +63,14 @@ public sealed partial class SlnmapQueries
             {
                 left -= lines;
                 helpers.Add(runs);
-                AppendSource(code, "Calls", runs, source, HelperLinesMax);
+                AppendSource(code, runs.Kind == NodeKind.FrontendType ? "Type" : "Calls", runs, source, HelperLinesMax);
                 continue;
             }
 
             string length = lines > HelperLinesMax ? $" ({lines.ToString(CultureInfo.InvariantCulture)} lines)" : string.Empty;
             rows.Add(implementations.Count == 1
                 ? $"  {ShortName(callee)}, implemented{LocationSuffix(runs, source)}{length}"
-                : $"  {ShortName(callee)}{LocationSuffix(callee, source)}{length}");
+                : $"  {ShortName(callee)}{LocationSuffix(callee, source)}{length}{DeclaredAs(callee, source)}");
         }
 
         // A short helper often leaves the rule itself to its own class: "EnsureEditable" asks "LockKey".
@@ -106,7 +115,7 @@ public sealed partial class SlnmapQueries
 
     private async Task<IReadOnlyList<SymbolNode>> CalleesInOrderAsync(SymbolNode member, CancellationToken cancellationToken)
     {
-        RelationshipKind[] kinds = IsFrontendKind(member.Kind) ? [RelationshipKind.Renders, RelationshipKind.UsesHook] : [RelationshipKind.Calls];
+        RelationshipKind[] kinds = IsFrontendKind(member.Kind) ? [RelationshipKind.Renders, RelationshipKind.UsesHook, RelationshipKind.Uses] : [RelationshipKind.Calls];
         var order = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var kind in kinds)
         {
@@ -121,6 +130,12 @@ public sealed partial class SlnmapQueries
             .Where(static c => c.Kind != NodeKind.Constructor)
             .OrderBy(c => order[c.Id]).ThenBy(static c => c.Fqn, StringComparer.Ordinal)];
     }
+
+    /// <summary>" | export const NOTE_MIN = 10": for a value and a one-line type the declaration is the answer.</summary>
+    private static string DeclaredAs(SymbolNode node, LineResolver source) =>
+        node is { Kind: NodeKind.FrontendValue or NodeKind.FrontendType, FilePath: { } file, Span: { } span } && source.TextOf(file, span.Start) is { Length: > 0 } code
+            ? CodeSeparator + code
+            : string.Empty;
 
     /// <summary>The full name of the type that declares a member.</summary>
     private static string OwnerOf(SymbolNode member)
@@ -371,6 +386,11 @@ public sealed partial class SlnmapQueries
         foreach (var set in sets)
         {
             builder.AppendLine($"Read and written through {ShortName(set)}{LocationSuffix(set, source)}: find_usages lists every place.");
+        }
+
+        if (sets.Count > 0)
+        {
+            await AppendChangersAsync(builder, entity, sets, source, isTest, cancellationToken).ConfigureAwait(false);
         }
     }
 

@@ -1,6 +1,8 @@
 import path from 'node:path';
 import ts from 'typescript';
+import { extractDeclarations } from './declarations.js';
 import type { LoadedProgram } from './program.js';
+import { calleeName, isFunctionLike, unwrapInitializer } from './syntax.js';
 import type {
   StructureEdge,
   StructureEdgeKind,
@@ -19,6 +21,9 @@ import type {
  * Nodes: a module per source file, and a component or hook per module-scope declaration that is
  * one. Edges: `imports` / `reExports` (module to module), `renders` (component or module to
  * component), `usesHook` (component, hook or module to hook).
+ *
+ * The other declarations of a module (functions, types, values) and who uses them are a list of
+ * their own, `declarations` / `uses`: a reader that predates them skips both.
  */
 
 const SOURCE_FILE = /\.(?:[cm]?[jt]sx?)$/;
@@ -27,9 +32,6 @@ const ASSET_FILE =
   /\.(?:css|scss|sass|less|styl|svg|png|jpe?g|gif|webp|avif|ico|bmp|woff2?|ttf|eot|otf|mp4|webm|mp3|wav|md|mdx|txt|ya?ml)$/i;
 const HOOK_NAME = /^use[A-Z0-9]/;
 const COMPONENT_NAME = /^[A-Z][A-Za-z0-9]*$/;
-// Call wrappers that return the component they were given: `memo(function Row() {...})`.
-const COMPONENT_WRAPPERS = new Set(['memo', 'forwardRef', 'observer']);
-
 type Scope = 'module' | 'local' | 'other';
 
 interface DeclInfo {
@@ -46,35 +48,6 @@ interface Position {
   column: number;
   spanStart: number;
   spanEnd: number;
-}
-
-function isFunctionLike(node: ts.Node): boolean {
-  return ts.isArrowFunction(node) || ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node);
-}
-
-/** Strips parentheses, `as`/`satisfies`/`!`, and component wrappers (`memo`, `forwardRef`). */
-function unwrapInitializer(expr: ts.Expression | undefined): ts.Expression | undefined {
-  let current = expr;
-  for (let depth = 0; current && depth < 8; depth++) {
-    if (ts.isParenthesizedExpression(current) || ts.isAsExpression(current) || ts.isNonNullExpression(current) || ts.isSatisfiesExpression(current)) {
-      current = current.expression;
-    } else if (ts.isCallExpression(current) && current.arguments.length > 0 && COMPONENT_WRAPPERS.has(calleeName(current.expression) ?? '')) {
-      current = current.arguments[0];
-    } else {
-      break;
-    }
-  }
-  return current;
-}
-
-function calleeName(expr: ts.Expression): string | undefined {
-  if (ts.isIdentifier(expr)) {
-    return expr.text;
-  }
-  if (ts.isPropertyAccessExpression(expr)) {
-    return expr.name.text;
-  }
-  return undefined;
 }
 
 function containsJsx(node: ts.Node): boolean {
@@ -682,6 +655,8 @@ export function extractStructure(loaded: LoadedProgram): StructureSection {
     walkFile(sf);
   }
 
+  const { declarations, uses } = extractDeclarations(loaded, files, (decl) => symbolByDecl.get(decl));
+
   const symbolList = [...symbols.values()].sort((a, b) => (a.fqn < b.fqn ? -1 : a.fqn > b.fqn ? 1 : 0));
   const edgeList = [...edges.values()].sort((a, b) =>
     a.kind !== b.kind ? (a.kind < b.kind ? -1 : 1) : a.from !== b.from ? (a.from < b.from ? -1 : 1) : a.to < b.to ? -1 : a.to > b.to ? 1 : 0,
@@ -696,6 +671,8 @@ export function extractStructure(loaded: LoadedProgram): StructureSection {
     modules: [...moduleSet],
     symbols: symbolList,
     edges: edgeList,
+    declarations,
+    uses,
     unresolved,
     stats: {
       modules: moduleSet.size,
@@ -706,6 +683,12 @@ export function extractStructure(loaded: LoadedProgram): StructureSection {
       byCategory,
       external,
       skippedLocal,
+      declarations: {
+        functions: declarations.filter((d) => d.kind === 'function').length,
+        types: declarations.filter((d) => d.kind === 'type').length,
+        values: declarations.filter((d) => d.kind === 'value').length,
+      },
+      uses: uses.length,
     },
   };
 }

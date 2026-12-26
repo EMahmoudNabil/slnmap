@@ -110,6 +110,9 @@ public sealed partial class SlnmapQueries
             or NodeKind.FrontendComponent or NodeKind.FrontendHook => 0,
         NodeKind.Method or NodeKind.Property or NodeKind.Field or NodeKind.Event or NodeKind.EnumMember or NodeKind.Constructor => 1,
         NodeKind.Namespace or NodeKind.Project or NodeKind.FrontendModule => 2,
+
+        // Last, so that a frontend type named like the C# entity it mirrors does not take its name.
+        NodeKind.FrontendFunction or NodeKind.FrontendType or NodeKind.FrontendValue => 3,
         _ => int.MaxValue,
     };
 
@@ -142,7 +145,12 @@ public sealed partial class SlnmapQueries
             int slash = _text.LastIndexOf('/');
             if (hash >= 0 || slash >= 0)
             {
-                names.Add(_text[(Math.Max(hash, slash) + 1)..]);
+                string last = _text[(Math.Max(hash, slash) + 1)..];
+                names.Add(last);
+                if (hash > slash)
+                {
+                    names.Add(last[(last.LastIndexOf('.') + 1)..]); // "service.ts#orderService.save"
+                }
             }
             else if (_segments.Length > 0)
             {
@@ -162,7 +170,9 @@ public sealed partial class SlnmapQueries
             if (fqn.Contains('/', StringComparison.Ordinal) || fqn.Contains('#', StringComparison.Ordinal))
             {
                 // A frontend symbol: "src/path/File.tsx#Name", or the path of a module.
-                return fqn.EndsWith("/" + _text, StringComparison.Ordinal) || fqn.EndsWith("#" + _text, StringComparison.Ordinal);
+                // A method of a class or an object also answers to its own name: "#orderService.save".
+                return fqn.EndsWith("/" + _text, StringComparison.Ordinal) || fqn.EndsWith("#" + _text, StringComparison.Ordinal)
+                    || (fqn.LastIndexOf('#') is > 0 and var hash && fqn.AsSpan(hash).EndsWith("." + _text, StringComparison.Ordinal));
             }
 
             var (segments, parameters) = Split(fqn);
