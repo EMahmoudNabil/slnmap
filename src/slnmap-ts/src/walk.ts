@@ -1,8 +1,8 @@
 import ts from 'typescript';
 import type { LoadedProgram } from './program.js';
-import { HTTP_VERB_METHODS, isAmbientGlobalFetch, isKnownHttpClient, resolveHttpWrapper } from './detection.js';
+import { HTTP_VERB_METHODS, httpRequestOf, isKnownHttpClient, resolveHttpWrapper } from './detection.js';
 import { namesAPath, UrlForwarding } from './forwarding.js';
-import { foldUrlArgument, tracesThroughDynamicImportOrRequire, unwrap, type UrlFoldResult } from './resolve.js';
+import { foldUrlArgument, noteExtendedClasses, tracesThroughDynamicImportOrRequire, unwrap, type UrlFoldResult } from './resolve.js';
 import type { CallSiteRecord, ResolutionTier, UnresolvedCallSiteRecord, UnresolvedCategory } from './types.js';
 
 interface Position {
@@ -96,15 +96,14 @@ function unresolved(
 }
 
 function classifyUrlArgument(
-  node: ts.CallExpression,
+  urlArg: ts.Expression | undefined,
   verb: string,
   file: string,
   position: Position,
   checker: ts.TypeChecker,
 ): CallSiteRecord {
-  const urlArg = node.arguments[0];
   if (!urlArg) {
-    return unresolved(verb, 'runtime-computed-segment', 'call has no URL argument', file, position);
+    return unresolved(verb, 'runtime-computed-segment', 'no URL is written at the call', file, position);
   }
 
   return recordOf(verb, foldUrlArgument(urlArg, checker), file, position);
@@ -197,8 +196,9 @@ function classifyWrapperForward(
  *   1. A verb-named property-access call (`apiClient.get(...)`) — receiver identity is checked
  *      FIRST (known client / unresolved indirection / unrecognized), independently of whether
  *      the URL argument itself would resolve.
- *   2. The bare global `fetch(...)` — a shadowed local of the same name is proven NOT an HTTP
- *      call (positive evidence) and is silently excluded, never reported unresolved.
+ *   2. The bare global `fetch(...)`, and the axios forms that take a config object — a shadowed local
+ *      named `fetch` is proven NOT an HTTP call (positive evidence) and is silently excluded, never
+ *      reported unresolved.
  */
 function classifyCallExpression(
   node: ts.CallExpression,
@@ -253,17 +253,15 @@ function classifyCallExpression(
       );
     }
 
-    return classifyUrlArgument(node, verb, file, position, checker);
+    return classifyUrlArgument(node.arguments[0], verb, file, position, checker);
   }
 
-  if (ts.isIdentifier(callee) && callee.text === 'fetch') {
-    if (!isAmbientGlobalFetch(callee, checker)) {
-      return null; // shadowed local — proven not an HTTP call, not merely unverified
-    }
-    return classifyUrlArgument(node, forwarding.fetchMethod(node.arguments[1], new Map()) ?? 'GET', file, position, checker);
-  }
-
-  return null;
+  // `fetch`, `client.request(config)`, `client(config)`. Not a request (a shadowed `fetch`, say): proven
+  // not an HTTP call, not merely unverified.
+  const request = httpRequestOf(node, checker);
+  return request
+    ? classifyUrlArgument(request.url, forwarding.fetchMethod(request.options, new Map()) ?? 'GET', file, position, checker)
+    : null;
 }
 
 function compareRecords(a: CallSiteRecord, b: CallSiteRecord): number {
@@ -330,21 +328,17 @@ function forwardedRecords(
   loaded: LoadedProgram,
 ): { records: CallSiteRecord[]; escapes: boolean } | undefined {
   const { checker, relativePath } = loaded;
-  const url = node.arguments[0];
   const unread =
     record.kind === 'FrontendCallSite'
       ? !namesAPath({ ok: true, value: record.template, resolutionTier: record.resolutionTier })
       : record.category === 'runtime-computed-segment' || record.category === 'string-concatenation';
-  const isFetch = ts.isIdentifier(node.expression);
-  if (!url || !unread || (!isFetch && !isKnownHttpClient((node.expression as ts.PropertyAccessExpression).expression, checker))) {
-    return undefined;
-  }
-  const traced = forwarding.trace(url);
+  const request = unread ? httpRequestOf(node, checker) : undefined;
+  const traced = request?.url && forwarding.trace(request.url);
   return traced && {
     escapes: traced.escapes,
     records: traced.sites.map((site) => {
       const sourceFile = site.call.getSourceFile();
-      const verb = isFetch ? forwarding.fetchMethod(node.arguments[1], site.bound) ?? 'GET' : record.verb;
+      const verb = request.verb ?? forwarding.fetchMethod(request.options, site.bound) ?? 'GET';
       return recordOf(verb, site.url, relativePath(sourceFile.fileName).replace(/\\/g, '/'), positionOf(site.call, sourceFile));
     }),
   };
@@ -376,6 +370,7 @@ export function extractCallSites(loaded: LoadedProgram): CallSiteRecord[] {
   const records: CallSiteRecord[] = [];
   const wrapperInternalCalls = collectWrapperInternalCalls(loaded);
   const forwarding = new UrlForwarding(loaded);
+  noteExtendedClasses(checker, program.getSourceFiles().filter((file) => inProject(file.fileName)));
 
   for (const sourceFile of program.getSourceFiles()) {
     if (!inProject(sourceFile.fileName)) {

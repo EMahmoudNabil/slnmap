@@ -1,6 +1,7 @@
 import ts from 'typescript';
+import { mayHold } from './detection.js';
 import type { LoadedProgram } from './program.js';
-import { constInitializer, foldUrlArgument, isReassigned, resolveAlias, resolveConstantExpression, unwrap, type UrlFoldResult } from './resolve.js';
+import { constInitializer, foldUrlArgument, isReassigned, resolveAlias, resolveConstantExpression, symbolOf, unwrap, type UrlFoldResult } from './resolve.js';
 
 /**
  * v0.5.0: a function that takes the URL as a parameter - `downloadFile(url)`, `useBlob(url)`,
@@ -9,8 +10,9 @@ import { constInitializer, foldUrlArgument, isReassigned, resolveAlias, resolveC
  * such a helper looked unused. Each call of the helper is reported as a call site of its own instead.
  */
 
-/** How many helpers may hand the same URL on (`downloadService.fromUrl` -> `executeDownload` -> axios). */
-const MAX_LEVELS = 3;
+/** How many helpers may hand the same URL on: a page's own `run(url)`, a hook, a service and its private
+ * function are four. */
+const MAX_LEVELS = 5;
 
 type FunctionNode = ts.SignatureDeclaration;
 
@@ -100,7 +102,7 @@ export class UrlForwarding {
         ts.forEachChild(node, (child) => visit(child, hops));
         return;
       }
-      const symbol = this.checker.getSymbolAtLocation(node);
+      const symbol = symbolOf(node, this.checker);
       const fn = symbol && functionOfParameter(symbol);
       if (fn) {
         if (!isReassigned(symbol, fn, this.checker)) {
@@ -123,16 +125,37 @@ export class UrlForwarding {
       return { calls: [], escapes: true };
     }
     const uses = this.usesOf(name.text);
+    const declarations = new Set<ts.Node>([fn, ...this.contractsOf(name.parent, name.text)]);
+    let escapes = isDefaultExport(fn);
+    for (const value of uses.values.filter((v) => this.names(v, name))) {
+      const property = ts.isPropertyAssignment(value.parent) || ts.isShorthandPropertyAssignment(value.parent) ? value.parent : undefined;
+      const contracts = property ? this.contractsOf(property, name.text) : [];
+      contracts.forEach((contract) => declarations.add(contract));
+      escapes ||= contracts.length === 0;
+    }
     return {
-      calls: uses.calls.filter((call) => this.checker.getResolvedSignature(call)?.declaration === fn && !isInside(call, fn)),
-      escapes: isDefaultExport(fn) || uses.values.some((value) => this.names(value, name)),
+      calls: uses.calls.filter((call) => declarations.has(calledDeclaration(this.checker, call)!) && !isInside(call, fn)),
+      escapes,
     };
   }
 
+  /**
+   * The interface members a function is called through: the one its object literal is typed by
+   * (`return { download }` in a hook that returns `UseDownload`), or those its class implements.
+   */
+  private contractsOf(member: ts.Node, name: string): ts.Node[] {
+    const types: (ts.Type | undefined)[] =
+      ts.isObjectLiteralExpression(member.parent) ? [this.checker.getContextualType(member.parent)]
+      : ts.isClassLike(member.parent) ?
+        (member.parent.heritageClauses ?? [])
+          .filter((clause) => clause.token === ts.SyntaxKind.ImplementsKeyword)
+          .flatMap((clause) => clause.types.map((type) => this.checker.getTypeAtLocation(type)))
+      : [];
+    return types.flatMap((type) => type?.getProperty(name)?.declarations ?? []).filter((d) => d !== member);
+  }
+
   private names(value: ts.Identifier, name: ts.Node): boolean {
-    const symbol = ts.isShorthandPropertyAssignment(value.parent)
-      ? this.checker.getShorthandAssignmentValueSymbol(value.parent)
-      : this.checker.getSymbolAtLocation(value);
+    const symbol = symbolOf(value, this.checker);
     const declaration = symbol && resolveAlias(symbol, this.checker).valueDeclaration;
     return declaration !== undefined && ts.getNameOfDeclaration(declaration) === name;
   }
@@ -196,23 +219,13 @@ export class UrlForwarding {
         if (!element.dotDotDotToken && property && ts.isPropertyAssignment(property)) {
           set(element.name, property.initializer);
         } else if (!element.dotDotDotToken && property && ts.isShorthandPropertyAssignment(property)) {
-          const value = this.shorthandValue(property, new Map());
-          if (value) {
-            set(element.name, value);
-          }
+          set(element.name, property.name);
         } else if (!element.dotDotDotToken && !property) {
           set(element.name, element.initializer ?? null);
         }
       }
     });
     return bound;
-  }
-
-  /** What `{ url }` holds: the parameter's value in `bound`, or the initializer of the `const`. */
-  private shorthandValue(property: ts.ShorthandPropertyAssignment, bound: Bound): ts.Expression | null | undefined {
-    const symbol = this.checker.getShorthandAssignmentValueSymbol(property);
-    const name = symbol?.valueDeclaration && ts.getNameOfDeclaration(symbol.valueDeclaration);
-    return symbol && bound.has(symbol) ? bound.get(symbol) : name && ts.isIdentifier(name) ? constInitializer(name, this.checker) : undefined;
   }
 
   private substitutions(chain: Bound[]): Map<ts.Symbol, string> {
@@ -229,8 +242,8 @@ export class UrlForwarding {
   }
 
   /**
-   * The verb a `fetch(url, options)` sends: `undefined` when nothing sets a method (a GET), `UNKNOWN`
-   * when something might. `bound` is what the parameters stand for when the options came through one.
+   * The verb a `fetch(url, options)`, or an axios call with a config object, sends: `undefined` when
+   * nothing sets a method (a GET), `UNKNOWN` when something might. `bound` is what the parameters stand for when the options came through one.
    */
   // A spot-check on a production frontend found `fetch()` calls reported as GET whose options said POST.
   fetchMethod(options: ts.Expression | undefined, bound: Bound, hops = 6): string | undefined {
@@ -242,13 +255,13 @@ export class UrlForwarding {
       return 'UNKNOWN';
     }
     if (ts.isIdentifier(e)) {
-      const symbol = this.checker.getSymbolAtLocation(e);
+      const symbol = symbolOf(e, this.checker);
       const passed = symbol && bound.get(symbol);
       if (passed !== undefined) {
         return passed ? this.fetchMethod(passed, bound, hops - 1) : undefined;
       }
       const initializer = constInitializer(e, this.checker);
-      return initializer ? this.fetchMethod(initializer, bound, hops - 1) : this.mayHoldMethod(e) ? 'UNKNOWN' : undefined;
+      return initializer ? this.fetchMethod(initializer, bound, hops - 1) : mayHold(e, 'method', this.checker) ? 'UNKNOWN' : undefined;
     }
     const either = (a: ts.Expression, b: ts.Expression): string | undefined => {
       const method = this.fetchMethod(a, bound, hops - 1);
@@ -261,7 +274,7 @@ export class UrlForwarding {
       return either(e.left, e.right);
     }
     if (!ts.isObjectLiteralExpression(e)) {
-      return this.mayHoldMethod(e) ? 'UNKNOWN' : undefined;
+      return mayHold(e, 'method', this.checker) ? 'UNKNOWN' : undefined;
     }
     for (const property of [...e.properties].reverse()) {
       if (ts.isSpreadAssignment(property)) {
@@ -276,7 +289,7 @@ export class UrlForwarding {
         }
         const value =
           ts.isPropertyAssignment(property) ? property.initializer
-          : ts.isShorthandPropertyAssignment(property) ? this.shorthandValue(property, bound)
+          : ts.isShorthandPropertyAssignment(property) ? property.name
           : undefined;
         const text = value && resolveConstantExpression(value, this.checker, undefined, this.substitutions([bound]));
         return text?.ok ? text.value.toUpperCase() : 'UNKNOWN';
@@ -287,31 +300,32 @@ export class UrlForwarding {
 
   /** The verb of `{ method }` after `const { method = 'GET' } = options`: what `options` says, or the default. */
   private methodTakenFrom(property: ts.ObjectLiteralElementLike, bound: Bound, hops: number): string | undefined {
-    const symbol =
-      ts.isShorthandPropertyAssignment(property) ? this.checker.getShorthandAssignmentValueSymbol(property)
-      : ts.isPropertyAssignment(property) && ts.isIdentifier(property.initializer) ? this.checker.getSymbolAtLocation(property.initializer)
-      : undefined;
+    const name = ts.isShorthandPropertyAssignment(property) ? property.name : ts.isPropertyAssignment(property) ? property.initializer : undefined;
+    const symbol = name && ts.isIdentifier(name) ? symbolOf(name, this.checker) : undefined;
     const element = symbol?.valueDeclaration;
     const source = element && ts.isBindingElement(element) && ts.isObjectBindingPattern(element.parent) ? element.parent.parent : undefined;
     if (!source || !ts.isVariableDeclaration(source) || !source.initializer || (ts.getCombinedNodeFlags(source) & ts.NodeFlags.Const) === 0) {
       return undefined;
     }
-    const { propertyName, name, initializer } = element as ts.BindingElement;
-    const key = propertyName ?? name;
+    const { propertyName, name: local, initializer } = element as ts.BindingElement;
+    const key = propertyName ?? local;
     if (!ts.isIdentifier(key) || key.text !== 'method') {
       return undefined;
     }
     const given = this.fetchMethod(source.initializer, bound, hops - 1);
     return given ?? (initializer && ts.isStringLiteralLike(initializer) ? initializer.text.toUpperCase() : initializer ? 'UNKNOWN' : 'GET');
   }
+}
 
-  /** Whether an expression's type has a `method`, or could: `{ ...authHeaders() }` can't set one. */
-  private mayHoldMethod(expr: ts.Expression): boolean {
-    const type = this.checker.getTypeAtLocation(expr);
-    return (type.isUnion() ? type.types : [type]).some(
-      (member) => (member.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 || member.getProperty('method') !== undefined,
-    );
+/** The declaration a call resolves to; for a member typed `(url: string) => void`, that member. */
+function calledDeclaration(checker: ts.TypeChecker, call: ts.CallExpression): ts.Node | undefined {
+  let node: ts.Node | undefined = checker.getResolvedSignature(call)?.declaration;
+  if (node && ts.isFunctionTypeNode(node)) {
+    do {
+      node = node.parent;
+    } while (ts.isParenthesizedTypeNode(node) || ts.isUnionTypeNode(node));
   }
+  return node;
 }
 
 /** The failure to report at a call whose own argument is a runtime value, in the words of that call. */

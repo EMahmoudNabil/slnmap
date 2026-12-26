@@ -215,11 +215,15 @@ statement, e.g. an Express `app.use(...).get(A).get(B)` shape) is disambiguated 
 collapsed. Ask your agent to find a frontend call site by route the same way it already finds C#
 symbols.
 
-A function that takes the URL as a parameter (`downloadFile(url)`, `backendFetch(path, init)`) is
-followed to its callers: each of them is the call site, with the URL and the verb it passes. A caller
-that passes a runtime value is an `UnresolvedCallSite` where it stands. When nobody in the project
-calls the function, or only with runtime values, the HTTP call inside it stays the one unresolved
-record.
+The recognised clients are an `axios.create(...)` instance, `axios` itself, the global `fetch`, and an
+object whose methods wrap `axios` or `superagent`. The verb is a method (`client.get(url)`) or in the
+options (`client.request({ method, url })`, `client({ url })`, `fetch(url, { method })`).
+
+A function that takes the URL as a parameter (`downloadFile(url)`, `backendFetch(path, init)`, also when
+a hook or a class hands it out) is followed to its callers: each of them is the call site, with the URL
+and the verb it passes. A caller that passes a runtime value is an `UnresolvedCallSite` where it
+stands. When nobody in the project calls the function, or only with runtime values, the HTTP call
+inside it stays the one unresolved record.
 
 Leave files out of the walk with `--exclude <glob>` (repeatable; `*`, `?`, `**`, `{a,b}`; a folder
 name excludes everything under it), or add the common test conventions with `--exclude-tests`

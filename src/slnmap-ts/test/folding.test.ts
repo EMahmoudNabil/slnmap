@@ -261,14 +261,15 @@ test('0.5.0: a helper that only returns the URL is read, constant arguments incl
   );
 });
 
-test('0.5.0: a private method is read, a public one (it can be overridden) is not', () => {
+test('0.5.0: a private method is read, and a public one unless a subclass can override it', () => {
   const service = (modifier: string) =>
     `export class S { ${modifier} url(id: number) { return \`/Orders/\${id}\`; } load(id: number) { return apiClient.get(this.url(id)); } }`;
   assert.equal(only(service('private')), 'GET /Orders/{*}');
-  assert.equal(only(service('')), 'runtime-computed-segment');
+  assert.equal(only(service('')), 'GET /Orders/{*}');
+  assert.equal(only(`${service('')}\nexport class T extends S {}`), 'runtime-computed-segment');
 });
 
-test('0.5.0: a helper with more than a return statement is not read', () => {
+test('0.5.0: a helper that returns different paths is not read', () => {
   assert.equal(
     only('function url(id: number) { if (id > 1) { return "/a"; } return "/b"; }\nexport const f = (id: number) => apiClient.get(url(id));'),
     'runtime-computed-segment',

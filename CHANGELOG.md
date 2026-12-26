@@ -48,11 +48,14 @@ bodies in `get_symbol_source` and the project-cycle fix come from facts written 
 - **Frontend calls made through a helper were in no answer.** A function that takes the URL
   (`downloadFile(url)`, `useBlob(url)`, `backendFetch(path, init)`) was one unresolved call, and the
   places that name the URL were missing, so their endpoints looked unused. slnmap-ts 0.5.0 reports each
-  call of such a helper as a call site, through up to three helpers, with the verb the caller gives a
-  `fetch`. On the solution above, 74 endpoints that listed no frontend caller list one,
-  42 of them through a path that fits three endpoints. A hand-written client over `fetch`
+  call of such a helper as a call site, through up to five helpers and the interface a hook or a class
+  hands them out by, with the verb the caller gives a `fetch`. On the solution above, 99 endpoints that
+  listed no frontend caller list one, 42 of them through a path that fits three endpoints. A hand-written client over `fetch`
   (`api.get(url)` calling `send(url, options)`) is read the same way: on the Next.js app of
   bulletproof-react, 16 of 17 call sites resolve instead of none.
+- **`client.request({ method, url })`, `client({ url })` and `client(url, config)`** were not counted at
+  all, not even as unresolved, and `axios.get(url)` on the plain import was an unknown client. All four
+  are read.
 - **`fetch(url, init)` was always a GET** when `init` was not written at the call. It is `UNKNOWN` when
   the options may hold a method, and never linked by guess.
 - `find_endpoint` and `impact_analysis` list a call whose path has a runtime segment (`/export/{*}`)
@@ -74,7 +77,8 @@ bodies in `get_symbol_source` and the project-cycle fix come from facts written 
   when there are more dependents than the list shows.
 - **slnmap-ts 0.5.0 resolves URLs that are built before the call**: a `const` holding a template, a
   choice between one path with and without a query string, an imported constant, and a helper that only
-  returns the URL (a function, a `const` arrow, or a private or static method), including a choice the
+  returns the URL (a function, a `const` arrow, or a method, unless a class in
+  the project extends its class), including a choice the
   caller's constant decides (`action === 'import' ? base : ...`).
 
 ### Changed
@@ -90,7 +94,6 @@ bodies in `get_symbol_source` and the project-cycle fix come from facts written 
 
 - A member that only uses a static member or a constant declared on a request type is taken for a
   sender: the graph has the same reference edge for both.
-- A public instance method that builds a URL is not followed: it can be overridden.
 - A URL handed to an element (`<video src>`, `<a href>`), to a component's prop, or to a helper wrapped
   by another function (`withGuard(async url => ...)`) is not a call site, and a URL the server sends is
   unresolved. "No frontend caller" is a hint to search, not a proof.

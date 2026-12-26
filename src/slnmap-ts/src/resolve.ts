@@ -175,6 +175,13 @@ export function resolveAlias(symbol: ts.Symbol, checker: ts.TypeChecker): ts.Sym
   return current;
 }
 
+/** The symbol an identifier stands for; in `{ url }`, the variable and not the property it fills. */
+export function symbolOf(node: ts.Node, checker: ts.TypeChecker): ts.Symbol | undefined {
+  return ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node
+    ? checker.getShorthandAssignmentValueSymbol(node.parent)
+    : checker.getSymbolAtLocation(node);
+}
+
 /** A function whose single returned expression can stand for a call to it. */
 export type FunctionWithBody = ts.ArrowFunction | ts.FunctionExpression | ts.MethodDeclaration | ts.FunctionDeclaration;
 
@@ -286,7 +293,7 @@ export function resolveConstantExpression(
   const e = unwrap(expr);
 
   if (substitutions && ts.isIdentifier(e)) {
-    const symbol = checker.getSymbolAtLocation(e);
+    const symbol = symbolOf(e, checker);
     if (symbol && substitutions.has(symbol)) {
       return { ok: true, value: substitutions.get(symbol)! };
     }
@@ -342,7 +349,7 @@ export function resolveConstantExpression(
   }
 
   if (ts.isIdentifier(e) || ts.isPropertyAccessExpression(e)) {
-    const local = checker.getSymbolAtLocation(e);
+    const local = symbolOf(e, checker);
     // An imported name is an alias of the const it was exported as: read that declaration.
     const symbol = local && resolveAlias(local, checker);
     if (!symbol) {
@@ -464,7 +471,7 @@ function isQueryStringShaped(expr: ts.Expression, checker: ts.TypeChecker, depth
 
 /** The initializer of the `const` an identifier names (through an import); a mutable binding has none. */
 export function constInitializer(e: ts.Identifier, checker: ts.TypeChecker): ts.Expression | undefined {
-  const local = checker.getSymbolAtLocation(e);
+  const local = symbolOf(e, checker);
   const symbol = local && resolveAlias(local, checker);
   const decl = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
   if (!decl || !ts.isVariableDeclaration(decl) || !decl.initializer || !ts.isVariableDeclarationList(decl.parent)) {
@@ -473,10 +480,28 @@ export function constInitializer(e: ts.Identifier, checker: ts.TypeChecker): ts.
   return (decl.parent.flags & ts.NodeFlags.Const) !== 0 ? decl.initializer : undefined;
 }
 
+/** The classes that others in the project extend, by program: see `noteExtendedClasses`. */
+const extendedClasses = new WeakMap<ts.TypeChecker, Set<ts.Node>>();
+
+/** Records which classes have a subclass, so that `calledFunction` knows which methods are final. */
+export function noteExtendedClasses(checker: ts.TypeChecker, files: ts.SourceFile[]): void {
+  const extended = new Set<ts.Node>();
+  const visit = (node: ts.Node): void => {
+    if (ts.isClassLike(node)) {
+      const base = node.heritageClauses?.find((clause) => clause.token === ts.SyntaxKind.ExtendsKeyword)?.types[0];
+      const symbol = base && checker.getSymbolAtLocation(base.expression);
+      (symbol ? resolveAlias(symbol, checker).declarations ?? [] : []).forEach((declaration) => extended.add(declaration));
+    }
+    ts.forEachChild(node, visit);
+  };
+  files.filter((file) => /\bclass\b[^{]*\bextends\b/.test(file.text)).forEach(visit);
+  extendedClasses.set(checker, extended);
+}
+
 /**
  * The function a call runs, when the source settles it: a function declaration, a `const` arrow or
- * function expression, an object literal's member, or a private/static method. A public instance
- * method can be overridden, so it is not read.
+ * function expression, an object literal's member, or a method. An instance method that is not private
+ * can be overridden, so it is only read when no class in the project extends its class.
  */
 function calledFunction(callee: ts.Expression, checker: ts.TypeChecker): FunctionWithBody | undefined {
   const e = unwrap(callee);
@@ -500,7 +525,8 @@ function calledFunction(callee: ts.Expression, checker: ts.TypeChecker): Functio
     const fixed =
       ts.isObjectLiteralExpression(decl.parent) ||
       ts.isPrivateIdentifier(decl.name) ||
-      (ts.getCombinedModifierFlags(decl) & (ts.ModifierFlags.Private | ts.ModifierFlags.Static)) !== 0;
+      (ts.getCombinedModifierFlags(decl) & (ts.ModifierFlags.Private | ts.ModifierFlags.Static)) !== 0 ||
+      (ts.isClassLike(decl.parent) && extendedClasses.get(checker)?.has(decl.parent) === false);
     return fixed && decl.body ? decl : undefined;
   }
   const value =

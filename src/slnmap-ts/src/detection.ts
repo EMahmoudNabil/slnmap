@@ -1,5 +1,5 @@
 import ts from 'typescript';
-import { isConstRootedOrNotApplicable, resolveAlias, returnedExpression, unwrap } from './resolve.js';
+import { constInitializer, isConstRootedOrNotApplicable, resolveAlias, returnedExpression, unwrap } from './resolve.js';
 
 /**
  * The verb-shaped method names the detection set recognizes, mapped to the verb they report.
@@ -76,7 +76,8 @@ export function importedModuleSpecifierText(symbol: ts.Symbol): string | undefin
 
 /**
  * Whether `expr` (an HTTP-verb-method-call receiver, e.g. the `apiClient` in `apiClient.get(...)`)
- * resolves — through however many barrel/rename hops — back to an `axios.create(...)` instance.
+ * resolves — through however many barrel/rename hops — back to an `axios.create(...)` instance, or is
+ * the default / namespace import of `axios` itself (v0.5.0: every verb on it sends a request).
  * On-demand, not a pre-built registry: resolves the ORIGINAL declaration behind the alias chain
  * and inspects it directly, so a barrel's default->named rename (investigation §Q3.1) and a
  * direct `export default axios.create(...)` both resolve without separate handling.
@@ -85,6 +86,9 @@ export function isKnownHttpClient(expr: ts.Expression, checker: ts.TypeChecker):
   const symbol = checker.getSymbolAtLocation(expr);
   if (!symbol) {
     return false;
+  }
+  if (isAxiosImport(symbol)) {
+    return true;
   }
   const resolved = resolveAlias(symbol, checker);
   const decl = resolved.valueDeclaration ?? resolved.declarations?.[0];
@@ -98,6 +102,77 @@ export function isKnownHttpClient(expr: ts.Expression, checker: ts.TypeChecker):
     return isAxiosCreateCall(decl.expression, checker);
   }
   return false;
+}
+
+/** `import axios from 'axios'`, `import * as axios`, `import { default as axios }`; not `{ isAxiosError }`. */
+function isAxiosImport(symbol: ts.Symbol): boolean {
+  return (
+    importedModuleSpecifierText(symbol) === 'axios' &&
+    (symbol.declarations ?? []).some((d) => !ts.isImportSpecifier(d) || (d.propertyName ?? d.name).text === 'default')
+  );
+}
+
+/** The parts of a call that sends a request. `options` holds the verb when `verb` is not fixed. */
+export interface HttpRequest {
+  verb?: string;
+  url?: ts.Expression;
+  options?: ts.Expression;
+}
+
+/**
+ * Reads a call as a request: `client.get(url)`, `fetch(url, options)`, and since v0.5.0 the general axios
+ * forms `client.request({ method, url })`, `client({ method, url })` and `client(url, config)`, which were
+ * not counted at all before. `undefined` for any other call.
+ */
+export function httpRequestOf(node: ts.CallExpression, checker: ts.TypeChecker): HttpRequest | undefined {
+  const callee = node.expression;
+  const [first, second] = node.arguments;
+  if (ts.isPropertyAccessExpression(callee)) {
+    const verb = HTTP_VERB_METHODS.get(callee.name.text);
+    if (verb) {
+      return isKnownHttpClient(callee.expression, checker) ? { verb, url: first } : undefined;
+    }
+    return callee.name.text === 'request' && isKnownHttpClient(callee.expression, checker) ? fromConfig(first, checker) : undefined;
+  }
+  if (!ts.isIdentifier(callee)) {
+    return undefined;
+  }
+  if (callee.text === 'fetch') {
+    return isAmbientGlobalFetch(callee, checker) ? { url: first, options: second } : undefined;
+  }
+  if (!isKnownHttpClient(callee, checker)) {
+    return undefined;
+  }
+  const isText = first !== undefined && (checker.getTypeAtLocation(first).flags & ts.TypeFlags.StringLike) !== 0;
+  return isText ? { url: first, options: second } : fromConfig(first, checker);
+}
+
+/** `{ method, url, ...config }`. The `url` is only read when nothing spread after it may replace it. */
+function fromConfig(config: ts.Expression | undefined, checker: ts.TypeChecker): HttpRequest {
+  const e = config && unwrap(config);
+  const object = e && ts.isIdentifier(e) ? constInitializer(e, checker) : e;
+  if (!object || !ts.isObjectLiteralExpression(object)) {
+    return { options: config };
+  }
+  for (const property of [...object.properties].reverse()) {
+    if (ts.isSpreadAssignment(property)) {
+      if (mayHold(property.expression, 'url', checker)) {
+        return { options: object };
+      }
+    } else if (property.name && ts.isIdentifier(property.name) && property.name.text === 'url') {
+      const url = ts.isPropertyAssignment(property) ? property.initializer : ts.isShorthandPropertyAssignment(property) ? property.name : undefined;
+      return { url, options: object };
+    }
+  }
+  return { options: object };
+}
+
+/** Whether an expression's type has a member, or could: `{ ...authHeaders() }` can't set a `method`. */
+export function mayHold(expr: ts.Expression, member: string, checker: ts.TypeChecker): boolean {
+  const type = checker.getTypeAtLocation(expr);
+  return (type.isUnion() ? type.types : [type]).some(
+    (part) => (part.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 || part.getProperty(member) !== undefined,
+  );
 }
 
 /**

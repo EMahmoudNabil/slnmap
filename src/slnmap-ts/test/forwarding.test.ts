@@ -234,3 +234,80 @@ export const logo = () => load('/Logo');`,
     ['a.ts:4 GET ?'],
   );
 });
+
+test('the axios forms with a config object, direct and in an upload helper', () => {
+  assert.deepEqual(
+    sites({
+      'src/a.ts': `import axios from 'axios';
+import api from './client';
+type Config = { timeout?: number };
+export async function upload(method: 'post' | 'put', url: string, data: FormData, config?: Config) {
+  const response = await api.request({ method, url, data, ...config });
+  return response.data;
+}
+export const one = (form: FormData) => upload('put', '/Files/one', form);
+export const two = (id: number, form: FormData) => upload('post', \`/Files/\${id}\`, form);
+export const three = () => api.request({ url: '/three', method: 'delete' });
+export const four = () => api({ url: '/four' });
+export const five = () => api('/five', { method: 'patch' });
+export const again = (request: { url: string; method: string }) => api(request);
+export const plain = () => axios.get('/plain');
+export const raw = () => axios({ method: 'post', url: '/raw' });`,
+    }),
+    [
+      'a.ts:8 PUT /Files/one', 'a.ts:9 POST /Files/{*}', 'a.ts:10 DELETE /three', 'a.ts:11 GET /four', 'a.ts:12 PATCH /five',
+      'a.ts:13 UNKNOWN ?', 'a.ts:14 GET /plain', 'a.ts:15 POST /raw',
+    ],
+  );
+});
+
+test('an object is handed on by its shorthand properties too', () => {
+  assert.deepEqual(
+    sites({
+      'src/a.ts': `import api from './client';
+const send = ({ url }: { url: string }) => { void api.get(url); };
+const pass = (url: string) => { send({ url }); };
+export const logo = () => pass('/Logo');`,
+    }),
+    ['a.ts:4 GET /Logo'],
+  );
+});
+
+test('a helper that a hook or a class hands out through an interface', () => {
+  assert.deepEqual(
+    sites({
+      'src/a.ts': `import api from './client';
+declare function useCallback<T>(fn: T, deps: unknown[]): T;
+export interface Downloads { busy: boolean; download: (url: string) => Promise<void>; }
+export function useDownloads(): Downloads {
+  const download = useCallback(async (url: string) => { await api.get(url); }, []);
+  return { busy: false, download };
+}
+export interface Sender { send(url: string): void; }
+export class HttpSender implements Sender {
+  send(url: string) { void api.post(url); }
+}`,
+      'src/b.ts': `import { useDownloads, type Sender } from './a';
+export function Page(sender: Sender) {
+  const { download } = useDownloads();
+  sender.send('/Orders/export');
+  return () => download('/Orders/file');
+}`,
+    }),
+    ['b.ts:4 POST /Orders/export', 'b.ts:5 GET /Orders/file'],
+  );
+});
+
+test('a public URL builder is read unless a class in the project extends its class', () => {
+  const files = {
+    'src/a.ts': `import api from './client';
+export class Orders { fileUrl(id: number): string { return \`/Orders/\${id}/file\`; } }
+const orders = new Orders();
+export const file = (id: number) => api.get(orders.fileUrl(id));`,
+  };
+  assert.deepEqual(sites(files), ['a.ts:4 GET /Orders/{*}/file']);
+  assert.deepEqual(
+    sites({ ...files, 'src/b.ts': `import { Orders } from './a';\nexport class Archived extends Orders { fileUrl(id: number) { return \`/Archive/\${id}\`; } }` }),
+    ['a.ts:4 GET ?'],
+  );
+});
