@@ -312,7 +312,7 @@ public sealed class AgentAnswerTests : IDisposable
             Build.Edge(graph, owner, member, RelationshipKind.Contains);
         }
 
-        var folder = Add(graph, NodeKind.Field, "App.Limits.Folder", "Folder =\n        \"orders\"");
+        var folder = Add(graph, NodeKind.Field, "App.Limits.Folder", AsCheckedOut("Folder =\n        \"orders\""));
         var count = Add(graph, NodeKind.Field, "App.Limits._count", "_count");
         Build.Edge(graph, handle, folder, RelationshipKind.References);
         Build.Edge(graph, handle, count, RelationshipKind.References);
@@ -342,11 +342,17 @@ public sealed class AgentAnswerTests : IDisposable
         return node;
     }
 
+    /// <summary>
+    /// The sources above have the line endings this file was checked out with: CRLF on Windows, LF elsewhere.
+    /// They are kept, so that both are tested; only what is looked for in them follows.
+    /// </summary>
+    private static string AsCheckedOut(string code) => code.ReplaceLineEndings(Orders.Contains('\r') ? "\r\n" : "\n");
+
     private static string Slice(string from, string to)
     {
         string text = Orders;
         int start = text.IndexOf(from, StringComparison.Ordinal);
-        return text[start..text.IndexOf(to, start, StringComparison.Ordinal)];
+        return text[start..text.IndexOf(AsCheckedOut(to), start, StringComparison.Ordinal)];
     }
 
     private string FileOf(string code) => Orders.Contains(code, StringComparison.Ordinal) ? AppFile : TestFile;

@@ -146,8 +146,12 @@ public sealed class FrontendStructureTests
         }
         """;
 
-    private static string Declared(string kind, string name, string file, string code, string start, string end) =>
-        $$"""{ "kind": "{{kind}}", "name": "{{name}}", "fqn": "{{file}}#{{name}}", "file": "{{file}}", "line": 1, "column": 1, "spanStart": {{code.IndexOf(start, StringComparison.Ordinal)}}, "spanEnd": {{code.IndexOf(end, StringComparison.Ordinal) + end.Length}}, "exported": true }""";
+    /// <summary>The code has the line endings this file was checked out with (CRLF on Windows), so <paramref name="end"/> follows it.</summary>
+    private static string Declared(string kind, string name, string file, string code, string start, string end)
+    {
+        end = end.ReplaceLineEndings(code.Contains('\r') ? "\r\n" : "\n");
+        return $$"""{ "kind": "{{kind}}", "name": "{{name}}", "fqn": "{{file}}#{{name}}", "file": "{{file}}", "line": 1, "column": 1, "spanStart": {{code.IndexOf(start, StringComparison.Ordinal)}}, "spanEnd": {{code.IndexOf(end, StringComparison.Ordinal) + end.Length}}, "exported": true }""";
+    }
 
     /// <summary>A page that calls a service function that sends the request, written to disk so that answers can show its code.</summary>
     private static (string Root, TsArtifact Artifact) OrdersFrontend(string extraDeclaration = "")
