@@ -61,6 +61,21 @@ public sealed class LineMap
         }
     }
 
+    /// <summary>How many lines the recorded text had.</summary>
+    public int RecordedLines => _old.Count;
+
+    /// <summary>The lines that are the same in both texts, in order: the recorded index and where the line is now.</summary>
+    public IEnumerable<(int Recorded, int Start, int End)> KeptLines()
+    {
+        for (int i = 0; i < _old.Count; i++)
+        {
+            if (_newOfOld[i] is >= 0 and var now)
+            {
+                yield return (i, _now[now].Start, EndOf(now));
+            }
+        }
+    }
+
     /// <summary>The offset now of a recorded offset, or null when the line it was on has been changed or removed.</summary>
     public int? Offset(int recorded)
     {

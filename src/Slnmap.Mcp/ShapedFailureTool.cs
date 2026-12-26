@@ -19,6 +19,7 @@ internal sealed class ShapedFailureTool : DelegatingMcpServerTool
     private readonly GitHeadCache? _heads;
     private readonly bool _fullOutput;
     private readonly LiveGraphStore? _live;
+    private readonly BackgroundUpdate? _updates;
 
     /// <param name="store">
     /// The graph store, used to prefix every successful answer with the not-restored warning when
@@ -29,13 +30,15 @@ internal sealed class ShapedFailureTool : DelegatingMcpServerTool
     /// repository's HEAD has moved off the commit the graph was built from. Null skips that note.
     /// </param>
     /// <param name="fullOutput">Leaves names and paths in full instead of shortening them (<see cref="AnswerCompactor"/>).</param>
-    public ShapedFailureTool(McpServerTool innerTool, IGraphStore? store = null, GitHeadCache? heads = null, bool fullOutput = false)
+    /// <param name="updates">Brings the graph up to date when files changed; null leaves that to the user.</param>
+    public ShapedFailureTool(McpServerTool innerTool, IGraphStore? store = null, GitHeadCache? heads = null, bool fullOutput = false, BackgroundUpdate? updates = null)
         : base(innerTool)
     {
         _store = store;
         _live = store as LiveGraphStore;
         _heads = heads;
         _fullOutput = fullOutput;
+        _updates = updates;
     }
 
     public override async ValueTask<CallToolResult> InvokeAsync(
@@ -55,6 +58,13 @@ internal sealed class ShapedFailureTool : DelegatingMcpServerTool
             }
 
             var result = await base.InvokeAsync(request, cancellationToken).ConfigureAwait(false);
+            if (_live is not null && await _live.IsAnotherBuildAsync(cancellationToken).ConfigureAwait(false))
+            {
+                // The graph was updated while it was read: half of the answer can be from before.
+                await RefreshAsync(_live, cancellationToken).ConfigureAwait(false);
+                result = await base.InvokeAsync(request, cancellationToken).ConfigureAwait(false);
+            }
+
             AddChangeNote(result, request.Params?.Arguments);
             await CompactAsync(result, cancellationToken).ConfigureAwait(false);
             return await WithNotesAsync(result, cancellationToken).ConfigureAwait(false);
@@ -76,11 +86,12 @@ internal sealed class ShapedFailureTool : DelegatingMcpServerTool
     }
 
     /// <summary>Failing to look at the files never fails the call: the graph still answers, as it was built.</summary>
-    private static async Task RefreshAsync(LiveGraphStore live, CancellationToken cancellationToken)
+    private async Task RefreshAsync(LiveGraphStore live, CancellationToken cancellationToken)
     {
         try
         {
             await live.RefreshAsync(cancellationToken).ConfigureAwait(false);
+            _updates?.Consider(live.Changes);
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
@@ -95,7 +106,7 @@ internal sealed class ShapedFailureTool : DelegatingMcpServerTool
             && result.IsError != true
             && result.Content is [TextContentBlock first, ..]
             && !ToolFailure.IsFailurePayload(first.Text)
-            && ChangeNote.For(_live.Changes, arguments, first.Text) is { } note)
+            && ChangeNote.For(_live.Changes, arguments, first.Text, _updates) is { } note)
         {
             first.Text = note + Environment.NewLine + Environment.NewLine + first.Text;
         }

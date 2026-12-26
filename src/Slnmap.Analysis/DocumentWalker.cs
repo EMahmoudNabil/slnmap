@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Slnmap.Core.Analysis;
@@ -18,6 +19,9 @@ internal sealed record DocumentResult(
     /// the merged graph (never summed per run), so they survive incremental re-analysis.
     /// </summary>
     public IReadOnlyList<Disclosure> Disclosures { get; init; } = [];
+
+    /// <summary>The other files with a part of a type declared in this one.</summary>
+    public IReadOnlySet<string> OtherParts { get; init; } = new HashSet<string>();
 
     public IReadOnlyList<ExternalCall> ExternalCalls { get; init; } = [];
 
@@ -47,6 +51,9 @@ internal sealed partial class DocumentWalker
     private readonly HashSet<INamedTypeSymbol> _razorPagesNotModeled = new(SymbolEqualityComparer.Default);
     private readonly HashSet<INamedTypeSymbol> _controllerLikeUnrecognized = new(SymbolEqualityComparer.Default);
     private readonly List<Disclosure> _disclosures = [];
+    private readonly HashSet<string> _otherParts = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _partialTypes = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _unresolved = new(StringComparer.Ordinal);
     private readonly List<AttributeUsage> _attributeUsages = [];
     private readonly List<DiRegistration> _diRegistrations = [];
     private readonly List<ExternalBase> _externalBases = [];
@@ -83,6 +90,7 @@ internal sealed partial class DocumentWalker
         {
             MappingPairs = walker._mappingPairs,
             Disclosures = walker._disclosures,
+            OtherParts = walker._otherParts,
             AttributeUsages = walker._attributeUsages,
             DiRegistrations = walker._diRegistrations,
             ExternalCalls = [.. walker._externalCalls.Values],
@@ -92,11 +100,27 @@ internal sealed partial class DocumentWalker
 
     private void Visit(SyntaxNode root)
     {
+        // Top-level statements are a part of the class Program, which another file can add members to.
+        if (root is CompilationUnitSyntax unit && unit.Members.Any(static m => m is GlobalStatementSyntax)
+            && _model.GetDeclaredSymbol(unit, _cancellationToken)?.ContainingType is { DeclaringSyntaxReferences.Length: > 1 } program
+            && GetOrCreateNode(program) is { } programNode)
+        {
+            RecordOtherParts(program, programNode, unit.SyntaxTree);
+        }
+
         foreach (var node in root.DescendantNodes())
         {
             _cancellationToken.ThrowIfCancellationRequested();
             switch (node)
             {
+                case UsingDirectiveSyntax { NamespaceOrType: { } type } directive when directive.Alias is not null || directive.StaticKeyword.RawKind != 0:
+                    // Its uses are written with the alias, or with the names of members.
+                    foreach (var name in type.DescendantNodesAndSelf().OfType<SimpleNameSyntax>())
+                    {
+                        _ = ResolveSymbol(name);
+                    }
+
+                    break;
                 case BaseTypeDeclarationSyntax or DelegateDeclarationSyntax:
                     HandleTypeDeclaration(node);
                     break;
@@ -159,6 +183,22 @@ internal sealed partial class DocumentWalker
         }
     }
 
+    /// <summary>Notes that a type has parts in other files than this one: what one of them says can depend on the others.</summary>
+    private void RecordOtherParts(INamedTypeSymbol type, SymbolNode node, SyntaxTree here)
+    {
+        foreach (var part in type.DeclaringSyntaxReferences)
+        {
+            if (!string.Equals(part.SyntaxTree.FilePath, here.FilePath, StringComparison.Ordinal))
+            {
+                _otherParts.Add(part.SyntaxTree.FilePath);
+                if (_partialTypes.Add(node.Id))
+                {
+                    _disclosures.Add(new Disclosure(DisclosureKinds.PartialType, node.Id, here.FilePath, SpanStart: 0));
+                }
+            }
+        }
+    }
+
     private void HandleTypeDeclaration(SyntaxNode declaration)
     {
         if (_model.GetDeclaredSymbol(declaration, _cancellationToken) is not INamedTypeSymbol symbol)
@@ -173,6 +213,7 @@ internal sealed partial class DocumentWalker
         }
 
         AddContainment(symbol, node);
+        RecordOtherParts(symbol, node, declaration.SyntaxTree);
 
         // Inherits/Implements edges carry the base-list entry that writes them, so find_usages can
         // print the line; a partial part that does not write the base adds the edge without one.
@@ -243,6 +284,15 @@ internal sealed partial class DocumentWalker
             var definition = type.OriginalDefinition;
             if (SymbolFacts.IsInSource(definition))
             {
+                // A base that the compiler refuses (a sealed class, any class for a static one) is in no edge.
+                if (!symbol.Interfaces.Append(symbol.BaseType).Any(b => SymbolEqualityComparer.Default.Equals(b?.OriginalDefinition, definition)))
+                {
+                    foreach (var name in entry.Type.DescendantNodesAndSelf().OfType<SimpleNameSyntax>())
+                    {
+                        RecordUnresolved(name);
+                    }
+                }
+
                 continue;
             }
 
@@ -337,7 +387,8 @@ internal sealed partial class DocumentWalker
 
     private void HandleInvocation(InvocationExpressionSyntax invocation)
     {
-        if (ResolveSymbol(invocation) is not IMethodSymbol method)
+        var invoked = ResolveSymbol(invocation);
+        if (invoked is not IMethodSymbol method)
         {
             return;
         }
@@ -407,6 +458,25 @@ internal sealed partial class DocumentWalker
         if (GetEnclosingMemberNode(invocation) is { } source)
         {
             _edges.Add(new RelationshipEdge(source.Id, target.Id, RelationshipKind.Calls) { Location = At(InvokedName(invocation)) });
+        }
+    }
+
+    /// <summary>
+    /// A name that means nothing (yet): the code was saved before what it uses was written. Kept once for
+    /// each file, so that an update reads the file again when something of that name is declared.
+    /// </summary>
+    private void RecordUnresolved(SyntaxNode written)
+    {
+        string? name = written switch
+        {
+            SimpleNameSyntax simple => simple.Identifier.ValueText,
+            InvocationExpressionSyntax invocation => (InvokedName(invocation) as SimpleNameSyntax)?.Identifier.ValueText,
+            BaseObjectCreationExpressionSyntax creation => _model.GetTypeInfo(creation, _cancellationToken).Type?.Name,
+            _ => null,
+        };
+        if (!string.IsNullOrEmpty(name) && _unresolved.Add(name))
+        {
+            _disclosures.Add(new Disclosure(DisclosureKinds.UnresolvedName, name, written.SyntaxTree.FilePath, SpanStart: 0));
         }
     }
 
@@ -648,8 +718,14 @@ internal sealed partial class DocumentWalker
 
     private void HandleNameReference(SimpleNameSyntax name)
     {
-        if (IsNonExpressionContext(name) || IsInvocationTarget(name) || IsBaseListEntryType(name))
+        if (IsNonExpressionContext(name) || IsInvocationTarget(name))
         {
+            return;
+        }
+
+        if (IsBaseListEntryType(name))
+        {
+            _ = ResolveSymbol(name);
             return;
         }
 
@@ -778,7 +854,34 @@ internal sealed partial class DocumentWalker
     private ISymbol? ResolveSymbol(SyntaxNode node)
     {
         var info = _model.GetSymbolInfo(node, _cancellationToken);
-        return info.Symbol ?? info.CandidateSymbols.FirstOrDefault();
+        if (info.Symbol is null)
+        {
+            // Also when there are candidates: something it may use can be declared later.
+            RecordUnresolved(node);
+        }
+
+        return info.Symbol ?? FirstOf(info.CandidateSymbols);
+    }
+
+    /// <summary>
+    /// The first of several symbols a name can mean. Overloads in the parts of a partial type, extension methods of
+    /// several types and members of a type that is written twice come in the order the files were compiled in; the
+    /// one whose path sorts first is taken instead.
+    /// </summary>
+    private static ISymbol? FirstOf(ImmutableArray<ISymbol> candidates)
+    {
+        if (candidates.Length < 2 || candidates[0] is not { } first || !SymbolFacts.IsInSource(first))
+        {
+            return candidates.FirstOrDefault();
+        }
+
+        return candidates
+            .Where(c => SymbolFacts.IsInSource(c) && ((IsExtension(c) && IsExtension(first)) || SymbolEqualityComparer.Default.Equals(c.ContainingType, first.ContainingType)))
+            .OrderBy(static c => c.Locations[0].SourceTree?.FilePath, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(static c => c.Locations[0].SourceSpan.Start)
+            .First();
+
+        static bool IsExtension(ISymbol symbol) => symbol is IMethodSymbol { IsExtensionMethod: true };
     }
 
     private static bool IsNonExpressionContext(SimpleNameSyntax name)

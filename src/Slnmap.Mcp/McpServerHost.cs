@@ -43,7 +43,9 @@ public static class McpServerHost
     /// answers. By default they are shortened, which is what an agent wants to pay for.
     /// </param>
     /// <param name="allTools">Offers every tool instead of <see cref="CoreTools"/>.</param>
-    public static async Task RunAsync(IGraphStore store, bool fullOutput, bool allTools = true, CancellationToken cancellationToken = default)
+    /// <param name="updatedDatabase">The database to keep up to date while C# files change (<c>slnmap update</c> in the background); null leaves that to the user.</param>
+    public static async Task RunAsync(
+        IGraphStore store, bool fullOutput, bool allTools = true, string? updatedDatabase = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(store);
 
@@ -73,12 +75,14 @@ public static class McpServerHost
         // never per-tool discipline. See reports/mcp-error-shape-report.md. One HEAD cache for the
         // whole server, so the stale-graph check costs at most one git process per few seconds.
         var heads = new GitHeadCache(new GitCommandReader());
+        using var stopping = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var updates = updatedDatabase is null ? null : BackgroundUpdate.For(updatedDatabase, stopping.Token);
         foreach (var descriptor in builder.Services.Where(d => d.ServiceType == typeof(McpServerTool)).ToList())
         {
             builder.Services.Remove(descriptor);
             builder.Services.Add(ServiceDescriptor.Describe(
                 typeof(McpServerTool),
-                provider => new ShapedFailureTool((McpServerTool)CreateInner(provider, descriptor), store, heads, fullOutput),
+                provider => new ShapedFailureTool((McpServerTool)CreateInner(provider, descriptor), store, heads, fullOutput, updates),
                 descriptor.Lifetime));
         }
 
@@ -98,6 +102,11 @@ public static class McpServerHost
         Console.Error.WriteLine("Slnmap MCP server ready on stdio; waiting for a client...");
 
         await builder.Build().RunAsync(cancellationToken).ConfigureAwait(false);
+        if (updates is not null)
+        {
+            await stopping.CancelAsync().ConfigureAwait(false);
+            await updates.Running.ConfigureAwait(false);
+        }
     }
 
     /// <summary>Materializes the tool a service descriptor would have produced, whatever form the SDK registered it in.</summary>

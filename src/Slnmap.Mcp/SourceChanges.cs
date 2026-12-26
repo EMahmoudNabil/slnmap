@@ -75,7 +75,7 @@ public sealed class SourceChangeReader
         try
         {
             var meta = await store.GetMetaAsync(cancellationToken).ConfigureAwait(false);
-            string build = $"{meta.GetValueOrDefault(MetaKeys.LastAnalyzed)}|{meta.GetValueOrDefault(MetaKeys.FrontendLastAnalyzed)}";
+            string build = BuildOf(meta);
             if (_baseline?.Build != build)
             {
                 _baseline = await Baseline.ReadAsync(store, meta, build, cancellationToken).ConfigureAwait(false);
@@ -88,6 +88,12 @@ public sealed class SourceChangeReader
             _gate.Release();
         }
     }
+
+    /// <summary>The graph the last look compared the files with; null before the first.</summary>
+    internal string? Build => _baseline?.Build;
+
+    internal static string BuildOf(IReadOnlyDictionary<string, string> meta) =>
+        $"{meta.GetValueOrDefault(MetaKeys.LastAnalyzed)}|{meta.GetValueOrDefault(MetaKeys.FrontendLastAnalyzed)}";
 
     private static bool IsFrontend(string path) => !path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase);
 

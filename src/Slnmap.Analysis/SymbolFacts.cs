@@ -19,6 +19,10 @@ internal static class SymbolFacts
         parameterOptions: SymbolDisplayParameterOptions.IncludeType,
         miscellaneousOptions: SymbolDisplayMiscellaneousOptions.UseSpecialTypes);
 
+    /// <summary>Generated documents have a path relative to nothing, or one below the build output.</summary>
+    public static bool IsWrittenByGenerator(string path) =>
+        !Path.IsPathRooted(path) || path.Split('/', '\\').Contains("obj", StringComparer.OrdinalIgnoreCase);
+
     public static bool IsInSource(ISymbol symbol) =>
         symbol.Locations.Any(static location => location.IsInSource);
 
@@ -110,12 +114,22 @@ internal static class SymbolFacts
         SourceSpan? span = null;
         if (kind != NodeKind.Namespace)
         {
-            // Namespaces span many files; every other symbol gets its first source declaration.
-            var location = definition.Locations.FirstOrDefault(static l => l.IsInSource);
+            // Namespaces span many files; every other symbol gets its first source declaration. Of a partial
+            // type that is the part whose path sorts first (X.cs before X.Designer.cs), not the one MSBuild
+            // happened to list first: that differs between systems, and when a file is added. A part that a
+            // source generator wrote comes last.
+            var location = definition.Locations.Where(static l => l.IsInSource)
+                .OrderBy(static l => IsWrittenByGenerator(l.SourceTree!.FilePath))
+                .ThenBy(static l => l.SourceTree!.FilePath, StringComparer.OrdinalIgnoreCase).FirstOrDefault();
             if (location is { SourceTree: { } tree })
             {
                 file = tree.FilePath;
-                span = new SourceSpan(location.SourceSpan.Start, DeclarationEndOf(definition, location));
+
+                // What a generator wrote is usually not on disk: there is no text for a place to point into,
+                // and it would move with every edit that the generator reads.
+                span = IsWrittenByGenerator(file) && !File.Exists(file)
+                    ? null
+                    : new SourceSpan(location.SourceSpan.Start, DeclarationEndOf(definition, location));
             }
         }
 

@@ -16,9 +16,21 @@ All notable changes to Slnmap are documented here. Versions follow [SemVer](http
   - `impact_analysis` goes on through the changed lines, by name: the member a new call is in, what depends on it,
     and the lines that name a new member. It lists those lines and says that they are not compiled.
   - Needs one run of `analyze` (and `analyze-ts`) with this version. No schema change.
+- **`slnmap update`** brings the graph up to the edited C# files without a new analysis: it reads the changed files
+  and what depends on them, and writes only the rows that differ. On 4,209 C# files of a large
+  private solution, 12 of them edited, it took 10 seconds and 473 MB; `analyze` took 52 seconds and 1.2 GB.
+  A new method with the name of a library method that many files call takes longer: 28 seconds for one named `Where`.
+  The result is the graph `analyze` would build, row for row; where that cannot be told (a project file or a `global using` changed,
+  a source generator is involved) it changes nothing, says why and exits with code 2.
+- **`slnmap serve --auto-update`** runs it in the background after an edit, when enough memory is free. Off by default.
 
 ### Changed
 
+- **`analyze` leaves out the model that EF Core writes into every migration** (`BuildTargetModel` in `*.Designer.cs`,
+  `BuildModel` in the model snapshot): methods that nothing calls and that name entities only in strings. In a large
+  private solution they are 290 MB of 335 MB of C#. With 40 of its 452 migrations, the same nodes and edges took
+  1.6 GB instead of 2.5 GB, and 72 seconds instead of 84. The library calls inside those methods are no longer in the
+  count of calls in generated files that `find_callers_of_external` gives.
 - The warning that the repository's HEAD moved is given only when the files themselves cannot be compared. A commit
   that changed no source file is not a stale graph.
 - **`explain` of a feature** (`/api/orders/*`) answers "who may do what" for all of its endpoints at once:
@@ -32,6 +44,10 @@ All notable changes to Slnmap are documented here. Versions follow [SemVer](http
 
 ### Fixed
 
+- Where a call fits none of several methods, the graph names the one whose file sorts first, not the one that was
+  compiled first.
+- A partial type is placed in the file whose path sorts first, not in the one MSBuild listed first: that differed
+  between systems. A part written by a source generator comes last.
 - `watch` dropped what `analyze-ts` and `link` had recorded about their runs, and the git commit, on every save.
 
 ## 0.21.0

@@ -170,17 +170,18 @@ error. Stack traces and file paths never appear in a payload.
 
 ```console
 slnmap analyze <solution>        # build or update the code graph (incremental on re-run)
+slnmap update                    # bring the graph up to the edited C# files, in seconds
 slnmap analyze-ts <frontend>     # add TypeScript/React frontend HTTP call sites to the same graph
 slnmap link                      # join frontend call sites to the C# endpoints they hit
 slnmap check                     # CI gate: fail on new orphan frontend calls, project cycles, unrestored projects
 slnmap watch <solution>          # analyze once, then keep a warm workspace and re-analyze on save
-slnmap serve                     # serve the graph to MCP clients over stdio (--full: absolute paths, qualified parameter types)
+slnmap serve                     # serve the graph to MCP clients over stdio (--auto-update: run 'update' by itself; --full: absolute paths, qualified parameter types)
 slnmap status                    # show node/edge counts, when it was last analyzed, and the commit it was built from
 slnmap viz                       # export the graph as a self-contained interactive HTML file
 slnmap doctor                    # check the environment can run Slnmap
 ```
 
-These nine verbs are the whole CLI. Symbol, usage, and impact querying is MCP-only — there is no
+These ten verbs are the whole CLI. Symbol, usage, and impact querying is MCP-only — there is no
 `find`/`usages`/`impact` command; connect an MCP client to `slnmap serve` to query the graph.
 
 `--db <path>` selects the database file (default `slnmap.db`). `analyze` and `watch` also take
@@ -203,12 +204,33 @@ the graph was built from (their time and size, then their content; about 65 ms f
   lists them, and leaves out a name that members of many types have (`Id`) unless the file names the type too.
   With every reference of 6 files taken out of the graph of a large private solution, it found 73% of the 1,748
   lost dependents that way, and 9 that were not true. More than 5,000 changed lines are not followed.
-- What was written since is *in* the graph, bound by the compiler, when `analyze` (or `analyze-ts` and `link`)
-  runs again.
+- What was written since is *in* the graph, bound by the compiler, when `slnmap update` has run, or `analyze`
+  (for the frontend `analyze-ts` and `link`).
 
 For this the graph keeps the length and a 32-bit hash of every line, not the text (about 5% of its size).
 A graph from an older version is answered as before, with the note but without the correction, until the
 next `analyze`.
+
+#### `slnmap update` and `slnmap serve --auto-update`
+
+`slnmap update` reads the changed C# files and the files whose meaning can depend on them, and writes only the
+rows that differ. It opens no MSBuild workspace, runs no source generator and does not load the graph: on 4,209 C# files of a large
+private solution, 12 of them edited, it took 10 seconds and 473 MB; `analyze` took 52 seconds and 1.2 GB. A new method
+with the name of a library method that many files call takes longer, because each of those calls may mean the new one
+now: 28 seconds and 816 MB for one named `Where`.
+`slnmap serve --auto-update` runs it in the background, in a process that ends afterwards, once the edited files
+have been left alone for four seconds and 1.5 GB of memory is free. Answers do not wait for it.
+
+The result is the graph that `analyze` would build from the same files, row for row; the tests check that after each
+of their edits. (What a source generator wrote stays as the last `analyze` found it.) Where that cannot be told, it changes nothing, says why, and exits with code 2:
+
+- a project file, a props file or a package changed;
+- a file with a `global using` changed;
+- a new file in a project that does not take every file in its folder;
+- a declaration changed that a source generator reads (`[GeneratedRegex]`, `[LoggerMessage]` ...);
+- a project was analyzed without its packages, or another version of slnmap built the graph.
+
+Then run `slnmap analyze`. The frontend's calls are linked again when an endpoint came or went.
 
 `analyze` and `analyze-ts` also record the git commit, branch and dirty state of the repository they
 read (nothing is recorded without git, and an analysis never fails because of it). `status` shows

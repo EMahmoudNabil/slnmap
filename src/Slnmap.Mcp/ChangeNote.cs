@@ -22,7 +22,8 @@ internal static class ChangeNote
     /// <param name="changes">What changed.</param>
     /// <param name="arguments">The call's arguments, to find the symbol asked about.</param>
     /// <param name="answer">The answer the note goes with: a line it already shows is not repeated.</param>
-    public static string? For(SourceChanges changes, IEnumerable<KeyValuePair<string, JsonElement>>? arguments, string answer)
+    /// <param name="updates">What brings the graph up to date by itself, or null when somebody has to.</param>
+    public static string? For(SourceChanges changes, IEnumerable<KeyValuePair<string, JsonElement>>? arguments, string answer, BackgroundUpdate? updates = null)
     {
         if (changes.Files.Count == 0)
         {
@@ -55,7 +56,15 @@ internal static class ChangeNote
             : "Line numbers in them can be off, and a call or type written since is not in the graph");
         bool backend = files.Any(static f => f.Path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase));
         bool frontend = files.Any(static f => !f.Path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase));
-        builder.Append(CultureInfo.InvariantCulture, $" until {(backend && frontend ? "'slnmap analyze' and 'slnmap analyze-ts' run" : backend ? "'slnmap analyze' runs" : "'slnmap analyze-ts' runs")} again.");
+        if (backend && !frontend && updates is { Refusal: null })
+        {
+            builder.Append(updates.IsPostponed ? " yet: it is updated when more memory is free, or by 'slnmap update'." : " yet: it is being updated.");
+        }
+        else
+        {
+            builder.Append(CultureInfo.InvariantCulture, $" until {(backend && frontend ? "'slnmap analyze' and 'slnmap analyze-ts' run" : backend ? "'slnmap analyze' runs" : "'slnmap analyze-ts' runs")} again");
+            builder.Append(backend && updates?.Refusal is { } reason ? $" ({reason})." : ".");
+        }
 
         if (NameAskedFor(arguments) is { } name)
         {

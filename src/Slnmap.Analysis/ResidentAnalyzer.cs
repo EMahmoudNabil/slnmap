@@ -136,7 +136,8 @@ public sealed class ResidentAnalyzer : IDisposable
             try
             {
                 await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                return SourceText.From(stream);
+                var text = SourceText.From(stream);
+                return MigrationModel.MayBeIn(path) ? SourceText.From(MigrationModel.Shorten(text.ToString()), text.Encoding) : text;
             }
             catch (FileNotFoundException)
             {

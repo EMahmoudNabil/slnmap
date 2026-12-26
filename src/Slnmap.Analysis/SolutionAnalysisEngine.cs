@@ -62,7 +62,7 @@ internal static class SolutionAnalysisEngine
             warningSink?.Invoke(diagnostic.Message);
         }
 
-        return solution;
+        return MigrationModel.Shorten(solution);
     }
 
     /// <summary>
@@ -108,6 +108,7 @@ internal static class SolutionAnalysisEngine
             previous = null;
         }
 
+        var incomplete = notRestored.Select(static d => d.FilePath).ToHashSet(StringComparer.Ordinal);
         var plan = previous is null
             ? AnalysisPlan.Full(currentHashes.Keys)
             : IncrementalPlanner.Plan(previous, currentHashes);
@@ -157,7 +158,10 @@ internal static class SolutionAnalysisEngine
                     var result = await DocumentWalker.AnalyzeAsync(document, projectNode.Id, options, ct).ConfigureAwait(false);
                     if (result is not null)
                     {
-                        results.Add(result);
+                        // Without its packages nearly every name of a project binds to nothing.
+                        results.Add(incomplete.Contains(project.FilePath!)
+                            ? result with { Disclosures = [.. result.Disclosures.Where(static d => d.Kind != DisclosureKinds.UnresolvedName)] }
+                            : result);
                     }
                 }
                 catch (Exception e) when (e is not OperationCanceledException)
@@ -179,46 +183,7 @@ internal static class SolutionAnalysisEngine
 
         foreach (var result in results)
         {
-            foreach (var pair in result.MappingPairs)
-            {
-                graph.AddMappingPair(pair);
-            }
-
-            foreach (var node in result.Nodes)
-            {
-                AddNode(graph, node, projectOfFile);
-            }
-
-            foreach (var edge in result.Edges)
-            {
-                graph.AddEdge(edge);
-            }
-
-            foreach (var call in result.ExternalCalls)
-            {
-                graph.AddExternalCall(call);
-            }
-
-            foreach (var registration in result.DiRegistrations)
-            {
-                graph.AddDiRegistration(registration);
-            }
-
-            foreach (var usage in result.AttributeUsages)
-            {
-                graph.AddAttributeUsage(usage);
-            }
-
-            foreach (var externalBase in result.ExternalBases)
-            {
-                graph.AddExternalBase(externalBase);
-            }
-
-            foreach (var disclosure in result.Disclosures)
-            {
-                graph.AddDisclosure(disclosure);
-            }
-
+            Merge(graph, result, projectOfFile);
             foreach (var warning in result.Warnings)
             {
                 warningSink?.Invoke(warning);
@@ -237,7 +202,7 @@ internal static class SolutionAnalysisEngine
                 + "attribute usages, external calls and references are incomplete. Run 'dotnet restore' and re-analyze.");
         }
 
-        int razorFilesDetected = CountRazorFiles(projects);
+        int razorFilesDetected = CountRazorFiles(projects.Select(static p => p.FilePath).OfType<string>());
 
         // Order matters: dangling edges must go first, so orphan-namespace detection never
         // miscounts a namespace as "still has children" via an edge to a node that no longer
@@ -261,7 +226,52 @@ internal static class SolutionAnalysisEngine
             RouteConventionsRegistered: CountDisclosures(graph, DisclosureKinds.RouteConvention, distinctDetail: false),
             ProjectsNotRestored: CountDisclosures(graph, DisclosureKinds.ProjectNotRestored, distinctDetail: true),
             ControllersRouteAttributesUnresolved: CountDisclosures(graph, DisclosureKinds.RouteAttributesUnresolved, distinctDetail: true));
-        return new AnalysisSnapshot(graph, files, stats);
+        var built = await ProjectSnapshot.ReadAsync(projects, cancellationToken).ConfigureAwait(false);
+        return new AnalysisSnapshot(graph, files, stats) { Projects = built.Pack() };
+    }
+
+    /// <summary>Adds what was read from one document. The outcome does not depend on the order of the documents.</summary>
+    internal static void Merge(CodeGraph graph, DocumentResult result, Func<string, string?> projectOfFile)
+    {
+        foreach (var pair in result.MappingPairs)
+        {
+            graph.AddMappingPair(pair);
+        }
+
+        foreach (var node in result.Nodes)
+        {
+            AddNode(graph, node, projectOfFile);
+        }
+
+        foreach (var edge in result.Edges)
+        {
+            graph.AddEdge(edge);
+        }
+
+        foreach (var call in result.ExternalCalls)
+        {
+            graph.AddExternalCall(call);
+        }
+
+        foreach (var registration in result.DiRegistrations)
+        {
+            graph.AddDiRegistration(registration);
+        }
+
+        foreach (var usage in result.AttributeUsages)
+        {
+            graph.AddAttributeUsage(usage);
+        }
+
+        foreach (var externalBase in result.ExternalBases)
+        {
+            graph.AddExternalBase(externalBase);
+        }
+
+        foreach (var disclosure in result.Disclosures)
+        {
+            graph.AddDisclosure(disclosure);
+        }
     }
 
     /// <summary>
@@ -270,14 +280,13 @@ internal static class SolutionAnalysisEngine
     /// of them. Which one is settled by path, not by which document finished first, so two runs over
     /// the same code store the same graph; the disclosure tells the project-level tools to leave it out.
     /// </summary>
-    private static void AddNode(CodeGraph graph, SymbolNode node, Func<string, string?> projectOfFile)
+    internal static void AddNode(CodeGraph graph, SymbolNode node, Func<string, string?> projectOfFile)
     {
         if (graph.AddNode(node)
             || node.FilePath is not { } file
             || !graph.TryGetNode(node.Id, out var existing)
             || existing.FilePath is not { } existingFile
-            || string.Equals(file, existingFile, StringComparison.Ordinal)
-            || string.Equals(projectOfFile(file), projectOfFile(existingFile), StringComparison.Ordinal))
+            || string.Equals(file, existingFile, StringComparison.Ordinal))
         {
             return;
         }
@@ -288,13 +297,19 @@ internal static class SolutionAnalysisEngine
             graph.ReplaceNode(node);
         }
 
+        // One project with the same route registered in two files: one node, nothing to tell the project-level tools.
+        if (string.Equals(projectOfFile(file), projectOfFile(existingFile), StringComparison.Ordinal))
+        {
+            return;
+        }
+
         // Owned by the losing file: it is that second declaration which makes the node shared.
         graph.AddDisclosure(new Disclosure(
             DisclosureKinds.DeclaredInSeveralProjects, node.Id, earlier ? existingFile : file, SpanStart: 0));
     }
 
     /// <summary>The project whose directory a file is in (the deepest one), memoized.</summary>
-    private static Func<string, string?> ProjectOfFile(IEnumerable<SymbolNode> projectNodes)
+    internal static Func<string, string?> ProjectOfFile(IEnumerable<SymbolNode> projectNodes)
     {
         var directories = projectNodes
             .Where(static p => p.FilePath is not null)
@@ -355,13 +370,13 @@ internal static class SolutionAnalysisEngine
     /// file, the other losing roughly half), so `project.Documents` cannot be trusted to reveal
     /// their existence. Excludes `bin`/`obj` (build output, not source).
     /// </summary>
-    private static int CountRazorFiles(IReadOnlyList<Project> projects)
+    internal static int CountRazorFiles(IEnumerable<string> projects)
     {
         int count = 0;
         var seenDirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var project in projects)
+        foreach (string path in projects)
         {
-            if (project.FilePath is not { } path || Path.GetDirectoryName(path) is not { } directory)
+            if (Path.GetDirectoryName(path) is not { } directory)
             {
                 continue;
             }

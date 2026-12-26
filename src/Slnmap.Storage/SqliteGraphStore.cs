@@ -1059,6 +1059,18 @@ public sealed partial class SqliteGraphStore : IGraphStore
         await using (var command = connection.CreateCommand())
         {
             command.Transaction = transaction;
+            command.CommandText = "SELECT fqn, id FROM external_targets;";
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                targetIds.Add(reader.GetString(0), reader.GetInt64(1));
+            }
+        }
+
+        long lastTarget = targetIds.Count == 0 ? 0 : targetIds.Values.Max();
+        await using (var command = connection.CreateCommand())
+        {
+            command.Transaction = transaction;
             command.CommandText = "INSERT INTO external_targets (id, fqn, namespace, assembly) VALUES ($id, $fqn, $namespace, $assembly);";
             var id = command.Parameters.Add("$id", SqliteType.Integer);
             var fqn = command.Parameters.Add("$fqn", SqliteType.Text);
@@ -1077,7 +1089,7 @@ public sealed partial class SqliteGraphStore : IGraphStore
                     continue;
                 }
 
-                long next = targetIds.Count + 1;
+                long next = ++lastTarget;
                 targetIds.Add(targetFqn, next);
                 id.Value = next;
                 fqn.Value = targetFqn;

@@ -130,8 +130,9 @@ analyzeCommand.SetAction(async (parseResult, cancellationToken) =>
         status.Finish();
     }
 
-    var meta = await BuildMetaAsync(existingMeta, readAt, solution, snapshot, currentVersion, routePrefix, cancellationToken).ConfigureAwait(false);
+    var meta = await BuildMetaAsync(existingMeta, readAt, solution, snapshot.Stats, currentVersion, routePrefix, cancellationToken).ConfigureAwait(false);
     await store.SaveAsync(snapshot.Graph, snapshot.Files, meta, cancellationToken).ConfigureAwait(false);
+    await store.SaveProjectsAsync(snapshot.Projects!, cancellationToken).ConfigureAwait(false);
     stopwatch.Stop();
 
     // Summarize warnings to stderr, before the results block. Under --verbose, first print the
@@ -603,31 +604,7 @@ linkCommand.SetAction(async (parseResult, cancellationToken) =>
         return 1;
     }
 
-    var linkInput = new CodeGraph();
-    foreach (var node in endpoints.Concat(callSites))
-    {
-        linkInput.AddNode(node);
-    }
-
-    // v0.14.0 (B4): token tolerance is on only when a RouteTokenTransformerConvention is registered.
-    var tokenTolerance = CrossStackLinker.BuildTokenTolerance(
-        await store.GetDisclosuresAsync(DisclosureKinds.RouteConvention, cancellationToken).ConfigureAwait(false),
-        await store.GetDisclosuresAsync(DisclosureKinds.TokenSegments, cancellationToken).ConfigureAwait(false));
-    var results = CrossStackLinker.Link(linkInput, basePath, tokenTolerance);
-
-    // Full recompute (investigation §Q3/§Q6): every existing CallsEndpoint edge — however it got
-    // there — is replaced by the set computed from the current node sets. Cheap at real scale (a
-    // few hundred thousand in-memory string comparisons), so there is no reason to attempt
-    // incremental edge maintenance and inherit its staleness bug surface. The store applies it in
-    // place in one transaction; the rest of the graph is neither read nor rewritten. Both of
-    // link's meta keys have a value on every run, so it never removes one.
-    var meta = new Dictionary<string, string>(StringComparer.Ordinal)
-    {
-        [MetaKeys.LinkerLastRun] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
-        [MetaKeys.LinkerBasePathPrefix] = basePath,
-    };
-    await store.ReplaceEdgesAsync(RelationshipKind.CallsEndpoint, CrossStackLinker.ToEdges(results), meta, cancellationToken: cancellationToken)
-        .ConfigureAwait(false);
+    var results = await RelinkAsync(store, endpoints, callSites, basePath, cancellationToken).ConfigureAwait(false);
     stopwatch.Stop();
 
     var byOutcome = results.ToLookup(r => r.Outcome);
@@ -716,6 +693,104 @@ linkCommand.SetAction(async (parseResult, cancellationToken) =>
     return 0;
 });
 
+var updateCommand = new Command("update", "Bring the graph up to the C# files as they are now, in seconds: reads the changed files and what depends on them. Exit code 2: only 'slnmap analyze' can.")
+{
+    dbOption,
+};
+updateCommand.SetAction(async (parseResult, cancellationToken) =>
+{
+    await using var store = new SqliteGraphStore(parseResult.GetRequiredValue(dbOption));
+    if (!File.Exists(store.DatabasePath))
+    {
+        Console.Error.WriteLine(Palette.Err.Error($"No graph at {store.DatabasePath}."));
+        Console.Error.WriteLine(Palette.Err.Label("Run 'slnmap analyze <solution>' first."));
+        return 1;
+    }
+
+    int NeedsAnalysis(string reason, string? solution)
+    {
+        Console.Error.WriteLine(Palette.Err.Warn($"Not updated: {reason}."));
+        Console.Error.WriteLine(Palette.Err.Label($"Run 'slnmap analyze {solution ?? "<solution>"}'."));
+        return 2;
+    }
+
+    // Every server of an agent's session can start one for the same edit; one is enough.
+    using var turn = OnlyOneAtATime(store.DatabasePath + ".updating");
+    if (turn is null)
+    {
+        Console.WriteLine(Palette.Out.Label("Another update of this graph is running."));
+        return 0;
+    }
+
+    var stopwatch = Stopwatch.StartNew();
+    await store.InitializeAsync(cancellationToken).ConfigureAwait(false);
+    for (int attempt = 0; ; attempt++)
+    {
+        var existing = await store.GetMetaAsync(cancellationToken).ConfigureAwait(false);
+        string? solution = existing.GetValueOrDefault(MetaKeys.SolutionPath);
+        if (OlderSchemaMessage(existing, "update") is not null || existing.GetValueOrDefault(MetaKeys.ToolVersion) != CurrentVersion() || solution is null)
+        {
+            return NeedsAnalysis("another version of slnmap built the graph", solution);
+        }
+
+        string? routePrefix = existing.GetValueOrDefault(MetaKeys.RoutePrefix);
+        var readAt = DateTimeOffset.UtcNow;
+        var update = await Slnmap.Analysis.GraphUpdater.ComputeAsync(store, new AnalysisOptions(routePrefix), cancellationToken).ConfigureAwait(false);
+        if (update.NeedsAnalysis is { } reason)
+        {
+            return NeedsAnalysis(reason, solution);
+        }
+
+        if (update.Patch is null && !update.TryAgain)
+        {
+            Console.WriteLine(Palette.Out.Label("No C# file changed since the graph was built."));
+            return 0;
+        }
+
+        if (!update.TryAgain)
+        {
+            var meta = (Dictionary<string, string>)await BuildMetaAsync(existing, readAt, solution, update.Stats!, CurrentVersion(), routePrefix, cancellationToken).ConfigureAwait(false);
+
+            // The frontend's calls are linked to the endpoints as they were; without a change there, they still are.
+            bool linked = existing.TryGetValue(MetaKeys.LinkerLastRun, out string? linkedAt)
+                && string.CompareOrdinal(linkedAt, existing.GetValueOrDefault(MetaKeys.LastAnalyzed)) >= 0;
+            if (linked && !update.EndpointsChanged)
+            {
+                meta[MetaKeys.LinkerLastRun] = meta[MetaKeys.LastAnalyzed];
+            }
+
+            if (await store.ApplyAsync(update.Patch! with { Meta = meta }, cancellationToken).ConfigureAwait(false))
+            {
+                if (linked && update.EndpointsChanged)
+                {
+                    await RelinkAsync(
+                        store,
+                        await store.GetNodesByKindAsync(NodeKind.Endpoint, cancellationToken).ConfigureAwait(false),
+                        await store.GetNodesByKindAsync(NodeKind.FrontendCallSite, cancellationToken).ConfigureAwait(false),
+                        existing.GetValueOrDefault(MetaKeys.LinkerBasePathPrefix) ?? CrossStackLinker.DefaultBasePathPrefix, cancellationToken).ConfigureAwait(false);
+                }
+
+                var pal = Palette.Out;
+                string N(int number) => number.ToString(CultureInfo.InvariantCulture);
+                Console.WriteLine(pal.Label("Files:     ") + pal.Number(N(update.FilesChanged)) + pal.Label(" changed, ") + pal.Number(N(update.FilesRead)) + pal.Label(" read"));
+                Console.WriteLine(pal.Label("Graph:     ")
+                    + pal.Number(N(update.Patch.Nodes.Count)) + pal.Label(" nodes and ") + pal.Number(N(update.Patch.Edges.Count)) + pal.Label(" edges written, ")
+                    + pal.Number(N(update.Patch.RemovedNodes.Count)) + pal.Label(" and ") + pal.Number(N(update.Patch.RemovedEdges.Count)) + pal.Label(" removed")
+                    + (linked && update.EndpointsChanged ? pal.Label("; the frontend's calls were linked again") : string.Empty));
+                var memory = ProcessMemory();
+                Console.WriteLine(pal.Label("Elapsed:   ") + pal.Success($"{stopwatch.Elapsed.TotalSeconds.ToString("F1", CultureInfo.InvariantCulture)}s")
+                    + (CliFormat.PeakMemory(memory.Peak, memory.Current) is { } peak ? pal.Label(" (" + peak + ")") : string.Empty));
+                return 0;
+            }
+        }
+
+        if (attempt == 2)
+        {
+            return NeedsAnalysis("the files or the graph changed three times while they were read", solution);
+        }
+    }
+});
+
 var watchCommand = new Command("watch", "Analyze once, then keep a warm workspace and re-analyze on every file save (near-instant on content changes).")
 {
     solutionArgument,
@@ -767,8 +842,9 @@ watchCommand.SetAction(async (parseResult, cancellationToken) =>
         status.Finish();
     }
 
-    meta = await BuildMetaAsync(meta, readAt, solution, snapshot, currentVersion, routePrefix, cancellationToken).ConfigureAwait(false);
+    meta = await BuildMetaAsync(meta, readAt, solution, snapshot.Stats, currentVersion, routePrefix, cancellationToken).ConfigureAwait(false);
     await store.SaveAsync(snapshot.Graph, snapshot.Files, meta, cancellationToken).ConfigureAwait(false);
+    await store.SaveProjectsAsync(snapshot.Projects!, cancellationToken).ConfigureAwait(false);
     stopwatch.Stop();
     if (warnings.HasWarnings)
     {
@@ -882,8 +958,9 @@ watchCommand.SetAction(async (parseResult, cancellationToken) =>
                 // Read again: analyze-ts or link can have written its own rows since the last save.
                 meta = await BuildMetaAsync(
                     await store.GetMetaAsync(cancellationToken).ConfigureAwait(false),
-                    readAt, solution, updated, currentVersion, routePrefix, cancellationToken).ConfigureAwait(false);
+                    readAt, solution, updated.Stats, currentVersion, routePrefix, cancellationToken).ConfigureAwait(false);
                 await store.SaveAsync(updated.Graph, updated.Files, meta, cancellationToken).ConfigureAwait(false);
+                await store.SaveProjectsAsync(updated.Projects!, cancellationToken).ConfigureAwait(false);
                 saveWatch.Stop();
                 current = updated;
                 Console.WriteLine(pal.Label($"[{DateTime.Now:HH:mm:ss}] re-analyzed {batch.Count} file(s) in {sw.Elapsed.TotalSeconds.ToString("F2", CultureInfo.InvariantCulture)}s — graph ") + pal.Number(updated.Graph.NodeCount.ToString(CultureInfo.InvariantCulture)) + pal.Label(" nodes / ") + pal.Number(updated.Graph.EdgeCount.ToString(CultureInfo.InvariantCulture)) + pal.Label($" edges, saved in {saveWatch.Elapsed.TotalSeconds.ToString("F2", CultureInfo.InvariantCulture)}s"));
@@ -921,11 +998,17 @@ var toolsOption = new Option<string>("--tools")
 };
 toolsOption.AcceptOnlyFromAmong("core", "all");
 
+var autoUpdateOption = new Option<bool>("--auto-update")
+{
+    Description = "Run 'slnmap update' in the background when C# files changed, so that the graph follows the code by itself.",
+};
+
 var serveCommand = new Command("serve", "Serve the code graph to MCP clients over stdio.")
 {
     dbOption,
     fullOutputOption,
     toolsOption,
+    autoUpdateOption,
 };
 serveCommand.SetAction(async (parseResult, cancellationToken) =>
 {
@@ -962,7 +1045,8 @@ serveCommand.SetAction(async (parseResult, cancellationToken) =>
     }
 
     await McpServerHost.RunAsync(
-        store, parseResult.GetValue(fullOutputOption), parseResult.GetValue(toolsOption) != "core", cancellationToken).ConfigureAwait(false);
+        store, parseResult.GetValue(fullOutputOption), parseResult.GetValue(toolsOption) != "core",
+        parseResult.GetValue(autoUpdateOption) ? store.DatabasePath : null, cancellationToken).ConfigureAwait(false);
     return 0;
 });
 
@@ -1415,6 +1499,7 @@ checkCommand.SetAction(async (parseResult, cancellationToken) =>
 var rootCommand = new RootCommand("Slnmap — maps a .NET solution into a queryable code graph.")
 {
     analyzeCommand,
+    updateCommand,
     analyzeTsCommand,
     linkCommand,
     checkCommand,
@@ -1486,6 +1571,51 @@ static async Task<AnalysisSnapshot?> LoadPreviousAsync(
     return new AnalysisSnapshot(graph, files, new AnalysisStats(0, 0, 0));
 }
 
+/// <summary>Holds the file until disposed (the system lets go of it when the process dies); null when another process has it.</summary>
+static FileStream? OnlyOneAtATime(string path)
+{
+    try
+    {
+        return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
+    }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+    {
+        return null;
+    }
+}
+
+/// <summary>
+/// Full recompute (investigation §Q3/§Q6): every existing CallsEndpoint edge — however it got
+/// there — is replaced by the set computed from the current node sets. Cheap at real scale (a
+/// few hundred thousand in-memory string comparisons), so there is no reason to attempt
+/// incremental edge maintenance and inherit its staleness bug surface. The store applies it in
+/// place in one transaction; the rest of the graph is neither read nor rewritten. Both of
+/// link's meta keys have a value on every run, so it never removes one.
+/// </summary>
+static async Task<IReadOnlyList<CallSiteLinkResult>> RelinkAsync(
+    SqliteGraphStore store, IReadOnlyList<SymbolNode> endpoints, IReadOnlyList<SymbolNode> callSites, string basePath, CancellationToken cancellationToken)
+{
+    var linkInput = new CodeGraph();
+    foreach (var node in endpoints.Concat(callSites))
+    {
+        linkInput.AddNode(node);
+    }
+
+    // v0.14.0 (B4): token tolerance is on only when a RouteTokenTransformerConvention is registered.
+    var tokenTolerance = CrossStackLinker.BuildTokenTolerance(
+        await store.GetDisclosuresAsync(DisclosureKinds.RouteConvention, cancellationToken).ConfigureAwait(false),
+        await store.GetDisclosuresAsync(DisclosureKinds.TokenSegments, cancellationToken).ConfigureAwait(false));
+    var results = CrossStackLinker.Link(linkInput, basePath, tokenTolerance);
+    var meta = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        [MetaKeys.LinkerLastRun] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
+        [MetaKeys.LinkerBasePathPrefix] = basePath,
+    };
+    await store.ReplaceEdgesAsync(RelationshipKind.CallsEndpoint, CrossStackLinker.ToEdges(results), meta, cancellationToken: cancellationToken)
+        .ConfigureAwait(false);
+    return results;
+}
+
 /// <summary>
 /// The meta rows every graph save writes — one builder shared by analyze and watch. The rows of
 /// <paramref name="existing"/> this producer does not own (the frontend's, the linker's) are carried over.
@@ -1494,7 +1624,7 @@ static async Task<IReadOnlyDictionary<string, string>> BuildMetaAsync(
     IReadOnlyDictionary<string, string> existing,
     DateTimeOffset readAt,
     string solution,
-    AnalysisSnapshot snapshot,
+    AnalysisStats stats,
     string currentVersion,
     string? routePrefix,
     CancellationToken cancellationToken)
@@ -1505,14 +1635,14 @@ static async Task<IReadOnlyDictionary<string, string>> BuildMetaAsync(
         [MetaKeys.SourcesReadAt] = readAt.ToString("O", CultureInfo.InvariantCulture),
         [MetaKeys.LastAnalyzed] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
         [MetaKeys.ToolVersion] = currentVersion,
-        [MetaKeys.UnresolvedEndpoints] = snapshot.Stats.UnresolvedEndpoints.ToString(CultureInfo.InvariantCulture),
-        [MetaKeys.ConventionalControllers] = snapshot.Stats.ConventionalControllers.ToString(CultureInfo.InvariantCulture),
-        [MetaKeys.RazorPagesNotModeled] = snapshot.Stats.RazorPagesNotModeled.ToString(CultureInfo.InvariantCulture),
-        [MetaKeys.RazorFilesDetected] = snapshot.Stats.RazorFilesDetected.ToString(CultureInfo.InvariantCulture),
-        [MetaKeys.ControllerLikeClassesUnrecognized] = snapshot.Stats.ControllerLikeClassesUnrecognized.ToString(CultureInfo.InvariantCulture),
-        [MetaKeys.RouteConventionsRegistered] = snapshot.Stats.RouteConventionsRegistered.ToString(CultureInfo.InvariantCulture),
-        [MetaKeys.ProjectsNotRestored] = snapshot.Stats.ProjectsNotRestored.ToString(CultureInfo.InvariantCulture),
-        [MetaKeys.ControllersRouteAttributesUnresolved] = snapshot.Stats.ControllersRouteAttributesUnresolved.ToString(CultureInfo.InvariantCulture),
+        [MetaKeys.UnresolvedEndpoints] = stats.UnresolvedEndpoints.ToString(CultureInfo.InvariantCulture),
+        [MetaKeys.ConventionalControllers] = stats.ConventionalControllers.ToString(CultureInfo.InvariantCulture),
+        [MetaKeys.RazorPagesNotModeled] = stats.RazorPagesNotModeled.ToString(CultureInfo.InvariantCulture),
+        [MetaKeys.RazorFilesDetected] = stats.RazorFilesDetected.ToString(CultureInfo.InvariantCulture),
+        [MetaKeys.ControllerLikeClassesUnrecognized] = stats.ControllerLikeClassesUnrecognized.ToString(CultureInfo.InvariantCulture),
+        [MetaKeys.RouteConventionsRegistered] = stats.RouteConventionsRegistered.ToString(CultureInfo.InvariantCulture),
+        [MetaKeys.ProjectsNotRestored] = stats.ProjectsNotRestored.ToString(CultureInfo.InvariantCulture),
+        [MetaKeys.ControllersRouteAttributesUnresolved] = stats.ControllersRouteAttributesUnresolved.ToString(CultureInfo.InvariantCulture),
     };
     SetRoutePrefixMeta(meta, routePrefix);
 
