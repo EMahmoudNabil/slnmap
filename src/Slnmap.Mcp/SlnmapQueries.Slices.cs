@@ -12,6 +12,10 @@ public sealed partial class SlnmapQueries
     /// <summary>A helper longer than this is a subject of its own: it is named with its length, not shown.</summary>
     private const int HelperLinesMax = 30;
     private const int HelperLinesTotal = 150;
+
+    /// <summary>What a method too long to show refuses and checks: the first of it, for each one and for all.</summary>
+    private const int LongMethodChecks = 8;
+    private const int LongMethodChecksTotal = 40;
     private const int FeatureEndpointCap = 60;
     private const int FeatureCheckedEndpoints = 25;
     private const int FeatureReadChecks = 6;
@@ -26,16 +30,15 @@ public sealed partial class SlnmapQueries
     /// The methods of this solution a member calls, in the order it calls them. A short one comes with its
     /// code, of an interface member the only implementation: a guard or a loader called "EnsureStatus" says
     /// that there is a rule, not which one, and opening its file is what a reader does next. The others are
-    /// named with where they are and how long.
+    /// named with where they are and how long, a long one with what it refuses.
     /// </summary>
-    /// <returns>The helpers whose code was shown.</returns>
-    private async Task<IReadOnlyList<SymbolNode>> AppendCalleesAsync(
+    private async Task<Callees> AppendCalleesAsync(
         StringBuilder builder, SymbolNode member, LineResolver source, HashSet<string> shown, CancellationToken cancellationToken)
     {
         var callees = await CalleesInOrderAsync(member, cancellationToken).ConfigureAwait(false);
         if (callees.Count == 0)
         {
-            return [];
+            return new Callees([], []);
         }
 
         // What a frontend function is for is the request it sends, so that comes first and with its endpoint.
@@ -51,13 +54,34 @@ public sealed partial class SlnmapQueries
             builder, "Calls", frontend ? "Renders and uses" : "Also calls", [.. callees.Where(static c => c.Kind != NodeKind.FrontendCallSite)], source, shown, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<IReadOnlyList<SymbolNode>> AppendCodeOfAsync(
+    /// <param name="Shown">The methods whose code is in the answer.</param>
+    /// <param name="Long">The methods too long for that, of which it has the checks.</param>
+    private sealed record Callees(IReadOnlyList<SymbolNode> Shown, IReadOnlyList<SymbolNode> Long)
+    {
+        public IEnumerable<SymbolNode> All => Shown.Concat(Long);
+    }
+
+    private async Task<Callees> AppendCodeOfAsync(
         StringBuilder builder, string title, string others, IReadOnlyList<SymbolNode> callees, LineResolver source, HashSet<string> shown, CancellationToken cancellationToken)
     {
         var helpers = new List<SymbolNode>();
         var code = new StringBuilder();
         var rows = new List<string>();
+        var longer = new List<SymbolNode>();
         int left = HelperLinesTotal;
+        int checksLeft = LongMethodChecksTotal;
+
+        // "SaveAsync (80 lines)" says that there is more to know and not what: the lines that decide are most of it.
+        string ChecksOf(SymbolNode method, IReadOnlyList<(int Number, string Text)> body)
+        {
+            var checks = MemberChecks.Of(body);
+            int count = Math.Min(Math.Min(checks.Count, LongMethodChecks), checksLeft);
+            longer.Add(method);
+            checksLeft -= count;
+            string more = count > 0 && checks.Count > count ? $"{Environment.NewLine}    ...and {checks.Count - count} more checks from line {checks[count].Line.ToString(CultureInfo.InvariantCulture)} on." : string.Empty;
+            return string.Concat(checks.Take(count).Select(static c => $"{Environment.NewLine}    {c.Line.ToString(CultureInfo.InvariantCulture)}{CodeSeparator}{c.Text}")) + more;
+        }
+
         foreach (var callee in callees)
         {
             var implementations = callee.Kind == NodeKind.Method ? await ProductionImplementationsOfAsync(callee, cancellationToken).ConfigureAwait(false) : [];
@@ -76,9 +100,10 @@ public sealed partial class SlnmapQueries
             }
 
             string length = lines > HelperLinesMax ? $" ({lines.ToString(CultureInfo.InvariantCulture)} lines)" : string.Empty;
-            rows.Add(implementations.Count == 1
+            string checks = length.Length > 0 && callee.Kind == NodeKind.Method && rows.Count < ExplainListCap && shown.Add(runs.Id) ? ChecksOf(runs, body) : string.Empty;
+            rows.Add((implementations.Count == 1
                 ? $"  {ShortName(callee)}, implemented{LocationSuffix(runs, source)}{length}"
-                : $"  {ShortName(callee)}{LocationSuffix(callee, source)}{length}{DeclaredAs(callee, source)}");
+                : $"  {ShortName(callee)}{LocationSuffix(callee, source)}{length}{DeclaredAs(callee, source)}") + checks);
         }
 
         // A short helper often leaves the rule itself to its own class: "EnsureEditable" asks "LockKey".
@@ -91,7 +116,8 @@ public sealed partial class SlnmapQueries
                     continue;
                 }
 
-                int lines = SourceLinesOf(next, source).Lines.Count;
+                var body = SourceLinesOf(next, source).Lines;
+                int lines = body.Count;
                 if (lines <= HelperLinesMax && lines <= left)
                 {
                     left -= lines;
@@ -100,7 +126,8 @@ public sealed partial class SlnmapQueries
                 }
                 else
                 {
-                    rows.Add($"  {ShortName(next)}, from {helper.Name}{LocationSuffix(next, source)} ({lines.ToString(CultureInfo.InvariantCulture)} lines)");
+                    string checks = lines > HelperLinesMax && rows.Count < ExplainListCap ? ChecksOf(next, body) : string.Empty;
+                    rows.Add($"  {ShortName(next)}, from {helper.Name}{LocationSuffix(next, source)} ({lines.ToString(CultureInfo.InvariantCulture)} lines){checks}");
                 }
             }
         }
@@ -117,7 +144,7 @@ public sealed partial class SlnmapQueries
             AppendMore(builder, rows.Count, ExplainListCap);
         }
 
-        return helpers;
+        return new Callees(helpers, longer);
     }
 
     private async Task<IReadOnlyList<SymbolNode>> CalleesInOrderAsync(SymbolNode member, CancellationToken cancellationToken)
@@ -182,7 +209,12 @@ public sealed partial class SlnmapQueries
     private static string PipelineLine(IReadOnlyList<SymbolNode> steps, LineResolver source) =>
         steps.Count == 0 ? string.Empty : $"Around every request ({steps.Count}): {string.Join("; ", steps.Select(s => $"{s.Name}{LocationSuffix(s, source)}"))}";
 
-    private async Task<IReadOnlyList<SymbolNode>> PipelineStepsAsync(CancellationToken cancellationToken)
+    private async Task<IReadOnlyList<SymbolNode>> PipelineStepsAsync(CancellationToken cancellationToken) =>
+        _pipelineSteps ??= await ReadPipelineStepsAsync(cancellationToken).ConfigureAwait(false);
+
+    private IReadOnlyList<SymbolNode>? _pipelineSteps;
+
+    private async Task<IReadOnlyList<SymbolNode>> ReadPipelineStepsAsync(CancellationToken cancellationToken)
     {
         var ids = new HashSet<string>(StringComparer.Ordinal);
         foreach (string step in PipelineSteps)
@@ -306,7 +338,10 @@ public sealed partial class SlnmapQueries
             builder.AppendLine($"...and {endpoints.Count - page.Count} more: ask for a longer route, like {string.Join(" or ", LongerRoutesOf(endpoints).Take(4))}.");
         }
 
-        users.AddRange(await AppendSharedChecksAsync(builder, writers, writerChecks.ToString(), source, cancellationToken).ConfigureAwait(false));
+        var shared = await AppendSharedChecksAsync(builder, writers, writerChecks.ToString(), source, cancellationToken).ConfigureAwait(false);
+        await AppendRulesOfWrittenAsync(builder, [.. writers, .. shared.All], source, cancellationToken).ConfigureAwait(false);
+        await AppendStatusesAsync(builder, withChecks ? [.. users, .. shared.All] : [], source, cancellationToken).ConfigureAwait(false);
+        users.AddRange(shared.Shown);
         await AppendConstantsAsync(builder, users, source, cancellationToken, builder.ToString()).ConfigureAwait(false);
         var steps = await PipelineStepsAsync(cancellationToken).ConfigureAwait(false);
         if (steps.Count > 0)
@@ -343,8 +378,7 @@ public sealed partial class SlnmapQueries
     /// The code of the methods the handlers leave a check to, once for all of them: "EnsureOwnerAsync" says
     /// that there is a rule, not which one.
     /// </summary>
-    /// <returns>The methods whose code was shown.</returns>
-    private async Task<IReadOnlyList<SymbolNode>> AppendSharedChecksAsync(
+    private async Task<Callees> AppendSharedChecksAsync(
         StringBuilder builder, IReadOnlyList<SymbolNode> members, string checks, LineResolver source, CancellationToken cancellationToken)
     {
         var called = new List<SymbolNode>();
@@ -452,8 +486,7 @@ public sealed partial class SlnmapQueries
     /// </summary>
     private async Task AppendEntityAsync(StringBuilder builder, SymbolNode entity, LineResolver source, CancellationToken cancellationToken)
     {
-        var uses = await _store.FindExternalBaseUsesAsync($"{EntityConfiguration}<{entity.Fqn}>", cancellationToken).ConfigureAwait(false);
-        foreach (var configuration in await _store.GetNodesByIdsAsync(uses.Select(static u => u.TypeId).Distinct(StringComparer.Ordinal), cancellationToken).ConfigureAwait(false))
+        foreach (var configuration in await ConfigurationsOfAsync(entity, cancellationToken).ConfigureAwait(false))
         {
             AppendSource(builder, "Stored by", configuration, source, ExplainSourceLines);
         }
@@ -462,6 +495,11 @@ public sealed partial class SlnmapQueries
         var typed = (await SourcesOfAsync(entity.Id, cancellationToken).ConfigureAwait(false))
             .Where(p => p.Kind == NodeKind.Property && !isTest(p) && p.FilePath is not null).ToList();
         var sets = typed.Where(p => DbSetOf(p, source) == entity.Name).OrderBy(static p => p.Fqn, StringComparer.Ordinal).ToList();
+        if (await RulesLineAsync(entity, source, cancellationToken).ConfigureAwait(false) is { Length: > 0 } rules)
+        {
+            builder.AppendLine($"Rules of the database: {rules}");
+        }
+
         await AppendHoldersAsync(builder, entity, typed, sets, source, cancellationToken).ConfigureAwait(false);
         foreach (var set in sets)
         {
@@ -492,11 +530,11 @@ public sealed partial class SlnmapQueries
         }
 
         var keys = await _store.GetNodesByNameAsync(entity.Name + "Id", cancellationToken).ConfigureAwait(false);
-        var holders = typed.Concat(keys)
+        var byName = typed.Concat(keys)
             .Where(p => p.Kind == NodeKind.Property && p.FilePath is not null && !sets.Contains(p) && stored.Contains(OwnerOf(p).Split('.')[^1]))
-            .DistinctBy(static p => p.Id)
-            .GroupBy(OwnerOf, StringComparer.Ordinal)
-            .OrderBy(static g => g.Key, StringComparer.Ordinal).ToList();
+            .DistinctBy(static p => p.Id).GroupBy(OwnerOf, StringComparer.Ordinal).ToList();
+        var model = await StoredModelOfAsync(entity.Fqn, cancellationToken).ConfigureAwait(false);
+        var holders = await HoldersOfAsync(entity, byName, model?.Model, source, cancellationToken).ConfigureAwait(false);
         if (holders.Count == 0)
         {
             return;
@@ -505,11 +543,14 @@ public sealed partial class SlnmapQueries
         builder.AppendLine($"Entities that point to it ({holders.Count}):");
         foreach (var holder in holders.Take(ExplainListCap))
         {
-            var members = holder.OrderBy(static p => p.Span?.Start ?? 0).ToList();
-            builder.AppendLine($"  {holder.Key.Split('.')[^1]}: {string.Join(", ", members.Select(static p => p.Name))}{LocationSuffix(members[0], source)}");
+            builder.AppendLine($"  {ShortNameOf(holder.Fqn)}: {string.Join(", ", holder.Members)}{(holder.Place is { } place ? LocationSuffix(place, source) : string.Empty)}{holder.OnDelete}");
         }
 
         AppendMore(builder, holders.Count, ExplainListCap);
+        if (MeaningOf([.. holders.Take(ExplainListCap).Select(static h => h.OnDelete)], model?.Type, source) is { Length: > 0 } meaning)
+        {
+            builder.AppendLine(meaning);
+        }
     }
 
     private static string? DbSetOf(SymbolNode property, LineResolver source) =>

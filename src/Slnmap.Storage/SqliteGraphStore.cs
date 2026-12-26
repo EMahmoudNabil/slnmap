@@ -1331,27 +1331,53 @@ public sealed partial class SqliteGraphStore : IGraphStore
             cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<IReadOnlyList<(string SourceId, string TargetId)>> GetEdgeEndsAsync(
+        IReadOnlyCollection<string> nodeIds,
+        EdgeDirection direction,
+        IReadOnlyCollection<RelationshipKind> kinds,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(nodeIds);
+        ArgumentNullException.ThrowIfNull(kinds);
+        var ends = new List<(string, string)>();
+        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        string column = direction == EdgeDirection.Outgoing ? "source_id" : "target_id";
+        string kindList = string.Join(", ", kinds.Select(static k => $"'{k}'"));
+        foreach (string[] chunk in nodeIds.Distinct(StringComparer.Ordinal).Chunk(500))
+        {
+            await using var command = connection.CreateCommand();
+            command.CommandText = $"SELECT DISTINCT source_id, target_id FROM edges WHERE {column} IN ({string.Join(", ", chunk.Select(static (_, i) => $"$id{i}"))}) AND kind IN ({kindList});";
+            for (int i = 0; i < chunk.Length; i++)
+            {
+                command.Parameters.AddWithValue($"$id{i}", chunk[i]);
+            }
+
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                ends.Add((reader.GetString(0), reader.GetString(1)));
+            }
+        }
+
+        return ends;
+    }
+
     public async Task<IReadOnlyList<ExternalBase>> FindExternalBaseUsesAsync(string fqn, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(fqn);
         string compact = fqn.Replace(" ", string.Empty, StringComparison.Ordinal);
         await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
 
-        // external_bases is small (one row per external base-list entry), so this scans it and
-        // looks each target up by key; the generic-name form only applies to an input without '<'
-        // and only to the definition. A constructed form finds just the types that use it.
+        // A name without '<' is a definition, generic or not: "Acme.IStep" or "Acme.IStep<" and on. Both are found in
+        // the index of the names ('=' comes right after '<'), which matters because one answer asks for several.
+        // A constructed form finds just the types that use it, and that needs a look at every row.
+        bool bare = !compact.Contains('<', StringComparison.Ordinal);
         return await ReadExternalBasesAsync(
             connection,
-            static constructed => $"""
-                REPLACE(t.fqn, ' ', '') = $compact
-                OR REPLACE({constructed}, ' ', '') = $compact
-                OR ($bare = 1 AND instr(t.fqn, '<') > 0 AND substr(t.fqn, 1, instr(t.fqn, '<') - 1) = $compact)
-                """,
-            parameters =>
-            {
-                parameters.AddWithValue("$compact", compact);
-                parameters.AddWithValue("$bare", compact.Contains('<', StringComparison.Ordinal) ? 0 : 1);
-            },
+            bare
+                ? static _ => "b.target_id IN (SELECT id FROM external_targets WHERE fqn = $compact OR (fqn >= $compact || '<' AND fqn < $compact || '='))"
+                : static constructed => $"REPLACE(t.fqn, ' ', '') = $compact OR REPLACE({constructed}, ' ', '') = $compact",
+            parameters => parameters.AddWithValue("$compact", compact),
             cancellationToken).ConfigureAwait(false);
     }
 

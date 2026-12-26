@@ -213,7 +213,12 @@ public sealed partial class SlnmapQueries
     /// Whether a symbol is test code: it belongs to a project named like one, or it is a frontend file
     /// where a test runner looks (<c>__tests__</c>, <c>.test.</c>, <c>.spec.</c>).
     /// </summary>
-    private async Task<Func<SymbolNode, bool>> TestCodeFilterAsync(CancellationToken cancellationToken)
+    private async Task<Func<SymbolNode, bool>> TestCodeFilterAsync(CancellationToken cancellationToken) =>
+        _isTest ??= await ReadTestCodeFilterAsync(cancellationToken).ConfigureAwait(false);
+
+    private Func<SymbolNode, bool>? _isTest;
+
+    private async Task<Func<SymbolNode, bool>> ReadTestCodeFilterAsync(CancellationToken cancellationToken)
     {
         var attributor = ProjectAttributor.From(await _store.GetNodesByKindAsync(NodeKind.Project, cancellationToken).ConfigureAwait(false));
         return node => IsFrontendKind(node.Kind)

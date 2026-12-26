@@ -72,11 +72,12 @@ public static class SlnmapTools
         "Read code by what it does instead of by file. One endpoint (\"PUT /api/sellers/{id}\", or its " +
         "command, query, handler or action): the registration, the frontend calls with the hooks, components and " +
         "pages they come from, the request with its attributes (permissions), the validator, the handler and " +
-        "the code of the short methods it calls, the constants, what runs around every request, the tests. " +
+        "the code of the short methods it calls, the database rules of the entities it writes, the HTTP status of " +
+        "each exception, the constants, what runs around every request, the tests. " +
         "A whole feature (\"/api/sellers/*\", or the class that maps its endpoints): every endpoint with its " +
         "permissions and every check of its handler with the condition, and the code of the checks they share; " +
         "enough for a permission review without opening each endpoint. An entity: its class, how it is stored " +
-        "(query filter, row version, keys, delete rules) and who changes it. A property: who sets it. Any other " +
+        "(unique indexes, query filter, row version), what a delete does to the entities that point to it and who changes it. A property: who sets it. Any other " +
         "method, or a component, hook or function of the frontend: its code, what it calls, and in the " +
         "frontend who uses it on which page. Example: {\"target\": \"PUT /api/sellers/{id}\"}")]
     public static Task<string> Explain(

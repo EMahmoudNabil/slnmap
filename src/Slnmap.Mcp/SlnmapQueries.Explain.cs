@@ -128,7 +128,10 @@ public sealed partial class SlnmapQueries
             if (requests.Count == 0)
             {
                 var helpers = await AppendCalleesAsync(builder, entry, source, [entry.Id], cancellationToken).ConfigureAwait(false);
-                await AppendConstantsAsync(builder, [entry, .. helpers], source, cancellationToken).ConfigureAwait(false);
+                await AppendRulesOfWrittenAsync(builder, [entry, .. helpers.All], source, cancellationToken).ConfigureAwait(false);
+                await AppendStatusesAsync(builder, [entry, .. helpers.All], source, cancellationToken).ConfigureAwait(false);
+                await AppendConstantsAsync(builder, [entry, .. helpers.Shown], source, cancellationToken).ConfigureAwait(false);
+                await AppendSimilarAsync(builder, [entry], source, cancellationToken).ConfigureAwait(false);
                 await AppendTestsAsync(builder, [entry.Id], cancellationToken).ConfigureAwait(false);
             }
         }
@@ -175,7 +178,9 @@ public sealed partial class SlnmapQueries
 
         AppendSource(builder, symbol.Kind.ToString(), symbol, source, ExplainSourceLines);
         var shown = new HashSet<string>(StringComparer.Ordinal) { symbol.Id };
-        var helpers = new List<SymbolNode>(await AppendCalleesAsync(builder, symbol, source, shown, cancellationToken).ConfigureAwait(false));
+        var called = await AppendCalleesAsync(builder, symbol, source, shown, cancellationToken).ConfigureAwait(false);
+        var helpers = called.Shown.ToList();
+        var read = called.All.ToList();
 
         // An interface or abstract member says what, not how: go on to the code that runs.
         var implementations = IsFrontendKind(symbol.Kind) ? [] : await ProductionImplementationsOfAsync(symbol, cancellationToken).ConfigureAwait(false);
@@ -183,7 +188,9 @@ public sealed partial class SlnmapQueries
         {
             AppendSource(builder, "Implementation", implementation, source, ExplainSourceLines);
             shown.Add(implementation.Id);
-            helpers.AddRange(await AppendCalleesAsync(builder, implementation, source, shown, cancellationToken).ConfigureAwait(false));
+            called = await AppendCalleesAsync(builder, implementation, source, shown, cancellationToken).ConfigureAwait(false);
+            helpers.AddRange(called.Shown);
+            read.AddRange([implementation, .. called.All]);
         }
 
         if (implementations.Count > ExplainImplementationCap)
@@ -195,11 +202,19 @@ public sealed partial class SlnmapQueries
         {
             builder.AppendLine("Where it is used:");
             await AppendUsersOfAsync(builder, symbol, "  ", source, await TestCodeFilterAsync(cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+            await AppendSimilarAsync(builder, [symbol], source, cancellationToken).ConfigureAwait(false);
         }
         else
         {
             await AppendWritersAsync(builder, symbol, source, cancellationToken).ConfigureAwait(false);
+            if (symbol.Kind == NodeKind.Method)
+            {
+                await AppendRulesOfWrittenAsync(builder, [symbol, .. read], source, cancellationToken).ConfigureAwait(false);
+                await AppendStatusesAsync(builder, [symbol, .. read], source, cancellationToken, withSteps: false).ConfigureAwait(false);
+            }
+
             await AppendConstantsAsync(builder, [symbol, .. implementations.Take(ExplainImplementationCap), .. helpers], source, cancellationToken).ConfigureAwait(false);
+            await AppendSimilarAsync(builder, [symbol, .. implementations.Take(ExplainImplementationCap)], source, cancellationToken).ConfigureAwait(false);
             await AppendTestsAsync(builder, [symbol.Id], cancellationToken).ConfigureAwait(false);
         }
 
@@ -251,18 +266,28 @@ public sealed partial class SlnmapQueries
         var handles = await HandleMethodsOfAsync(request, cancellationToken).ConfigureAwait(false);
         var shown = new HashSet<string>(handles.Select(static h => h.Id), StringComparer.Ordinal);
         var helpers = new List<SymbolNode>();
+        var read = new List<SymbolNode>(handles);
+        var work = new List<SymbolNode>(handles);
         foreach (var handle in handles)
         {
             AppendSource(builder, "Handler", handle, source, ExplainSourceLines);
-            helpers.AddRange(await AppendCalleesAsync(builder, handle, source, shown, cancellationToken).ConfigureAwait(false));
+            var called = await AppendCalleesAsync(builder, handle, source, shown, cancellationToken).ConfigureAwait(false);
+            helpers.AddRange(called.Shown);
+            read.AddRange(called.All);
+
+            // "Handle" that only wraps the method with the work in it: that one is what others are like.
+            work.AddRange(called.Long.Where(l => OwnerOf(l) == OwnerOf(handle)));
         }
 
+        await AppendRulesOfWrittenAsync(builder, read, source, cancellationToken).ConfigureAwait(false);
+        await AppendStatusesAsync(builder, read, source, cancellationToken).ConfigureAwait(false);
         await AppendConstantsAsync(builder, [request, .. built.Validators, .. handles, .. helpers], source, cancellationToken).ConfigureAwait(false);
         if (await PipelineLineAsync(source, cancellationToken).ConfigureAwait(false) is { Length: > 0 } pipeline)
         {
             builder.AppendLine(pipeline);
         }
 
+        await AppendSimilarAsync(builder, work, source, cancellationToken).ConfigureAwait(false);
         await AppendTestsAsync(builder, [request.Id, .. handles.Select(static h => h.Id)], cancellationToken).ConfigureAwait(false);
     }
 
@@ -401,6 +426,11 @@ public sealed partial class SlnmapQueries
     /// <summary>The handlers and validators whose base names the request type: <c>IRequestHandler&lt;TRequest, …&gt;</c>, <c>AbstractValidator&lt;TRequest&gt;</c>.</summary>
     private async Task<(IReadOnlyList<SymbolNode> Handlers, IReadOnlyList<SymbolNode> Validators)> TypesBuiltOnAsync(SymbolNode request, CancellationToken cancellationToken)
     {
+        if (_builtOn.TryGetValue(request.Id, out var known))
+        {
+            return known;
+        }
+
         // Whoever handles or validates a request refers to it, in the base list or in a member.
         var users = await SourcesOfAsync(request.Id, cancellationToken).ConfigureAwait(false);
         var containers = await ContainersOfAsync(users.Where(static u => !IsTypeKind(u.Kind)).Select(static u => u.Id), cancellationToken).ConfigureAwait(false);
@@ -420,9 +450,13 @@ public sealed partial class SlnmapQueries
             }
         }
 
-        return (await _store.GetNodesByIdsAsync(handlers, cancellationToken).ConfigureAwait(false),
+        return _builtOn[request.Id] = (await _store.GetNodesByIdsAsync(handlers, cancellationToken).ConfigureAwait(false),
             await _store.GetNodesByIdsAsync(validators, cancellationToken).ConfigureAwait(false));
     }
+
+    // One object answers one call, and the parts of an answer ask for the same neighbours again and again.
+    private readonly Dictionary<string, (IReadOnlyList<SymbolNode> Handlers, IReadOnlyList<SymbolNode> Validators)> _builtOn = new(StringComparer.Ordinal);
+    private readonly Dictionary<(string Id, string Kinds), IReadOnlyList<SymbolNode>> _targets = [];
 
     private async Task<IReadOnlyList<SymbolNode>> EndpointsHandledByAsync(IReadOnlyCollection<SymbolNode> members, CancellationToken cancellationToken)
     {
@@ -444,12 +478,18 @@ public sealed partial class SlnmapQueries
 
     private async Task<IReadOnlyList<SymbolNode>> TargetsOfAsync(string id, RelationshipKind[] kinds, CancellationToken cancellationToken)
     {
+        var asked = (id, string.Join(',', kinds));
+        if (_targets.TryGetValue(asked, out var known))
+        {
+            return known;
+        }
+
         var ids = new HashSet<string>(StringComparer.Ordinal);
         foreach (var kind in kinds)
         {
             ids.UnionWith((await _store.GetEdgesAsync(id, EdgeDirection.Outgoing, kind, cancellationToken).ConfigureAwait(false)).Select(static e => e.TargetId));
         }
 
-        return await _store.GetNodesByIdsAsync(ids, cancellationToken).ConfigureAwait(false);
+        return _targets[asked] = await _store.GetNodesByIdsAsync(ids, cancellationToken).ConfigureAwait(false);
     }
 }

@@ -23,6 +23,20 @@ All notable changes to Slnmap are documented here. Versions follow [SemVer](http
   The result is the graph `analyze` would build, row for row; where that cannot be told (a project file or a `global using` changed,
   a source generator is involved) it changes nothing, says why and exits with code 2.
 - **`slnmap serve --auto-update`** runs it in the background after an edit, when enough memory is free. Off by default.
+- **`explain` says what the database refuses, and what a delete does** (EF Core):
+  - For an entity: its unique indexes with their columns and filter, the row version, the check constraints and the
+    filter of every query, on one line; and for each entity that points to it what a delete does to that one
+    (`OrderLine: OrderId, Order -> Cascade`), a rule that is written in the configuration of the other entity.
+  - For an endpoint or a feature that writes: the same line for each entity it writes.
+  - The keys and indexes are those of the last migration (the model snapshot), so the ones EF Core adds by convention
+    and the ones from attributes are there; what is written in the code but in no migration yet says so. Without
+    migrations the configuration classes are read alone.
+- **`explain` says which HTTP status an exception becomes**: for everything the handler, its short methods and the pipeline
+  steps throw, from the class that decides it (an `IExceptionHandler`, an exception filter, a middleware). An exception it has no case for is
+  named as such; no status is guessed.
+- **`explain` names the code that does much the same** as the method, component or hook asked about, by the methods, types,
+  properties and components they share: what to copy from for a new one, and the second place where a fix or a new rule is due. No call leads there, so `impact_analysis` does not list it.
+- A method too long to show in `explain` comes with the first eight statements that refuse, check or filter. Before, only its name and length were given.
 
 ### Changed
 
@@ -42,8 +56,13 @@ All notable changes to Slnmap are documented here. Versions follow [SemVer](http
   - A handler without a check says so, and names the request or method it hands the work to.
   - The pipeline step that reads an attribute of the requests (`[Authorize]`) comes with its checks.
 
+- `explain` asks the graph each question once per answer, which pays for the additions above: on a large solution an
+  endpoint or a feature takes as long as before (0.4 to 2 seconds), an entity up to 0.15 seconds longer.
+
 ### Fixed
 
+- "Entities that point to it" went by names: a key `CategoryId` that belongs to another `ShopCategory` was listed under
+  `Category`, and so was the other side of a one-to-one. With a migration in the solution the real foreign keys decide.
 - Where a call fits none of several methods, the graph names the one whose file sorts first, not the one that was
   compiled first.
 - A partial type is placed in the file whose path sorts first, not in the one MSBuild listed first: that differed
