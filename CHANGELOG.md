@@ -2,6 +2,19 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
+## Unreleased
+
+### Changed
+
+- **`explain` of a feature** (`/api/orders/*`) answers "who may do what" for all of its endpoints at once:
+  - Every check is the whole statement on one line, with the condition it stands under
+    (`if (order.Status == Closed) throw new ConflictException(...)`), not the lines that look like one.
+    All of them for an endpoint that writes, the first six for one that reads.
+  - The methods the handlers leave a check to are shown once, with their code, and so are the values of the
+    permissions and other constants.
+  - A handler without a check says so, and names the request or method it hands the work to.
+  - The pipeline step that reads an attribute of the requests (`[Authorize]`) comes with its checks.
+
 ## 0.21.0
 
 Answers now carry the code around each result, not only its place, and the graph knows the functions of

@@ -14,7 +14,8 @@ public sealed partial class SlnmapQueries
     private const int HelperLinesTotal = 150;
     private const int FeatureEndpointCap = 60;
     private const int FeatureCheckedEndpoints = 25;
-    private const int FeatureCheckCap = 12;
+    private const int FeatureReadChecks = 6;
+    private const int FeatureWriteChecks = 24;
 
     private const string EntityConfiguration = "Microsoft.EntityFrameworkCore.IEntityTypeConfiguration";
 
@@ -45,7 +46,14 @@ public sealed partial class SlnmapQueries
             builder.AppendLine($"Sends {VerbOf(call)} {call.Name} -> {target}");
         }
 
-        callees = [.. callees.Where(static c => c.Kind != NodeKind.FrontendCallSite)];
+        bool frontend = IsFrontendKind(member.Kind);
+        return await AppendCodeOfAsync(
+            builder, "Calls", frontend ? "Renders and uses" : "Also calls", [.. callees.Where(static c => c.Kind != NodeKind.FrontendCallSite)], source, shown, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<IReadOnlyList<SymbolNode>> AppendCodeOfAsync(
+        StringBuilder builder, string title, string others, IReadOnlyList<SymbolNode> callees, LineResolver source, HashSet<string> shown, CancellationToken cancellationToken)
+    {
         var helpers = new List<SymbolNode>();
         var code = new StringBuilder();
         var rows = new List<string>();
@@ -63,7 +71,7 @@ public sealed partial class SlnmapQueries
             {
                 left -= lines;
                 helpers.Add(runs);
-                AppendSource(code, runs.Kind == NodeKind.FrontendType ? "Type" : "Calls", runs, source, HelperLinesMax);
+                AppendSource(code, runs.Kind == NodeKind.FrontendType ? "Type" : title, runs, source, HelperLinesMax);
                 continue;
             }
 
@@ -100,8 +108,7 @@ public sealed partial class SlnmapQueries
         builder.Append(code);
         if (rows.Count > 0)
         {
-            string title = IsFrontendKind(member.Kind) ? "Renders and uses" : helpers.Count > 0 ? "Also calls" : "Calls in this solution";
-            builder.AppendLine($"{title} ({rows.Count}):");
+            builder.AppendLine($"{(others == "Also calls" && helpers.Count == 0 ? "Calls in this solution" : others)} ({rows.Count}):");
             foreach (string row in rows.Take(ExplainListCap))
             {
                 builder.AppendLine(row);
@@ -169,7 +176,13 @@ public sealed partial class SlnmapQueries
     }
 
     /// <summary>What runs around every request, whichever endpoint it comes from. Empty when no such step is in this solution.</summary>
-    private async Task<string> PipelineLineAsync(LineResolver source, CancellationToken cancellationToken)
+    private async Task<string> PipelineLineAsync(LineResolver source, CancellationToken cancellationToken) =>
+        PipelineLine(await PipelineStepsAsync(cancellationToken).ConfigureAwait(false), source);
+
+    private static string PipelineLine(IReadOnlyList<SymbolNode> steps, LineResolver source) =>
+        steps.Count == 0 ? string.Empty : $"Around every request ({steps.Count}): {string.Join("; ", steps.Select(s => $"{s.Name}{LocationSuffix(s, source)}"))}";
+
+    private async Task<IReadOnlyList<SymbolNode>> PipelineStepsAsync(CancellationToken cancellationToken)
     {
         var ids = new HashSet<string>(StringComparer.Ordinal);
         foreach (string step in PipelineSteps)
@@ -178,11 +191,33 @@ public sealed partial class SlnmapQueries
         }
 
         var isTest = await TestCodeFilterAsync(cancellationToken).ConfigureAwait(false);
-        var steps = (await _store.GetNodesByIdsAsync(ids, cancellationToken).ConfigureAwait(false))
-            .Where(s => !isTest(s)).OrderBy(static s => s.Fqn, StringComparer.Ordinal)
-            .Select(s => $"{s.Name}{LocationSuffix(s, source)}").ToList();
-        return steps.Count == 0 ? string.Empty : $"Around every request ({steps.Count}): {string.Join("; ", steps)}";
+        return [.. (await _store.GetNodesByIdsAsync(ids, cancellationToken).ConfigureAwait(false))
+            .Where(s => !isTest(s)).OrderBy(static s => s.Fqn, StringComparer.Ordinal)];
     }
+
+    /// <summary>What an attribute on a request means: the checks of the step around every request that reads it.</summary>
+    private async Task AppendAttributeChecksAsync(
+        StringBuilder builder, IReadOnlyList<SymbolNode> steps, IReadOnlyList<SymbolNode> users, LineResolver source, CancellationToken cancellationToken)
+    {
+        var attributes = users.SelectMany(u => AttributeName().Matches(AttributesOf(u, source)).Select(static m => m.Groups[1].Value)).ToHashSet(StringComparer.Ordinal);
+        foreach (var step in steps)
+        {
+            var code = SourceLinesOf(step, source).Lines;
+            if (attributes.FirstOrDefault(a => code.Any(l => l.Text.Contains(a + "Attribute", StringComparison.Ordinal))) is not { } read)
+            {
+                continue;
+            }
+
+            foreach (var handle in (await MembersOfAsync(step.Id, cancellationToken).ConfigureAwait(false)).Where(static m => m is { Kind: NodeKind.Method, Name: "Handle" }))
+            {
+                builder.AppendLine($"  {step.Name} reads [{read}]:");
+                AppendChecks(builder, handle, source, FeatureWriteChecks);
+            }
+        }
+    }
+
+    [GeneratedRegex(@"\[(?:\w+\.)*(\w+)")]
+    private static partial Regex AttributeName();
 
     // ------------------------------------------------------------------------------------------ a feature
 
@@ -203,11 +238,27 @@ public sealed partial class SlnmapQueries
         }
 
         bool withChecks = endpoints.Count <= FeatureCheckedEndpoints;
+        var writers = new List<SymbolNode>();
+        var users = new List<SymbolNode>();
+        var writerChecks = new StringBuilder();
         foreach (var endpoint in page)
         {
             string code = endpoint.FilePath is { } file ? source.TextOf(file, endpoint.Span?.Start ?? 0) : string.Empty;
             builder.AppendLine($"{endpoint.Fqn}{LocationSuffix(endpoint, source)}{(code.Length > 0 ? CodeSeparator + code : string.Empty)}");
             var (entries, requests) = await EntriesAndRequestsAsync(endpoint, cancellationToken).ConfigureAwait(false);
+            bool writes = !endpoint.Fqn.StartsWith("GET ", StringComparison.Ordinal);
+            void Checks(SymbolNode member)
+            {
+                string shown = AppendChecks(builder, member, source, writes ? FeatureWriteChecks : FeatureReadChecks);
+                users.Add(member);
+                if (writes)
+                {
+                    writers.Add(member);
+                    writerChecks.Append(shown);
+                }
+            }
+
+            users.AddRange(entries.Concat(requests));
             foreach (var entry in entries)
             {
                 string attributes = AttributesOf(entry, source);
@@ -218,7 +269,7 @@ public sealed partial class SlnmapQueries
 
                 if (requests.Count == 0 && withChecks)
                 {
-                    AppendChecks(builder, entry, source);
+                    Checks(entry);
                 }
             }
 
@@ -228,12 +279,23 @@ public sealed partial class SlnmapQueries
                 builder.AppendLine($"  {ShortName(request)}{LocationSuffix(request, source)}{CodeSeparator}{(attributes.Length > 0 ? attributes : "no attribute")}");
                 foreach (var handle in withChecks ? await HandleMethodsOfAsync(request, cancellationToken).ConfigureAwait(false) : [])
                 {
+                    int before = builder.Length;
                     if (!string.Equals(handle.FilePath, request.FilePath, StringComparison.Ordinal))
                     {
                         builder.AppendLine($"  {ShortName(handle)}{LocationSuffix(handle, source)}");
                     }
 
-                    AppendChecks(builder, handle, source);
+                    Checks(handle);
+                    if (builder.ToString(before, builder.Length - before).Contains(CodeSeparator, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    // Silence reads like "no check", and the check is often in what the handler hands the work to.
+                    var next = await HandedToAsync(handle, request, cancellationToken).ConfigureAwait(false);
+                    builder.AppendLine(next.Count == 0
+                        ? "    no check found in the handler"
+                        : $"    no check found in the handler; it goes on to {string.Join(", ", next.Take(4).Select(n => ShortName(n) + LocationSuffix(n, source)))}");
                 }
             }
         }
@@ -243,17 +305,56 @@ public sealed partial class SlnmapQueries
             builder.AppendLine($"...and {endpoints.Count - page.Count} more: ask for a longer route, like {string.Join(" or ", LongerRoutesOf(endpoints).Take(4))}.");
         }
 
-        if (await PipelineLineAsync(source, cancellationToken).ConfigureAwait(false) is { Length: > 0 } pipeline)
+        users.AddRange(await AppendSharedChecksAsync(builder, writers, writerChecks.ToString(), source, cancellationToken).ConfigureAwait(false));
+        await AppendConstantsAsync(builder, users, source, cancellationToken, builder.ToString()).ConfigureAwait(false);
+        var steps = await PipelineStepsAsync(cancellationToken).ConfigureAwait(false);
+        if (steps.Count > 0)
         {
-            builder.AppendLine(pipeline);
+            builder.AppendLine(PipelineLine(steps, source));
+            await AppendAttributeChecksAsync(builder, steps, users, source, cancellationToken).ConfigureAwait(false);
         }
 
         builder.AppendLine(withChecks
-            ? "Under each endpoint: the attributes of its request or method, then the lines of the handler that refuse, check or filter. "
+            ? "Under each endpoint: the attributes of its request or method, then every statement of the handler that refuses, checks or filters, with its condition; "
+                + $"all of them for an endpoint that writes, the first {FeatureReadChecks} for one that reads. "
                 + "They are picked by how they are written, so read one endpoint with explain before calling a check missing."
             : $"Under each endpoint: the attributes of its request or method. For the checks in the handlers ask for at most {FeatureCheckedEndpoints} endpoints at once, "
                 + $"like {string.Join(" or ", LongerRoutesOf(endpoints).Take(4))}.");
         return builder.ToString().TrimEnd();
+    }
+
+    /// <summary>The other requests a handler sends or builds, and when there is none the methods of this solution it calls.</summary>
+    private async Task<IReadOnlyList<SymbolNode>> HandedToAsync(SymbolNode handle, SymbolNode request, CancellationToken cancellationToken)
+    {
+        var requests = new List<SymbolNode>();
+        foreach (var type in (await TargetsOfAsync(handle.Id, [RelationshipKind.References], cancellationToken).ConfigureAwait(false)).Where(t => IsTypeKind(t.Kind) && t.Id != request.Id))
+        {
+            if ((await TypesBuiltOnAsync(type, cancellationToken).ConfigureAwait(false)).Handlers.Count > 0)
+            {
+                requests.Add(type);
+            }
+        }
+
+        return requests.Count > 0 ? requests : [.. (await CalleesInOrderAsync(handle, cancellationToken).ConfigureAwait(false)).Where(static c => c.Kind == NodeKind.Method)];
+    }
+
+    /// <summary>
+    /// The code of the methods the handlers leave a check to, once for all of them: "EnsureOwnerAsync" says
+    /// that there is a rule, not which one.
+    /// </summary>
+    /// <returns>The methods whose code was shown.</returns>
+    private async Task<IReadOnlyList<SymbolNode>> AppendSharedChecksAsync(
+        StringBuilder builder, IReadOnlyList<SymbolNode> members, string checks, LineResolver source, CancellationToken cancellationToken)
+    {
+        var called = new List<SymbolNode>();
+        foreach (var member in members)
+        {
+            called.AddRange((await CalleesInOrderAsync(member, cancellationToken).ConfigureAwait(false))
+                .Where(c => c.Kind == NodeKind.Method && Regex.IsMatch(checks, $@"(?<!\bthrow [\w.]*)\b{Regex.Escape(c.Name)}(<[^()]*>)?\(", RegexOptions.CultureInvariant)));
+        }
+
+        var deciding = called.DistinctBy(static c => c.Id).Where(c => MemberChecks.Decides(c.Name, SourceLinesOf(c, source).Lines)).ToList();
+        return await AppendCodeOfAsync(builder, "Check", "Also asked", deciding, source, new HashSet<string>(StringComparer.Ordinal), cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>The routes one segment longer that hold the most of these endpoints.</summary>
@@ -301,49 +402,23 @@ public sealed partial class SlnmapQueries
     private static string AttributesOf(SymbolNode node, LineResolver source) =>
         string.Join(' ', SourceLinesOf(node, source).Lines.Select(static l => l.Text.Trim()).TakeWhile(static t => t.StartsWith('[')));
 
-    private static void AppendChecks(StringBuilder builder, SymbolNode member, LineResolver source)
+    private static string AppendChecks(StringBuilder builder, SymbolNode member, LineResolver source, int cap)
     {
-        var checks = new List<(int Number, string Text)>();
-        bool goesOn = false;
-        foreach (var line in SourceLinesOf(member, source).Lines)
+        var checks = MemberChecks.Of(SourceLinesOf(member, source).Lines);
+        var shown = new StringBuilder();
+        foreach (var (line, text) in checks.Take(cap))
         {
-            // A condition written over several lines is one check: half of it reads like a check that is missing.
-            if (goesOn || CheckLine().IsMatch(line.Text))
-            {
-                checks.Add(line);
-                goesOn = ConditionGoesOn().IsMatch(line.Text);
-            }
-            else if (OpensLambda().IsMatch(line.Text))
-            {
-                goesOn = true;
-            }
+            shown.AppendLine($"    {line.ToString(CultureInfo.InvariantCulture)}{CodeSeparator}{text}");
         }
 
-        foreach (var (number, text) in checks.Take(FeatureCheckCap))
+        if (checks.Count > cap)
         {
-            string line = text.Trim();
-            builder.AppendLine($"    {number.ToString(CultureInfo.InvariantCulture)}{CodeSeparator}{(line.Length <= CodeWidth ? line : line[..CodeWidth] + "...")}");
+            shown.AppendLine($"    ...and {checks.Count - cap} more checks from line {checks[cap].Line.ToString(CultureInfo.InvariantCulture)} on.");
         }
 
-        if (checks.Count > FeatureCheckCap)
-        {
-            builder.AppendLine($"    ...and {checks.Count - FeatureCheckCap} more lines like these.");
-        }
+        builder.Append(shown);
+        return shown.ToString();
     }
-
-    /// <summary>
-    /// A line that refuses, checks or filters: a throw, a guard, a permission question, a call named like a
-    /// check, a comparison inside a lambda, a query's "where", or one condition of several.
-    /// </summary>
-    [GeneratedRegex(@"^(?!\s*//).*(\bthrow\b|\bGuard\.|HasPermission|IsInRole|Forbid|Unauthorized|\b(Ensure|Require|Validate|Verify|Check|Authorize|Can)[A-Z]\w*\(|=>[^=].*(==|!=|\.Contains\()|=>\s*!|(&&|\|\|)\s*$)|^\s*(&&|\|\||where\s(?!\w+\s*:))")]
-    private static partial Regex CheckLine();
-
-    [GeneratedRegex(@"(&&|\|\||=>|==|!=|\bthrow)\s*$")]
-    private static partial Regex ConditionGoesOn();
-
-    /// <summary>The start of a filter whose condition is on the next line.</summary>
-    [GeneratedRegex(@"\b(Where|Any|All|First|Single|Last|Count)\w*\((\w+\s*=>)?\s*$")]
-    private static partial Regex OpensLambda();
 
     /// <summary>The endpoints whose route starts with a prefix, in the order of their routes.</summary>
     private async Task<IReadOnlyList<SymbolNode>> EndpointsUnderAsync(string prefix, CancellationToken cancellationToken)
