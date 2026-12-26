@@ -188,11 +188,32 @@ These nine verbs are the whole CLI. Symbol, usage, and impact querying is MCP-on
 progress on its own line per update — useful in an interactive terminal, but it floods piped or
 redirected output (logs, CI), so omit it there.
 
-`analyze` and `analyze-ts` record the git commit, branch and dirty state of the repository they
+### Files edited after the graph was built
+
+An agent asks about code while it is changing it, so every MCP answer compares the files with the ones
+the graph was built from (their time and size, then their content; about 65 ms for 11,000 files):
+
+- **Places are those of the files now.** Lines added above a method do not make the answer print another
+  method under its name. A reference whose code was deleted is left out, and a symbol that is no longer
+  written in its file is said to be gone.
+- **The answer starts with a note** that names the changed, new and deleted files, and lists the changed
+  lines that name the symbol you asked about. A graph that was built before a call was written cannot
+  have it, and used to answer "no usages found".
+- **`impact_analysis` goes on through the changed lines.** They are matched by name, not compiled: the answer
+  lists them, and leaves out a name that members of many types have (`Id`) unless the file names the type too.
+  With every reference of 6 files taken out of the graph of a large private solution, it found 73% of the 1,748
+  lost dependents that way, and 9 that were not true. More than 5,000 changed lines are not followed.
+- What was written since is *in* the graph, bound by the compiler, when `analyze` (or `analyze-ts` and `link`)
+  runs again.
+
+For this the graph keeps the length and a 32-bit hash of every line, not the text (about 5% of its size).
+A graph from an older version is answered as before, with the note but without the correction, until the
+next `analyze`.
+
+`analyze` and `analyze-ts` also record the git commit, branch and dirty state of the repository they
 read (nothing is recorded without git, and an analysis never fails because of it). `status` shows
-them, and when the repository's HEAD has moved on since, every MCP answer starts with a one-line
-warning that the graph may be stale — a graph from another branch otherwise answers "no usages" or
-"unknown endpoint" with full confidence.
+them. Where the files themselves cannot be compared, a HEAD that has moved on since is what makes every
+answer start with a warning that the graph may be stale.
 
 ## Frontend call sites (`analyze-ts`)
 
@@ -429,7 +450,7 @@ flat `tsconfig.json` setups field-verified; monorepo/project-references tsconfig
 ## Privacy
 
 **100% local — and now you can verify it.** Slnmap runs on your machine, reads your source with
-Roslyn, and writes a single local SQLite file. The MCP server reads only that local file. There is no
+Roslyn, and writes a single local SQLite file. The MCP server reads only that local file and your source files. There is no
 telemetry, no cloud service, and `analyze`/`watch`/`serve`/`viz`/`status`/`doctor` make no network
 calls at all — analysis works fully offline. Now that the CLI and MCP server are open source, that
 claim is auditable: read the code, or watch the process — nothing leaves your machine.
@@ -477,8 +498,9 @@ in **0.93 s** and saved in **0.17 s** — about a second end to end, versus the 
 On very large graphs (100k+ edges) the database save dominates instead (~7 s measured), so a change
 lands in a few seconds rather than minutes. Run `slnmap serve` beside it — the server reads the
 same file and survives the atomic swap mid-query, so your agent's answers stay fresh while you
-type. Note: the resident workspace holds compilations in memory — expect hundreds of MB on very
-large solutions.
+type. Note: the resident workspace holds compilations in memory: hundreds of MB on a mid-size solution,
+about 4 GB on one of 6,400 C# files, where an edit then took 8 s to analyze and 24 s to save. Without it,
+answers still [follow your edits](#files-edited-after-the-graph-was-built), except for what is new.
 
 ## Troubleshooting
 

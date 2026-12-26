@@ -48,7 +48,7 @@ public sealed partial class SlnmapQueries
     ];
 
     /// <summary>Nodes of the frontend producer: they belong to no C# project, so impact_analysis groups them apart.</summary>
-    private static bool IsFrontendKind(NodeKind kind) =>
+    internal static bool IsFrontendKind(NodeKind kind) =>
         kind is NodeKind.FrontendCallSite or NodeKind.FrontendModule or NodeKind.FrontendComponent or NodeKind.FrontendHook
             or NodeKind.FrontendFunction or NodeKind.FrontendType or NodeKind.FrontendValue;
 
@@ -376,9 +376,11 @@ public sealed partial class SlnmapQueries
         int viaRequests = 0;
         var checkedForRequests = new HashSet<string>(StringComparer.Ordinal);
         var checkedForContracts = new HashSet<string>(StringComparer.Ordinal);
+        var writtenSince = new WrittenPath();
         for (int round = 0; round < MaxIndirectRounds && impacted.Count <= IndirectExpansionCap; round++)
         {
             int before = impacted.Count;
+            await FollowWrittenLinesAsync(matches, seeds.Values, impacted, changing, impactDepth, writtenSince, cancellationToken).ConfigureAwait(false);
             viaRequests += await FollowMediatorRequestsAsync(matches, impacted, checkedForRequests, cancellationToken).ConfigureAwait(false);
             await FollowImplementedMembersAsync(impacted, changing, checkedForContracts, cancellationToken).ConfigureAwait(false);
             if (impacted.Count == before)
@@ -409,7 +411,9 @@ public sealed partial class SlnmapQueries
             : $"{matches.Count} symbols named {fqn}";
         if (impacted.Count == 0)
         {
-            return ($"Impact of changing {targetLabel}: nothing else in the graph depends on it.\n"
+            var alone = new StringBuilder().AppendLine($"Impact of changing {targetLabel}: nothing else in the graph depends on it.");
+            AppendWrittenPath(alone, writtenSince);
+            return (alone
                 + await ConventionMappingSectionAsync(matches, cancellationToken).ConfigureAwait(false)).TrimEnd();
         }
 
@@ -442,6 +446,7 @@ public sealed partial class SlnmapQueries
             builder.AppendLine($"  ...and through {contracts.Count - ContractListCap} more interface/base member(s).");
         }
 
+        AppendWrittenPath(builder, writtenSince);
         if (viaRequests > 0)
         {
             builder.AppendLine($"Continues through {viaRequests} mediator request type(s): handler -> request -> its senders (by the handler's IRequestHandler<TRequest> base).");
@@ -1551,12 +1556,12 @@ public sealed partial class SlnmapQueries
         /// <summary>The nearest line above that opens the block around an offset, skipping the ones that name nothing (<c>try {</c>, <c>if (…) {</c>).</summary>
         public string EnclosingLineOf(string file, int charOffset)
         {
-            if (LinesOf(file) is not { } lines)
+            if (LinesOf(file) is not { } lines || !int.TryParse(LineOf(file, charOffset), System.Globalization.CultureInfo.InvariantCulture, out int number))
             {
                 return string.Empty;
             }
 
-            int at = int.Parse(LineOf(file, charOffset), System.Globalization.CultureInfo.InvariantCulture) - 1;
+            int at = number - 1;
             int indent = IndentOf(lines[at]);
             for (int i = at - 1; i >= 0 && indent > 0; i--)
             {

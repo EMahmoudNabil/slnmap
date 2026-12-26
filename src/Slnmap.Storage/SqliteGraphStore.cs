@@ -51,12 +51,13 @@ public sealed partial class SqliteGraphStore : IGraphStore
         EnsureDirectory(_databasePath);
         string tempPath = _databasePath + ".tmp";
         DeleteDatabaseFiles(tempPath);
+        var frontendFiles = await FrontendFilesToKeepAsync(graph, cancellationToken).ConfigureAwait(false);
         try
         {
             await using (var connection = await OpenAsync(tempPath, cancellationToken).ConfigureAwait(false))
             {
                 await ApplySchemaAsync(connection, cancellationToken).ConfigureAwait(false);
-                await BulkInsertAsync(connection, graph, files, meta, cancellationToken).ConfigureAwait(false);
+                await BulkInsertAsync(connection, graph, [.. files], frontendFiles, meta, cancellationToken).ConfigureAwait(false);
 
                 // Fold the WAL back into the main file so the temp database is a single,
                 // self-contained file that can be moved without its sidecars.
@@ -829,7 +830,8 @@ public sealed partial class SqliteGraphStore : IGraphStore
     private static async Task BulkInsertAsync(
         SqliteConnection connection,
         CodeGraph graph,
-        IEnumerable<FileRecord> files,
+        IReadOnlyCollection<FileRecord> files,
+        IReadOnlyCollection<FileRecord> frontendFiles,
         IReadOnlyDictionary<string, string> meta,
         CancellationToken cancellationToken)
     {
@@ -921,6 +923,7 @@ public sealed partial class SqliteGraphStore : IGraphStore
             }
         }
 
+        await InsertFileLinesAsync(connection, transaction, files.Concat(frontendFiles), cancellationToken).ConfigureAwait(false);
         await UpsertMetaAsync(connection, transaction, meta, cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }

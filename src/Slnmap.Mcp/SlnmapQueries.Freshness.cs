@@ -13,12 +13,18 @@ public sealed partial class SlnmapQueries
     /// <see langword="null"/> when HEAD still matches, when nothing was recorded (no git at
     /// analysis time, an older graph), or when git can't read HEAD now.
     /// </summary>
-    public async Task<string?> StaleGraphNoteAsync(GitHeadCache heads, CancellationToken cancellationToken = default)
+    /// <param name="heads">Reads the current HEAD of a repository.</param>
+    /// <param name="changes">
+    /// What comparing the files themselves found. A side that was compared needs no guess from its commit:
+    /// a moved HEAD whose files are all the same is not a stale graph, and the ones that differ are named by <see cref="ChangeNote"/>.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the reads.</param>
+    public async Task<string?> StaleGraphNoteAsync(GitHeadCache heads, SourceChanges? changes = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(heads);
         var meta = await _store.GetMetaAsync(cancellationToken).ConfigureAwait(false);
-        var backend = GraphProvenance.Read(meta, ProvenanceSide.Backend);
-        var frontend = GraphProvenance.Read(meta, ProvenanceSide.Frontend);
+        var backend = changes?.BackendChecked == true ? null : GraphProvenance.Read(meta, ProvenanceSide.Backend);
+        var frontend = changes?.FrontendChecked == true ? null : GraphProvenance.Read(meta, ProvenanceSide.Frontend);
 
         // One repository, one commit for both producers: a single line names both re-runs.
         bool frontendSameAsBackend = backend is not null && frontend is not null

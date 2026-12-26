@@ -9,6 +9,16 @@ public static class MetaKeys
     /// <summary>Round-trip ("O") timestamp of the last completed analysis.</summary>
     public const string LastAnalyzed = "last_analyzed";
 
+    /// <summary>
+    /// Round-trip ("O") timestamp of the start of the last analysis: a file written after it may differ
+    /// from what was read. <see cref="LastAnalyzed"/> is the end, minutes later on a large solution.
+    /// Absent in a graph built before it was recorded.
+    /// </summary>
+    public const string SourcesReadAt = "sources_read_at";
+
+    /// <summary><see cref="SourcesReadAt"/> of the last `analyze-ts` run.</summary>
+    public const string FrontendSourcesReadAt = "frontend_sources_read_at";
+
     /// <summary>Absolute path of the solution or project the graph was built from.</summary>
     public const string SolutionPath = "solution_path";
 

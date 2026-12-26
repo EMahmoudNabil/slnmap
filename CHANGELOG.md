@@ -4,8 +4,23 @@ All notable changes to Slnmap are documented here. Versions follow [SemVer](http
 
 ## Unreleased
 
+### Added
+
+- **Answers follow the files you are editing.** Every answer compares the files on disk with the ones the graph
+  was built from, committed or not:
+  - Line numbers and code are those of the files now. Before, an edit above a method made `get_symbol_source`,
+    `explain` and `find_usages` print other lines under its name, without a word.
+  - A note names the changed, new and deleted files, and lists the changed lines that name the symbol asked
+    about: a call written a minute ago is no longer answered with "no usages found".
+  - A deleted reference is left out, and a removed or renamed symbol is said to be gone.
+  - `impact_analysis` goes on through the changed lines, by name: the member a new call is in, what depends on it,
+    and the lines that name a new member. It lists those lines and says that they are not compiled.
+  - Needs one run of `analyze` (and `analyze-ts`) with this version. No schema change.
+
 ### Changed
 
+- The warning that the repository's HEAD moved is given only when the files themselves cannot be compared. A commit
+  that changed no source file is not a stale graph.
 - **`explain` of a feature** (`/api/orders/*`) answers "who may do what" for all of its endpoints at once:
   - Every check is the whole statement on one line, with the condition it stands under
     (`if (order.Status == Closed) throw new ConflictException(...)`), not the lines that look like one.
@@ -14,6 +29,10 @@ All notable changes to Slnmap are documented here. Versions follow [SemVer](http
     permissions and other constants.
   - A handler without a check says so, and names the request or method it hands the work to.
   - The pipeline step that reads an attribute of the requests (`[Authorize]`) comes with its checks.
+
+### Fixed
+
+- `watch` dropped what `analyze-ts` and `link` had recorded about their runs, and the git commit, on every save.
 
 ## 0.21.0
 

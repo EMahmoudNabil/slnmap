@@ -145,7 +145,8 @@ public sealed class McpStdioErrorShapeTests : IClassFixture<AnalyzedFixtureGraph
         }
 
         const string recorded = "1111111111111111111111111111111111111111";
-        string db = await CopyWithProvenanceAsync("stale.db", head.RepoRoot, recorded);
+        // Nothing is recorded of the files (a graph from elsewhere), so the commit is all there is to compare.
+        string db = await CopyWithProvenanceAsync("stale.db", head.RepoRoot, recorded, "DELETE FROM files; DELETE FROM file_lines;");
         using var server = StartServer(db);
         await server.InitializeAsync();
 
@@ -160,6 +161,43 @@ public sealed class McpStdioErrorShapeTests : IClassFixture<AnalyzedFixtureGraph
         string negativeText = negative.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
         Assert.StartsWith(expected, negativeText, StringComparison.Ordinal);
         Assert.Contains("No symbols match", negativeText, StringComparison.Ordinal);
+
+        var failure = await server.CallToolAsync("find_usages", "{\"symbol\": \"Fixture.Lib.Circle.Area()\"}");
+        string failureText = failure.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
+        McpFailureShapeTests.AssertFailureShape(failureText, ToolFailure.CodeInvalidParameter, ToolFailure.HintFixCall);
+    }
+
+    [Fact]
+    public async Task HeadMoved_ButTheFilesAreTheSame_NoWarning()
+    {
+        // A commit that touched no source file, or a branch with the same code: the graph is not stale.
+        var head = await new Slnmap.Core.Provenance.GitCommandReader().ReadAsync(TestPaths.RepoRoot, includeDirty: false);
+        string db = await CopyWithProvenanceAsync("same-files.db", head?.RepoRoot ?? TestPaths.RepoRoot, "1111111111111111111111111111111111111111");
+        using var server = StartServer(db);
+        await server.InitializeAsync();
+
+        var success = await server.CallToolAsync("find_symbol", "{\"query\": \"Circle\"}");
+        string text = success.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
+        Assert.DoesNotContain("Warning:", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("Note:", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AFileThatIsNotWhatTheGraphWasBuiltFrom_IsNamedInEverySuccess_AndLeavesFailurePayloadsParseable()
+    {
+        // The fixture is shared, so the record is changed instead of the file.
+        string db = await CopyWithProvenanceAsync(
+            "edited.db", TestPaths.RepoRoot, "1111111111111111111111111111111111111111",
+            "UPDATE meta SET value = '2020-01-01T00:00:00.0000000+00:00' WHERE key IN ('last_analyzed', 'sources_read_at');"
+            + "UPDATE files SET content_hash = 'other' WHERE path LIKE '%PropertyWrites.cs';");
+        using var server = StartServer(db);
+        await server.InitializeAsync();
+
+        var success = await server.CallToolAsync("find_symbol", "{\"query\": \"Circle\"}");
+        string text = success.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
+        Assert.StartsWith("Note: 1 file changed after the graph was built: ", text, StringComparison.Ordinal);
+        Assert.Contains("PropertyWrites.cs", text.Split('\n')[0], StringComparison.Ordinal);
+        Assert.DoesNotContain("HEAD is now", text, StringComparison.Ordinal);
 
         var failure = await server.CallToolAsync("find_usages", "{\"symbol\": \"Fixture.Lib.Circle.Area()\"}");
         string failureText = failure.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
@@ -186,7 +224,7 @@ public sealed class McpStdioErrorShapeTests : IClassFixture<AnalyzedFixtureGraph
     }
 
     /// <summary>A private copy of the analyzed fixture db whose meta says it was built at <paramref name="commit"/> in <paramref name="repoRoot"/>.</summary>
-    private async Task<string> CopyWithProvenanceAsync(string name, string repoRoot, string commit)
+    private async Task<string> CopyWithProvenanceAsync(string name, string repoRoot, string commit, string? alsoRun = null)
     {
         string db = Path.Combine(_directory, name);
         File.Copy(_fixture.Store.DatabasePath, db);
@@ -204,6 +242,13 @@ public sealed class McpStdioErrorShapeTests : IClassFixture<AnalyzedFixtureGraph
             insert.Parameters.AddWithValue("$key", key);
             insert.Parameters.AddWithValue("$value", value);
             await insert.ExecuteNonQueryAsync();
+        }
+
+        if (alsoRun is not null)
+        {
+            await using var change = connection.CreateCommand();
+            change.CommandText = alsoRun;
+            await change.ExecuteNonQueryAsync();
         }
 
         return db;

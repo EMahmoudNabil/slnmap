@@ -158,7 +158,7 @@ public sealed partial class SlnmapQueries
     /// </summary>
     private static (int First, int Last, IReadOnlyList<(int Number, string Text)> Lines) SourceLinesOf(SymbolNode node, LineResolver source)
     {
-        if (node.FilePath is not { } file || node.Span is not { } span || source.LinesOf(file) is not { } lines)
+        if (node.FilePath is not { } file || node.Span is not { } span || span == LiveGraphStore.Gone || source.LinesOf(file) is not { } lines)
         {
             return (0, 0, []);
         }
@@ -264,7 +264,7 @@ public sealed partial class SlnmapQueries
                 string attributes = AttributesOf(entry, source);
                 if (attributes.Length > 0 || requests.Count == 0)
                 {
-                    builder.AppendLine($"  {ShortName(entry)}{LocationSuffix(entry, source)}{CodeSeparator}{(attributes.Length > 0 ? attributes : "no attribute")}");
+                    builder.AppendLine($"  {ShortName(entry)}{LocationSuffix(entry, source)}{CodeSeparator}{(attributes.Length > 0 ? attributes : NothingIn(entry, source, "no attribute"))}");
                 }
 
                 if (requests.Count == 0 && withChecks)
@@ -276,7 +276,7 @@ public sealed partial class SlnmapQueries
             foreach (var request in requests)
             {
                 string attributes = AttributesOf(request, source);
-                builder.AppendLine($"  {ShortName(request)}{LocationSuffix(request, source)}{CodeSeparator}{(attributes.Length > 0 ? attributes : "no attribute")}");
+                builder.AppendLine($"  {ShortName(request)}{LocationSuffix(request, source)}{CodeSeparator}{(attributes.Length > 0 ? attributes : NothingIn(request, source, "no attribute"))}");
                 foreach (var handle in withChecks ? await HandleMethodsOfAsync(request, cancellationToken).ConfigureAwait(false) : [])
                 {
                     int before = builder.Length;
@@ -293,9 +293,10 @@ public sealed partial class SlnmapQueries
 
                     // Silence reads like "no check", and the check is often in what the handler hands the work to.
                     var next = await HandedToAsync(handle, request, cancellationToken).ConfigureAwait(false);
+                    string nothing = NothingIn(handle, source, "no check found in the handler");
                     builder.AppendLine(next.Count == 0
-                        ? "    no check found in the handler"
-                        : $"    no check found in the handler; it goes on to {string.Join(", ", next.Take(4).Select(n => ShortName(n) + LocationSuffix(n, source)))}");
+                        ? $"    {nothing}"
+                        : $"    {nothing}; it goes on to {string.Join(", ", next.Take(4).Select(n => ShortName(n) + LocationSuffix(n, source)))}");
                 }
             }
         }
@@ -401,6 +402,10 @@ public sealed partial class SlnmapQueries
 
     private static string AttributesOf(SymbolNode node, LineResolver source) =>
         string.Join(' ', SourceLinesOf(node, source).Lines.Select(static l => l.Text.Trim()).TakeWhile(static t => t.StartsWith('[')));
+
+    /// <summary>What to say where a declaration shows nothing: "none" only when its code was there to look at.</summary>
+    private static string NothingIn(SymbolNode node, LineResolver source, string none) =>
+        SourceLinesOf(node, source).Lines.Count > 0 ? none : "its code could not be read";
 
     private static string AppendChecks(StringBuilder builder, SymbolNode member, LineResolver source, int cap)
     {

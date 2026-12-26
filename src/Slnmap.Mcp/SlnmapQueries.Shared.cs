@@ -153,6 +153,6 @@ public sealed partial class SlnmapQueries
 
     private static string LocationSuffix(SymbolNode node, LineResolver resolver) =>
         node.FilePath is { } file
-            ? $" — {file}:{resolver.LineOf(file, node.Span?.Start ?? 0)}"
+            ? node.Span == LiveGraphStore.Gone ? $" — no longer written in {file}" : $" — {file}:{resolver.LineOf(file, node.Span?.Start ?? 0)}"
             : " — (no source location)";
 }

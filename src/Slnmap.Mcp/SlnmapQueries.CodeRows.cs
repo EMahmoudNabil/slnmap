@@ -33,6 +33,11 @@ public sealed partial class SlnmapQueries
         var meta = await _store.GetMetaAsync(cancellationToken).ConfigureAwait(false);
         bool markup = new[] { MetaKeys.RazorFilesDetected, MetaKeys.RazorPagesNotModeled }
             .Any(key => meta.TryGetValue(key, out string? count) && count is not ("0" or ""));
+        if (_store is LiveGraphStore live && live.Changes.Files.Keys.Any(static f => f.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)))
+        {
+            return "The compiler bound each reference, as the C# code was when the graph was built; the files changed since are not compiled.";
+        }
+
         return markup
             ? "The compiler bound each reference in the C# code. Razor markup is not analyzed: search .razor and .cshtml files as text."
             : $"Complete for the C# code{(cutOff ? " down to that depth" : string.Empty)}: the compiler bound each reference, so a text search can only add comments and strings.";
@@ -117,7 +122,7 @@ public sealed partial class SlnmapQueries
 
         int NumberAt(int offset) => int.Parse(source.LineOf(file, Math.Min(offset, source.LengthOf(file))), CultureInfo.InvariantCulture);
         int at = NumberAt(reference.SpanStart);
-        bool inMember = string.Equals(row.User.FilePath, file, StringComparison.Ordinal);
+        bool inMember = span != LiveGraphStore.Gone && string.Equals(row.User.FilePath, file, StringComparison.Ordinal);
         int start = inMember ? NumberAt(span.Start) : at;
         int first = inMember ? Math.Max(start, at - context) : at - context;
         int last = Math.Min(inMember ? NumberAt(span.End) : lines.Length, at + context);

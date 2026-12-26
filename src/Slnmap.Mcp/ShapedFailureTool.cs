@@ -18,6 +18,7 @@ internal sealed class ShapedFailureTool : DelegatingMcpServerTool
     private readonly IGraphStore? _store;
     private readonly GitHeadCache? _heads;
     private readonly bool _fullOutput;
+    private readonly LiveGraphStore? _live;
 
     /// <param name="store">
     /// The graph store, used to prefix every successful answer with the not-restored warning when
@@ -32,6 +33,7 @@ internal sealed class ShapedFailureTool : DelegatingMcpServerTool
         : base(innerTool)
     {
         _store = store;
+        _live = store as LiveGraphStore;
         _heads = heads;
         _fullOutput = fullOutput;
     }
@@ -47,7 +49,13 @@ internal sealed class ShapedFailureTool : DelegatingMcpServerTool
 
         try
         {
+            if (_live is not null)
+            {
+                await RefreshAsync(_live, cancellationToken).ConfigureAwait(false);
+            }
+
             var result = await base.InvokeAsync(request, cancellationToken).ConfigureAwait(false);
+            AddChangeNote(result, request.Params?.Arguments);
             await CompactAsync(result, cancellationToken).ConfigureAwait(false);
             return await WithNotesAsync(result, cancellationToken).ConfigureAwait(false);
         }
@@ -64,6 +72,32 @@ internal sealed class ShapedFailureTool : DelegatingMcpServerTool
             return Failure(ToolFailure.InternalError(
                 $"'{ProtocolTool.Name}' failed unexpectedly while executing. The call was well-formed — retry once; "
                 + "if it persists, the graph database may be missing or corrupt: re-run 'slnmap analyze' and try again."));
+        }
+    }
+
+    /// <summary>Failing to look at the files never fails the call: the graph still answers, as it was built.</summary>
+    private static async Task RefreshAsync(LiveGraphStore live, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await live.RefreshAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            Console.Error.WriteLine($"[slnmap] could not compare the files with the graph: {e.Message}");
+        }
+    }
+
+    /// <summary>Puts <see cref="ChangeNote"/> before a prose answer; it is shortened together with the answer.</summary>
+    private void AddChangeNote(CallToolResult result, IEnumerable<KeyValuePair<string, System.Text.Json.JsonElement>>? arguments)
+    {
+        if (_live is not null
+            && result.IsError != true
+            && result.Content is [TextContentBlock first, ..]
+            && !ToolFailure.IsFailurePayload(first.Text)
+            && ChangeNote.For(_live.Changes, arguments, first.Text) is { } note)
+        {
+            first.Text = note + Environment.NewLine + Environment.NewLine + first.Text;
         }
     }
 
@@ -104,7 +138,7 @@ internal sealed class ShapedFailureTool : DelegatingMcpServerTool
         var queries = new SlnmapQueries(_store);
         var notes = new List<string>(2);
         if (_heads is not null
-            && await ReadNoteAsync("stale-graph", () => queries.StaleGraphNoteAsync(_heads, cancellationToken)).ConfigureAwait(false) is { } stale)
+            && await ReadNoteAsync("stale-graph", () => queries.StaleGraphNoteAsync(_heads, _live?.Changes, cancellationToken)).ConfigureAwait(false) is { } stale)
         {
             notes.Add(stale);
         }
