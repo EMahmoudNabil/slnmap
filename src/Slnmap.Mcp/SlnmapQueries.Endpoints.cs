@@ -203,7 +203,7 @@ public sealed partial class SlnmapQueries
             }
             else
             {
-                builder.AppendLine("Use list_endpoints to browse all routes, optionally filtered by prefix.");
+                builder.AppendLine("Use list_endpoints to browse all routes, optionally filtered by prefix (a tool of 'slnmap serve --tools all'), or explain with \"/api/route/*\" for one feature.");
             }
 
             await AppendRouteConventionNoteAsync(builder, cancellationToken).ConfigureAwait(false);

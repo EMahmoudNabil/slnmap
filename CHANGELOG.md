@@ -2,6 +2,16 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
+## Unreleased
+
+### Changed
+
+- **`slnmap serve` offers the six tools for daily work by default** (`find_symbol`, `find_usages`, `impact_analysis`,
+  `find_implementations`, `find_endpoint`, `explain`), what `--tools core` did before. An agent pays for every tool definition
+  on every request, and the measurements of 0.21.0 and 0.22.0 were made with these six. **If you use one of the other fourteen,
+  register the server with `slnmap serve --tools all`.** The server's instructions say what they answer and how to get them.
+  `slnmap serve --full`, for scripts, still offers every tool.
+
 ## 0.22.0
 
 Answers follow the files as they are being edited, the graph brings itself up to date, and `explain` knows the rules

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Reflection;
 using System.Text.Json;
 using Slnmap.Mcp;
 using Xunit;
@@ -64,7 +65,7 @@ public sealed class McpStdioErrorShapeTests : IClassFixture<AnalyzedFixtureGraph
     [Fact]
     public async Task UnknownParameterOnOptionalOnlyTool_IsNoLongerSilentlyIgnored()
     {
-        using var server = StartServer(_fixture.Store.DatabasePath);
+        using var server = StartServer(_fixture.Store.DatabasePath, "--tools", "all");
         await server.InitializeAsync();
 
         // Used to return the FULL unfiltered map as if the filter had applied — the field story's
@@ -257,15 +258,52 @@ public sealed class McpStdioErrorShapeTests : IClassFixture<AnalyzedFixtureGraph
     [Fact]
     public async Task CoreTools_AreTheOnlyOnesOffered_AndTheServerSaysWhenToUseThem()
     {
-        using var core = StartServer(_fixture.Store.DatabasePath, "--tools", "core");
+        using var core = StartServer(_fixture.Store.DatabasePath);
         var initialized = await core.InitializeAsync();
-        Assert.Equal(McpServerHost.Instructions, initialized.GetProperty("result").GetProperty("instructions").GetString());
+        Assert.Equal(McpServerHost.Instructions + McpServerHost.MoreTools, initialized.GetProperty("result").GetProperty("instructions").GetString());
         Assert.Equal(McpServerHost.CoreTools.Order(StringComparer.Ordinal), (await core.ToolNamesAsync()).Order(StringComparer.Ordinal));
 
-        using var all = StartServer(_fixture.Store.DatabasePath);
-        await all.InitializeAsync();
-        Assert.True((await all.ToolNamesAsync()).Count > McpServerHost.CoreTools.Count);
+        using var all = StartServer(_fixture.Store.DatabasePath, "--tools", "all");
+        initialized = await all.InitializeAsync();
+        Assert.Equal(McpServerHost.Instructions, initialized.GetProperty("result").GetProperty("instructions").GetString());
+        Assert.Equal(AllTools, (await all.ToolNamesAsync()).Order(StringComparer.Ordinal));
     }
+
+    [Theory]
+    [InlineData(true, "--full")]
+    [InlineData(true, "--full", "--tools", "all")]
+    [InlineData(false, "--full", "--tools", "core")]
+    [InlineData(false, "--tools", "core")]
+    public async Task Scripts_ThatReadFullAnswers_KeepEveryTool_UnlessTheyAskForTheSix(bool every, params string[] options)
+    {
+        using var server = StartServer(_fixture.Store.DatabasePath, options);
+        await server.InitializeAsync();
+        Assert.Equal(every ? AllTools : McpServerHost.CoreTools.Order(StringComparer.Ordinal), (await server.ToolNamesAsync()).Order(StringComparer.Ordinal));
+    }
+
+    /// <summary>An agent that has only the six must not be sent to one of the others without being told where it is.</summary>
+    [Fact]
+    public void WhatTheSixSayAboutThemselves_NamesNoToolThatIsNotOffered()
+    {
+        var others = AllTools.Except(McpServerHost.CoreTools).ToList();
+        Assert.Equal(14, others.Count);
+        foreach (var tool in Tools().Where(static t => McpServerHost.CoreTools.Contains(t.Name)))
+        {
+            Assert.DoesNotContain(others, other => tool.Texts.Any(text => text.Contains(other, StringComparison.Ordinal)));
+        }
+
+        Assert.DoesNotContain(others, static other => (McpServerHost.Instructions + McpServerHost.MoreTools).Contains(other, StringComparison.Ordinal));
+    }
+
+    private static IEnumerable<string> AllTools => Tools().Select(static t => t.Name).Order(StringComparer.Ordinal);
+
+    private static IEnumerable<(string Name, List<string> Texts)> Tools() =>
+        from method in typeof(McpServerHost).Assembly.GetTypes().SelectMany(static t => t.GetMethods())
+        let tool = method.GetCustomAttribute<ModelContextProtocol.Server.McpServerToolAttribute>()
+        where tool is not null
+        select (tool.Name!, method.GetParameters().Select(static p => p.GetCustomAttribute<System.ComponentModel.DescriptionAttribute>())
+            .Append(method.GetCustomAttribute<System.ComponentModel.DescriptionAttribute>())
+            .Select(static d => d?.Description ?? string.Empty).ToList());
 
     private static StdioServer StartServer(string databasePath, params string[] more)
     {

@@ -993,8 +993,8 @@ var fullOutputOption = new Option<bool>("--full")
 
 var toolsOption = new Option<string>("--tools")
 {
-    Description = "Which tools to offer: 'core' (the six for daily work; an agent pays for every tool definition on every request) or 'all'.",
-    DefaultValueFactory = _ => "all",
+    Description = "Which tools to offer: 'core' (the six for daily work; an agent pays for every tool definition on every request) or 'all'. " +
+        "Default: 'core', and 'all' with --full.",
 };
 toolsOption.AcceptOnlyFromAmong("core", "all");
 
@@ -1044,8 +1044,11 @@ serveCommand.SetAction(async (parseResult, cancellationToken) =>
         }
     }
 
+    // Scripts read --full and call any tool; an agent pays for the definitions of the ones it never calls.
+    bool fullOutput = parseResult.GetValue(fullOutputOption);
+    bool allTools = parseResult.GetValue(toolsOption) is { } tools ? tools == "all" : fullOutput;
     await McpServerHost.RunAsync(
-        store, parseResult.GetValue(fullOutputOption), parseResult.GetValue(toolsOption) != "core",
+        store, fullOutput, allTools,
         parseResult.GetValue(autoUpdateOption) ? store.DatabasePath : null, cancellationToken).ConfigureAwait(false);
     return 0;
 });
