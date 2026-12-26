@@ -188,6 +188,175 @@ public sealed class ExplainSliceTests : IDisposable
     }
 
     [Fact]
+    public async Task Entity_SaysWhatADeleteDoesToTheOnesThatPointToIt()
+    {
+        AddNoteConfiguration();
+        await using var test = await TestGraph.CreateAsync(FileGraph(noteConfiguration: true));
+
+        string result = await test.Queries.ExplainAsync("StoredFile");
+
+        Assert.Contains("Rules of the database: every query is filtered by !f.IsDeleted", result, StringComparison.Ordinal);
+        Assert.Matches(@"  FileNote: StoredFileId, File — \S+ -> Restrict\r?\n", result);
+        Assert.Contains("On delete: Restrict = its delete fails while one is there.", result, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Entity_TakesItsKeysFromTheLastMigration()
+    {
+        AddNoteConfiguration();
+        var graph = FileGraph(noteConfiguration: true);
+        AddSnapshot(graph, """
+            modelBuilder.Entity("App.StoredFile", b => { b.HasIndex("Path").IsUnique(); });
+            modelBuilder.Entity("App.FileNote", b =>
+                {
+                    b.HasOne("App.StoredFile", "File").WithMany().HasForeignKey("StoredFileId").OnDelete(DeleteBehavior.Cascade);
+                });
+            modelBuilder.Entity("App.FileShare", b => { b.HasOne("App.StoredFile", null).WithMany().HasForeignKey("SharedId"); });
+            """);
+        await using var test = await TestGraph.CreateAsync(graph);
+
+        string result = await test.Queries.ExplainAsync("StoredFile");
+
+        Assert.Contains("Rules of the database: unique (Path); every query is filtered by !f.IsDeleted", result, StringComparison.Ordinal);
+        Assert.Contains("Entities that point to it (2):", result, StringComparison.Ordinal);
+        Assert.Matches(@"  FileNote: StoredFileId, File — \S+ -> Cascade in the last migration, Restrict written\r?\n", result);
+
+        // A key without a property in the code: only the migration knows it.
+        Assert.Matches(@"  FileShare: SharedId -> ClientSetNull\r?\n", result);
+        Assert.Contains("from the last migration (AppSnapshot — ", result, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Entity_DoesNotTakeANameForAKey()
+    {
+        var graph = FileGraph();
+        AddSnapshot(graph, """
+            modelBuilder.Entity("App.StoredFile", b => { });
+            modelBuilder.Entity("App.FileNote", b => { b.HasOne("App.OtherFile", "File").WithMany().HasForeignKey("StoredFileId"); });
+            """);
+        await using var test = await TestGraph.CreateAsync(graph);
+
+        Assert.DoesNotContain("Entities that point to it", await test.Queries.ExplainAsync("StoredFile"), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("DELETE /api/files/{id}")]
+    [InlineData("/api/files/*")]
+    public async Task AWrite_ComesWithTheRulesOfItsEntityAndTheStatusOfWhatItThrows(string target)
+    {
+        var graph = FileGraph(writes: true);
+        AddExceptionHandler(graph);
+        await using var test = await TestGraph.CreateAsync(graph);
+
+        string result = await test.Queries.ExplainAsync(target);
+
+        Assert.Contains("Rules of the entities it writes (1); explain of an entity adds what its delete does to others:", result, StringComparison.Ordinal);
+        Assert.Contains($"  StoredFile — {AppFile}:", result, StringComparison.Ordinal);
+        Assert.Contains(": every query is filtered by !f.IsDeleted", result, StringComparison.Ordinal);
+
+        // Thrown by the helper and by the step around every request; the base of an exception counts for it.
+        Assert.Matches(@"HTTP status of what is thrown, from Errors — \S+: ForbiddenAccessException 403; no case for InvalidOperationException\r?\n", result);
+    }
+
+    [Fact]
+    public async Task AWrittenEntityWithoutRules_IsNamedAsSuch()
+    {
+        _files = _files.Replace("=> builder.HasQueryFilter(f => !f.IsDeleted);", "=> builder.HasKey(f => f.Id);", StringComparison.Ordinal);
+        await using var test = await TestGraph.CreateAsync(FileGraph(writes: true));
+
+        Assert.Contains(
+            "Rules of the entities it writes: no unique index, row version, check or filter found for StoredFile.",
+            await test.Queries.ExplainAsync("DELETE /api/files/{id}"), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AMethodTooLongToShow_ComesWithWhatItRefuses()
+    {
+        var graph = FileGraph(longCode: "    if (file.IsLocked)\n    {\n        throw new ConflictException(\"locked\");\n    }");
+        AddExceptionHandler(graph);
+        await using var test = await TestGraph.CreateAsync(graph);
+
+        string result = await test.Queries.ExplainAsync("DELETE /api/files/{id}");
+
+        Assert.Contains("(47 lines)" + Environment.NewLine + "    43 | if (file.IsLocked) throw new ConflictException(\"locked\")", result, StringComparison.Ordinal);
+        Assert.DoesNotContain("step 20", result, StringComparison.Ordinal);
+
+        Assert.Contains(": ConflictException 409, ForbiddenAccessException 403; no case for InvalidOperationException", result, StringComparison.Ordinal);
+
+        // A method that is no request: what it throws counts, the step around every request does not.
+        string method = await test.Queries.ExplainAsync("Long.RunAsync");
+        Assert.Matches(@"HTTP status of what is thrown, from Errors — \S+: ConflictException 409\r?\n", method);
+    }
+
+    [Fact]
+    public async Task AMethodThatUsesTheSameThings_IsNamed_AndOneThatOnlySharesTheCommonOnesIsNot()
+    {
+        var graph = FileGraph();
+        SymbolNode Method(string fqn, NodeKind kind = NodeKind.Method)
+        {
+            var node = SymbolNode.Create(kind, fqn.Split('(')[0].Split('.')[^1], fqn, AppFile, new SourceSpan(0, 1));
+            graph.AddNode(node);
+            return node;
+        }
+
+        var approve = Method("App.Closing.Approve()");
+        var reject = Method("App.Closing.Reject()");
+        var part = Method("App.Closing.Part()");
+        var other = Method("App.Billing.Pay()");
+        var used = Enumerable.Range(0, 12).Select(i => Method($"App.Rules.Rule{i}()")).ToList();
+        Build.Edge(graph, approve, part, RelationshipKind.Calls);
+        foreach (var rule in used)
+        {
+            Build.Edge(graph, approve, rule, RelationshipKind.Calls);
+            Build.Edge(graph, part, rule, RelationshipKind.Calls);
+        }
+
+        foreach (var rule in used.Take(10))
+        {
+            Build.Edge(graph, reject, rule, RelationshipKind.Calls);
+        }
+
+        foreach (int i in Enumerable.Range(0, 60))
+        {
+            Build.Edge(graph, other, i < 8 ? used[i] : Method($"App.Billing.Step{i}()"), RelationshipKind.Calls);
+        }
+
+        await using var test = await TestGraph.CreateAsync(graph);
+
+        string result = await test.Queries.ExplainAsync("Closing.Approve");
+
+        Assert.Contains("Does much the same as Closing.Approve, so a fix or a new rule may be due there too: Closing.Reject — ", result, StringComparison.Ordinal);
+        Assert.Contains("(shares 10 of the 10 things it uses)", result, StringComparison.Ordinal);
+        Assert.DoesNotContain("Billing.Pay", result, StringComparison.Ordinal);
+
+        // What it calls is a part of it, named as such.
+        Assert.DoesNotContain("Closing.Part — " + AppFile + ":1 (shares", result, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task TwoClassesThatDecideIt_AreBothNamed()
+    {
+        var graph = FileGraph();
+        AddExceptionHandler(graph);
+        AddClassWithBase(
+            graph, "OtherErrors", "Microsoft.AspNetCore.Diagnostics.IExceptionHandler", ExternalBaseKinds.Interface,
+            "int StatusOf(Exception e) => e switch { ForbiddenAccessException => 404, _ => 500 };");
+        await using var test = await TestGraph.CreateAsync(graph);
+
+        string result = await test.Queries.ExplainAsync("DELETE /api/files/{id}");
+
+        Assert.Matches(@"HTTP status of what is thrown, from Errors — \S+, OtherErrors — \S+: ForbiddenAccessException 403 or 404; no case", result);
+    }
+
+    [Fact]
+    public async Task WithoutAClassThatDecidesIt_NoStatusIsGuessed()
+    {
+        await using var test = await TestGraph.CreateAsync(FileGraph());
+
+        Assert.DoesNotContain("HTTP status", await test.Queries.ExplainAsync("DELETE /api/files/{id}"), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task FrontendCall_LeadsToItsCallersAndPages()
     {
         var graph = FileGraph();
@@ -240,6 +409,35 @@ public sealed class ExplainSliceTests : IDisposable
         Assert.Contains(" | if (!_user.HasPermission(attribute.Permission)) throw new ForbiddenAccessException()", result, StringComparison.Ordinal);
     }
 
+    private void AddNoteConfiguration() => _files += """
+
+        public class FileNoteConfiguration : IEntityTypeConfiguration<FileNote>
+        {
+            public void Configure(EntityTypeBuilder<FileNote> builder)
+            {
+                builder.HasOne(n => n.File).WithMany().HasForeignKey(n => n.StoredFileId).OnDelete(DeleteBehavior.Restrict);
+            }
+        }
+        // end
+        """.ReplaceLineEndings("\n");
+
+    private void AddSnapshot(CodeGraph graph, string body) => AddClassWithBase(
+        graph, "AppSnapshot", "Microsoft.EntityFrameworkCore.Infrastructure.ModelSnapshot", ExternalBaseKinds.BaseClass, body);
+
+    private void AddExceptionHandler(CodeGraph graph) => AddClassWithBase(
+        graph, "Errors", "Microsoft.AspNetCore.Diagnostics.IExceptionHandler", ExternalBaseKinds.Interface,
+        "int StatusOf(Exception e) => e switch { ForbiddenAccessException => 403, ConflictException => 409, _ => 500 };");
+
+    private void AddClassWithBase(CodeGraph graph, string name, string definition, string kind, string body)
+    {
+        string path = Path.Combine(_directory, "App", name + ".cs").Replace('\\', '/');
+        string code = $"public class {name}\n{{\n{body.ReplaceLineEndings("\n")}\n}}";
+        File.WriteAllText(path, code);
+        var node = SymbolNode.Create(NodeKind.Class, name, "App." + name, path, new SourceSpan(0, code.Length));
+        graph.AddNode(node);
+        graph.AddExternalBase(new ExternalBase(node.Id, definition, definition[..definition.LastIndexOf('.')], "Lib", kind, path, 1));
+    }
+
     private void AddFrontend(CodeGraph graph, string? hook = null)
     {
         const string service = "export const fileService = {\n  async remove(\n    id: number\n  ): Promise<void> {\n    await http.delete(`/files/${id}`)\n  }\n}\n";
@@ -265,12 +463,12 @@ public sealed class ExplainSliceTests : IDisposable
         Build.Edge(graph, page, useFiles, RelationshipKind.UsesHook);
     }
 
-    private CodeGraph FileGraph(string guardCall = "EnsureOpen(request")
+    private CodeGraph FileGraph(string guardCall = "EnsureOpen(request", bool noteConfiguration = false, bool writes = false, string? longCode = null)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(AppFile)!);
         File.WriteAllText(AppFile, _files);
         string longFile = Path.Combine(_directory, "App", "Long.cs").Replace('\\', '/');
-        string body = "public static async Task RunAsync()\n{\n" + string.Join('\n', Enumerable.Range(1, 40).Select(static i => $"    // step {i}")) + "\n}";
+        string body = "public static async Task RunAsync()\n{\n" + string.Join('\n', Enumerable.Range(1, 40).Select(static i => $"    // step {i}")) + (longCode is null ? string.Empty : "\n" + longCode) + "\n}";
         File.WriteAllText(longFile, body);
 
         var graph = new CodeGraph();
@@ -291,6 +489,7 @@ public sealed class ExplainSliceTests : IDisposable
         var save = Add(graph, NodeKind.Method, "App.IDb.SaveAsync()", "Task<int> SaveAsync();", "\n");
         var set = Add(graph, NodeKind.Property, "App.IDb.Files", "DbSet<StoredFile> Files", "\n");
         var context = Add(graph, NodeKind.Interface, "App.IDb", "public interface IDb", "\npublic class FileNote\n");
+        Add(graph, NodeKind.Class, "App.FileNote", "public class FileNote\n", "\npublic class FileNoteDto");
         var noteSet = Add(graph, NodeKind.Property, "App.IDb.Notes", "DbSet<FileNote> Notes", "\n");
         Add(graph, NodeKind.Property, "App.FileNote.StoredFileId", "public int StoredFileId { get; set; }\n", "\n");
         var noteFile = Add(graph, NodeKind.Property, "App.FileNote.File", "public StoredFile File", "\n");
@@ -327,6 +526,17 @@ public sealed class ExplainSliceTests : IDisposable
         Base(deleteHandler, "Mediator.IRequestHandler<TRequest, TResponse>", "Mediator.IRequestHandler<App.DeleteFile, int>");
         Base(step, "Mediator.IPipelineBehavior<TMessage, TResponse>", "Mediator.IPipelineBehavior<TRequest, TResponse>");
         Base(configuration, "Microsoft.EntityFrameworkCore.IEntityTypeConfiguration<TEntity>", "Microsoft.EntityFrameworkCore.IEntityTypeConfiguration<App.StoredFile>");
+        if (noteConfiguration)
+        {
+            var notes = Add(graph, NodeKind.Class, "App.FileNoteConfiguration", "public class FileNoteConfiguration", "\n// end");
+            Base(notes, "Microsoft.EntityFrameworkCore.IEntityTypeConfiguration<TEntity>", "Microsoft.EntityFrameworkCore.IEntityTypeConfiguration<App.FileNote>");
+        }
+
+        if (writes)
+        {
+            Build.Edge(graph, deleteHandle, set, RelationshipKind.Writes);
+        }
+
         return graph;
     }
 

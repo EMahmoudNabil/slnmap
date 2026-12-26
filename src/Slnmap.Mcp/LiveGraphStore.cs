@@ -96,6 +96,11 @@ public sealed class LiveGraphStore : IGraphStore
         IReadOnlyCollection<string> nodeIds, EdgeDirection direction, RelationshipKind kind, CancellationToken cancellationToken = default) =>
         await EdgesAsync(await _graph.GetEdgesAsync(nodeIds, direction, kind, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
 
+    /// <summary>As the last analysis has them: which of them an edit removed is known by their places, and nobody asks for those here.</summary>
+    public Task<IReadOnlyList<(string SourceId, string TargetId)>> GetEdgeEndsAsync(
+        IReadOnlyCollection<string> nodeIds, EdgeDirection direction, IReadOnlyCollection<RelationshipKind> kinds, CancellationToken cancellationToken = default) =>
+        _graph.GetEdgeEndsAsync(nodeIds, direction, kinds, cancellationToken);
+
     public async Task<IReadOnlyList<ExternalCall>> GetExternalCallsAsync(string prefix, CancellationToken cancellationToken = default) =>
         Facts(await _graph.GetExternalCallsAsync(prefix, cancellationToken).ConfigureAwait(false), static f => (f.FilePath, f.SpanStart), static (f, at) => f with { SpanStart = at });
 

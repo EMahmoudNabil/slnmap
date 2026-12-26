@@ -48,6 +48,42 @@ public sealed class SqliteGraphStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task EdgeEnds_GiveEachPairOnce_LikeTheEdgesThemselves()
+    {
+        var graph = new CodeGraph();
+        var all = Enumerable.Range(0, 1200).Select(static i => Type($"T{i}")).ToList();
+        all.ForEach(n => graph.AddNode(n));
+        for (int i = 1; i < all.Count; i++)
+        {
+            graph.AddEdge(new RelationshipEdge(all[i].Id, all[i / 2].Id, RelationshipKind.Calls));
+            graph.AddEdge(new RelationshipEdge(all[i].Id, all[i / 2].Id, RelationshipKind.References));
+            graph.AddEdge(new RelationshipEdge(all[i].Id, all[i / 3].Id, RelationshipKind.Implements));
+        }
+
+        await using var sqlite = NewStore();
+        await sqlite.SaveAsync(graph, [], NoMeta);
+        IGraphStore store = sqlite;
+
+        // More nodes than one statement takes, some of them twice.
+        string[] ids = [.. all.Select(static n => n.Id), .. all.Take(10).Select(static n => n.Id)];
+        RelationshipKind[] kinds = [RelationshipKind.Calls, RelationshipKind.References];
+        foreach (var direction in new[] { EdgeDirection.Incoming, EdgeDirection.Outgoing })
+        {
+            var ends = await store.GetEdgeEndsAsync(ids, direction, kinds);
+            Assert.Equal(1199, ends.Count);
+            var expected = new HashSet<(string, string)>();
+            foreach (var kind in kinds)
+            {
+                expected.UnionWith((await store.GetEdgesAsync(ids, direction, kind)).Select(static e => (e.SourceId, e.TargetId)));
+            }
+
+            Assert.True(expected.SetEquals(ends));
+        }
+
+        Assert.Empty(await store.GetEdgeEndsAsync([], EdgeDirection.Incoming, kinds));
+    }
+
+    [Fact]
     public async Task Save_RoundTripsNodesEdgesFilesAndMeta()
     {
         var graph = new CodeGraph();

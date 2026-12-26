@@ -160,6 +160,26 @@ public partial interface IGraphStore : IAsyncDisposable
     }
 
     /// <summary>
+    /// Only which nodes the edges of <paramref name="kinds"/> touching any of <paramref name="nodeIds"/> connect, each pair
+    /// once: for a question about many edges and none of their places.
+    /// </summary>
+    async Task<IReadOnlyList<(string SourceId, string TargetId)>> GetEdgeEndsAsync(
+        IReadOnlyCollection<string> nodeIds,
+        EdgeDirection direction,
+        IReadOnlyCollection<RelationshipKind> kinds,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(kinds);
+        var ends = new HashSet<(string, string)>();
+        foreach (var kind in kinds)
+        {
+            ends.UnionWith((await GetEdgesAsync(nodeIds, direction, kind, cancellationToken).ConfigureAwait(false)).Select(static e => (e.SourceId, e.TargetId)));
+        }
+
+        return [.. ends];
+    }
+
+    /// <summary>
     /// Transitively reaches nodes connected to <paramref name="startId"/> along dependency edges
     /// (every kind except structural <see cref="RelationshipKind.Contains"/>), via a recursive query
     /// over the edge table. <see cref="EdgeDirection.Incoming"/> yields dependents ("what breaks if
