@@ -4,7 +4,7 @@ All notable changes to Slnmap are documented here. Versions follow [SemVer](http
 
 ## Unreleased
 
-Fewer round trips for an agent: an answer now carries what the agent would otherwise open a file for.
+Answers now carry the code around each result, not only its place.
 
 ### Added
 
