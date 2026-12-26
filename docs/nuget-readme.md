@@ -59,6 +59,9 @@ warm, and re-analyze on every file save — a one-file change lands in the datab
 second on a 10-project solution, and a `slnmap serve` running beside it keeps answering from the
 same file, so your agent's answers stay fresh while you type.
 
+And `slnmap update`: brings the graph up to the files you edited in seconds, without a new analysis;
+`slnmap serve --auto-update` runs it by itself.
+
 And `slnmap analyze-ts` (v0.11.0): adds TypeScript/React frontend HTTP call sites to the same
 graph — resolved route templates and an honestly-labeled unresolved bucket, six named reasons,
 never a guess. Requires Node 18+; the extractor itself is fetched via `npx` automatically.

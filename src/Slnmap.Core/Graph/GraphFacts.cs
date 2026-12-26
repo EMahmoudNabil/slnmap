@@ -196,6 +196,19 @@ public static class DisclosureKinds
     /// </summary>
     public const string DeclaredInSeveralProjects = "declared_in_several_projects";
 
+    /// <summary>
+    /// A type of which other files declare a part too. Shown nowhere: it tells an update which files belong
+    /// together, also when a part has no members. Detail: the node id of the type.
+    /// </summary>
+    public const string PartialType = "partial_type";
+
+    /// <summary>
+    /// A name in a file that binds to nothing it may use: the file was saved before what it uses was written.
+    /// Shown nowhere; an update reads such a file again when something of that name is declared. Not kept for
+    /// a project that is not restored. Detail: the name.
+    /// </summary>
+    public const string UnresolvedName = "unresolved_name";
+
     /// <summary>Formats a <see cref="ProjectNotRestored"/> detail.</summary>
     public static string ProjectNotRestoredDetail(string projectName, string reason) =>
         $"{projectName}\t{reason}";

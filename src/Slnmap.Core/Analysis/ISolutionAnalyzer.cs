@@ -23,7 +23,11 @@ public interface ISolutionAnalyzer
 /// The result of one analysis run: the graph, plus the file hashes needed to run
 /// incrementally next time.
 /// </summary>
-public sealed record AnalysisSnapshot(CodeGraph Graph, IReadOnlyList<FileRecord> Files, AnalysisStats Stats);
+public sealed record AnalysisSnapshot(CodeGraph Graph, IReadOnlyList<FileRecord> Files, AnalysisStats Stats)
+{
+    /// <summary>How the projects are built, for <c>slnmap update</c>: what its store keeps next to the graph. Null for a graph that was loaded.</summary>
+    public byte[]? Projects { get; init; }
+}
 
 /// <summary>Counters describing how much work an analysis run performed.</summary>
 /// <param name="UnresolvedEndpoints">Endpoint registrations whose route could not be resolved statically — counted, never guessed (each also surfaces a warning with its location and reason).</param>

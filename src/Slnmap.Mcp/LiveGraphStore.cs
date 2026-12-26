@@ -39,6 +39,10 @@ public sealed class LiveGraphStore : IGraphStore
     public async Task RefreshAsync(CancellationToken cancellationToken = default) =>
         _changes = await _reader.ReadAsync(_graph, cancellationToken).ConfigureAwait(false);
 
+    /// <summary>Whether the graph was built or updated again since the last <see cref="RefreshAsync"/>.</summary>
+    public async Task<bool> IsAnotherBuildAsync(CancellationToken cancellationToken = default) =>
+        _reader.Build is { } seen && seen != SourceChangeReader.BuildOf(await _graph.GetMetaAsync(cancellationToken).ConfigureAwait(false));
+
     /// <summary>The lines that are new or changed since the graph was built, read once for each state of the files.</summary>
     internal async Task<IReadOnlyList<WrittenLine>> LinesWrittenSinceAsync(CancellationToken cancellationToken)
     {

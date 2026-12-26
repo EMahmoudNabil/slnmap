@@ -15,4 +15,8 @@
     <PackageReference Include="Microsoft.CodeAnalysis.Workspaces.MSBuild" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Slnmap.Tests" />
+  </ItemGroup>
+
 </Project>

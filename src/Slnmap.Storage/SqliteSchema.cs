@@ -95,6 +95,11 @@ internal static class SqliteSchema
             lines        BLOB NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS projects (
+            id      INTEGER PRIMARY KEY CHECK (id = 1),
+            content BLOB NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS meta (
             key   TEXT PRIMARY KEY,
             value TEXT NOT NULL
