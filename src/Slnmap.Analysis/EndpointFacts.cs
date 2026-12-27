@@ -8,8 +8,10 @@ namespace Slnmap.Analysis;
 /// The outcome of classifying one Map* invocation. <see cref="None"/> (null) means the call is
 /// not an endpoint registration at all (an unrelated method that happens to be named Map*, or a
 /// forwarder's own body — the registration lives at the forwarder's call sites). A non-null
-/// result with a null <see cref="Template"/> is a real registration whose route could not be
+/// result with an <see cref="UnresolvedReason"/> is a real registration whose route could not be
 /// resolved statically: the caller must count it, never guess it.
+/// <see cref="Templates"/> holds one route, or one per group when the method that registers is called for
+/// several groups. Both are set when only some of those groups could be resolved.
 /// <see cref="Verbs"/> holds one verb for MapGet/MapPost/...; a <c>MapMethods</c> registration
 /// carries every statically known method in the modeled verb set, and
 /// <see cref="OutOfSetVerbs"/> the ones outside it (HEAD, OPTIONS, ...), each of which the caller
@@ -17,7 +19,7 @@ namespace Slnmap.Analysis;
 /// </summary>
 internal sealed record EndpointExtraction(
     IReadOnlyList<string> Verbs,
-    string? Template,
+    IReadOnlyList<string> Templates,
     ExpressionSyntax? HandlerExpression,
     string? UnresolvedReason)
 {
@@ -31,14 +33,20 @@ internal sealed record EndpointExtraction(
 /// verb name is used both by the framework's <c>MapGet("pattern", handler)</c> and by
 /// CleanArchitecture-style in-source extensions with the reversed <c>MapGet(handler, "pattern")</c>
 /// order. Everything here is deterministic-or-declared: a registration either resolves through
-/// compiler facts (constants, overload defaults, single-hop in-source forwarder folding, the
-/// leaf-class-guarded <c>GetType().Name</c> prefix convention) or is reported unresolved with a
-/// reason.
+/// compiler facts (constants, overload defaults, in-source forwarder folding, the leaf-class-guarded
+/// <c>GetType().Name</c> prefix convention, the constructor argument of a helper object, the calls of a
+/// private method) or is reported unresolved with a reason.
 /// </summary>
 internal static class EndpointFacts
 {
     private const int MaxResolutionDepth = 8;
     private const int MaxReceiverHops = 16;
+
+    /// <summary>What a step to the callers of a private method takes off the hops: a method that calls itself ends soon.</summary>
+    private const int CallerHopCost = 5;
+
+    /// <summary>A helper that calls a <c>Map*</c> extension that calls the framework: two steps, and one to spare.</summary>
+    private const int MaxForwarderDepth = 3;
     private const string MapMethodsName = "MapMethods";
 
     /// <summary>
@@ -49,8 +57,18 @@ internal static class EndpointFacts
     internal static readonly IReadOnlyList<string> ModeledVerbs = ["GET", "POST", "PUT", "DELETE", "PATCH"];
 
     /// <summary>
-    /// Classifies an invocation already known to resolve to a method named Map{Get,Post,Put,Delete,Patch}
-    /// or the framework's MapMethods.
+    /// Whether a call of this method can register an endpoint: the framework's Map*, or a method of the solution
+    /// that takes a text and a delegate. Cheap, because it is asked for every call; the body is read afterwards.
+    /// </summary>
+    public static bool MayRegister(IMethodSymbol method) =>
+        method.Name.StartsWith("Map", StringComparison.Ordinal)
+        || (method.Parameters.Length >= 2
+            && method.Parameters.Any(static p => p.Type.SpecialType == SpecialType.System_String)
+            && method.Parameters.Any(static p => IsDelegateLike(p.Type))
+            && SymbolFacts.IsInSource((method.ReducedFrom ?? method).OriginalDefinition));
+
+    /// <summary>
+    /// Classifies an invocation of a method that <see cref="MayRegister"/>.
     /// <paramref name="method"/> must be the symbol exactly as GetSymbolInfo returned it (reduced for
     /// extension-syntax calls), so its parameter list aligns with the syntactic argument list.
     /// </summary>
@@ -69,16 +87,13 @@ internal static class EndpointFacts
                 : null;
         }
 
-        if (!IsVerbName(method.Name))
-        {
-            return null;
-        }
-
-        var original = (method.ReducedFrom ?? method).OriginalDefinition;
+        var original = OriginalOf(method);
 
         if (IsFrameworkMapMethod(original))
         {
-            return ExtractFromFrameworkCall(invocation, method, original, model, cancellationToken);
+            return IsVerbName(original.Name)
+                ? ExtractFromFrameworkCall(invocation, method, original, model, cancellationToken)
+                : null;
         }
 
         if (!SymbolFacts.IsInSource(original))
@@ -101,30 +116,16 @@ internal static class EndpointFacts
         IReadOnlyList<string> verbs = isMapMethods ? [] : [VerbOf(original.Name)];
         if (!TryFindPatternAndHandlerParameters(asResolved, out var patternParam, out var handlerParam))
         {
-            return new EndpointExtraction(verbs, null, null,
+            return new EndpointExtraction(verbs, [], null,
                 $"unrecognized framework {original.Name} overload (no single string pattern + delegate handler parameter pair)");
         }
 
         var patternExpr = FindArgumentExpression(invocation, asResolved, patternParam.Name, out bool patternOmitted);
         var handlerExpr = FindArgumentExpression(invocation, asResolved, handlerParam.Name, out _);
 
-        // A framework Map* call whose pattern argument is a parameter of the enclosing method is a
-        // forwarder BODY, not a registration site. If the enclosing method is itself an extractable
-        // Map* forwarder, its call sites carry the registrations — skip the body silently to avoid
-        // double counting. Any other wrapper hides its call sites from the name prefilter entirely,
-        // so the body is the one place the gap can be surfaced: count it.
-        if (patternExpr is not null
-            && model.GetSymbolInfo(patternExpr, cancellationToken).Symbol is IParameterSymbol enclosingParam
-            && enclosingParam.ContainingSymbol is IMethodSymbol enclosingMethod)
+        if (IsForwarderBody(invocation, patternExpr, verbs, model, cancellationToken, out var body))
         {
-            if (IsVerbName(enclosingMethod.Name)
-                && TryGetForwarderShape(enclosingMethod.OriginalDefinition, model.Compilation, cancellationToken) is not null)
-            {
-                return null;
-            }
-
-            return new EndpointExtraction(verbs, null, null,
-                $"route pattern is a parameter of the enclosing method '{enclosingMethod.Name}' — registrations routed through this wrapper are not statically resolvable");
+            return body;
         }
 
         string? pattern = patternOmitted
@@ -132,7 +133,7 @@ internal static class EndpointFacts
             : patternExpr is null ? null : TryResolveRoutePattern(patternExpr, model, scope: null, MaxResolutionDepth, cancellationToken);
         if (pattern is null)
         {
-            return new EndpointExtraction(verbs, null, handlerExpr,
+            return new EndpointExtraction(verbs, [], handlerExpr,
                 $"route pattern does not resolve to a compile-time string ({Describe(patternExpr)})");
         }
 
@@ -144,13 +145,13 @@ internal static class EndpointFacts
                 : null;
             if (methodsExpr is null || TryResolveHttpMethods(methodsExpr, model, MaxResolutionDepth, cancellationToken) is not { } methods)
             {
-                return new EndpointExtraction(verbs, null, handlerExpr,
+                return new EndpointExtraction(verbs, [], handlerExpr,
                     $"HTTP methods of {MapMethodsName} do not resolve to compile-time strings ({Describe(methodsExpr)})");
             }
 
             if (methods.Count == 0)
             {
-                return new EndpointExtraction(verbs, null, handlerExpr,
+                return new EndpointExtraction(verbs, [], handlerExpr,
                     $"{MapMethodsName} with an empty HTTP method list accepts every method — outside the modeled verb set ({string.Join('/', ModeledVerbs)})");
             }
 
@@ -158,12 +159,43 @@ internal static class EndpointFacts
             outOfSet = methods.Where(m => !ModeledVerbs.Contains(m, StringComparer.Ordinal)).ToList();
         }
 
-        if (!TryResolveGroupPrefix(ReceiverOf(invocation, asResolved), model, scope: null, MaxReceiverHops, cancellationToken, out string? prefix, out string? prefixReason))
+        var prefixes = TraceGroupPrefix(ReceiverOf(invocation, asResolved), model, scope: null, MaxReceiverHops, cancellationToken);
+        return new EndpointExtraction(verbs, Compose(prefixes, pattern), handlerExpr, prefixes.Reason) { OutOfSetVerbs = outOfSet };
+    }
+
+    private static List<string> Compose(GroupPrefixes prefixes, string pattern) =>
+        [.. prefixes.Values.Select(prefix => ComposeTemplate(prefix, pattern)).Distinct(StringComparer.Ordinal)];
+
+    /// <summary>
+    /// A call whose pattern argument is a parameter of the enclosing method is a forwarder BODY, not a
+    /// registration site. If the enclosing method is a forwarder that can be folded, its call sites carry
+    /// the registrations: the body is skipped silently (<paramref name="extraction"/> is null), or it
+    /// would be counted twice. Any other wrapper hides what it registers, so the body is the one place
+    /// the gap can be surfaced: count it.
+    /// </summary>
+    private static bool IsForwarderBody(
+        InvocationExpressionSyntax invocation,
+        ExpressionSyntax? patternExpr,
+        IReadOnlyList<string> verbs,
+        SemanticModel model,
+        CancellationToken cancellationToken,
+        out EndpointExtraction? extraction)
+    {
+        extraction = null;
+        if (patternExpr is null
+            || model.GetSymbolInfo(patternExpr, cancellationToken).Symbol is not IParameterSymbol { ContainingSymbol: IMethodSymbol enclosing })
         {
-            return new EndpointExtraction(verbs, null, handlerExpr, prefixReason);
+            return false;
         }
 
-        return new EndpointExtraction(verbs, ComposeTemplate(prefix!, pattern), handlerExpr, null) { OutOfSetVerbs = outOfSet };
+        var shape = TryGetForwarderShape(enclosing.OriginalDefinition, model.Compilation, MaxForwarderDepth, cancellationToken);
+        if (shape is null || !shape.Calls.Any(call => call.SyntaxTree == invocation.SyntaxTree && call.Span == invocation.Span))
+        {
+            extraction = new EndpointExtraction(verbs, [], null,
+                $"route pattern is a parameter of the enclosing method '{enclosing.Name}' — registrations routed through this wrapper are not statically resolvable");
+        }
+
+        return true;
     }
 
     /// <summary>The MapMethods parameter that takes the HTTP methods: the unique <c>IEnumerable&lt;string&gt;</c> one.</summary>
@@ -277,37 +309,65 @@ internal static class EndpointFacts
         {
             // In-source but declared in another project: this compilation cannot inspect the body,
             // so the forwarder cannot be verified. Declared, not guessed.
-            return new EndpointExtraction([VerbOf(original.Name)], null, null,
-                $"'{original.Name}' is declared in another project — its body cannot be verified as a single-hop forwarder from this compilation");
+            return IsVerbName(original.Name) || ReadsLikeForwarder(original, cancellationToken)
+                ? new EndpointExtraction([], [], null,
+                    $"'{original.Name}' is declared in another project — its body cannot be verified as a forwarder from this compilation")
+                : null;
         }
 
-        var shape = TryGetForwarderShape(original, model.Compilation, cancellationToken);
-        if (shape is null)
+        if (TryGetForwarderShape(original, model.Compilation, MaxForwarderDepth, cancellationToken) is not { } shape)
         {
-            // An in-source Map*-named method that provably does not forward to a framework Map* —
+            // A method of the solution that provably does not forward to a framework Map* —
             // not an endpoint registration.
             return null;
         }
 
-        IReadOnlyList<string> verb = [VerbOf(shape.FrameworkMethod.Name)];
+        IReadOnlyList<string> verb = [shape.Verb];
         var patternExpr = FindArgumentExpression(invocation, asResolved, shape.PatternParameter.Name, out bool patternOmitted);
         var handlerExpr = FindArgumentExpression(invocation, asResolved, shape.HandlerParameter.Name, out _);
+        if (IsForwarderBody(invocation, patternExpr, verb, model, cancellationToken, out var body))
+        {
+            return body;
+        }
 
         string? pattern = patternOmitted
             ? DefaultPatternValue(shape.PatternParameter)
             : patternExpr is null ? null : TryResolveRoutePattern(patternExpr, model, scope: null, MaxResolutionDepth, cancellationToken);
         if (pattern is null)
         {
-            return new EndpointExtraction(verb, null, handlerExpr,
+            return new EndpointExtraction(verb, [], handlerExpr,
                 $"route pattern does not resolve to a compile-time string ({Describe(patternExpr)})");
         }
 
-        if (!TryResolveGroupPrefix(ReceiverOf(invocation, asResolved), model, scope: null, MaxReceiverHops, cancellationToken, out string? prefix, out string? prefixReason))
+        // An incremental run reads a file again when a file it calls into changed, not when a file behind that
+        // one did. Of the two steps to the framework, only one may leave the file.
+        if (shape.Called is not null
+            && declarationTree != invocation.SyntaxTree
+            && DeclarationTreeOf(OriginalOf(shape.CalledAsResolved)) != declarationTree)
         {
-            return new EndpointExtraction(verb, null, handlerExpr, prefixReason);
+            return new EndpointExtraction(verb, [], handlerExpr,
+                $"'{original.Name}' forwards to '{shape.CalledAsResolved.Name}' in a third file — not followed");
         }
 
-        return new EndpointExtraction(verb, ComposeTemplate(prefix!, pattern), handlerExpr, null);
+        var prefixes = TraceCallPrefix(invocation, asResolved, shape, model, outer: null, MaxReceiverHops, cancellationToken);
+        return new EndpointExtraction(verb, Compose(prefixes, pattern), handlerExpr, prefixes.Reason);
+    }
+
+    /// <summary>The group a forwarder's framework call ends up on, seen from one call of the forwarder.</summary>
+    private static GroupPrefixes TraceCallPrefix(
+        InvocationExpressionSyntax invocation,
+        IMethodSymbol asResolved,
+        ForwarderShape shape,
+        SemanticModel model,
+        BindingScope? outer,
+        int hops,
+        CancellationToken cancellationToken)
+    {
+        var scope = BindArguments(invocation, asResolved, model, outer);
+        var call = shape.Calls[0];
+        return shape.Called is { } next
+            ? TraceCallPrefix(call, shape.CalledAsResolved, next, shape.Model, scope, hops - 1, cancellationToken)
+            : TraceGroupPrefix(ReceiverOf(call, shape.CalledAsResolved), shape.Model, scope, hops, cancellationToken);
     }
 
     // ---- Map* classification helpers ------------------------------------------------------------
@@ -322,57 +382,70 @@ internal static class EndpointFacts
         && original.ContainingType is { Name: "EndpointRouteBuilderExtensions" } type
         && type.ContainingNamespace?.ToDisplayString() == "Microsoft.AspNetCore.Builder";
 
+    private static IMethodSymbol OriginalOf(IMethodSymbol method) => (method.ReducedFrom ?? method).OriginalDefinition;
+
+    /// <summary>
+    /// A method that hands its own route and handler to a Map* call. <see cref="Calls"/> holds that call (several
+    /// only when they are alike, as in two branches), <see cref="CalledAsResolved"/> the method it calls, and
+    /// <see cref="Called"/> that method's own shape when it is an in-source Map* extension.
+    /// </summary>
     private sealed record ForwarderShape(
         IParameterSymbol PatternParameter,
         IParameterSymbol HandlerParameter,
-        IMethodSymbol FrameworkMethod);
+        string Verb,
+        IReadOnlyList<InvocationExpressionSyntax> Calls,
+        IMethodSymbol CalledAsResolved,
+        ForwarderShape? Called,
+        SemanticModel Model);
 
     /// <summary>
-    /// Verifies the single-hop forwarder shape: an in-source Map*-named method whose body invokes a
-    /// framework Map* passing its own string parameter as the pattern and its own delegate parameter
-    /// as the handler (the CleanArchitecture reversed-argument extension). Returns the two OUTER
-    /// parameters (on <paramref name="original"/>, un-reduced) plus the inner framework method —
-    /// the verb of record. Anything that does not match exactly is not folded.
+    /// Verifies the forwarder shape: an in-source method, of any name, whose body invokes a framework Map*
+    /// (or an in-source Map* that does) passing its own string parameter as the pattern and its own
+    /// delegate parameter as the handler. Returns the two OUTER parameters (on
+    /// <paramref name="original"/>, un-reduced) and the call. Anything that does not match exactly is not
+    /// folded, and neither is a method that registers more than one route.
     /// </summary>
     private static ForwarderShape? TryGetForwarderShape(
         IMethodSymbol original,
         Compilation compilation,
+        int depth,
         CancellationToken cancellationToken)
     {
-        if (!IsVerbName(original.Name) || !SymbolFacts.IsInSource(original))
-        {
-            return null;
-        }
-
-        if (DeclarationTreeOf(original) is not { } tree
+        if (depth <= 0
+            || !SymbolFacts.IsInSource(original)
+            || DeclarationTreeOf(original) is not { } tree
             || !compilation.ContainsSyntaxTree(tree)
-            || original.DeclaringSyntaxReferences[0].GetSyntax(cancellationToken) is not MethodDeclarationSyntax declaration)
+            || BodyOf(original.DeclaringSyntaxReferences[0].GetSyntax(cancellationToken)) is not { } body)
         {
             return null;
         }
 
-        SyntaxNode? body = declaration.Body ?? (SyntaxNode?)declaration.ExpressionBody;
-        if (body is null)
-        {
-            return null;
-        }
-
-        var forwarderModel = compilation.GetSemanticModel(tree);
-        foreach (var inner in body.DescendantNodes().OfType<InvocationExpressionSyntax>())
+        ForwarderShape? shape = null;
+        SemanticModel? forwarderModel = null;
+        foreach (var inner in body.DescendantNodes().OfType<InvocationExpressionSyntax>().Where(static i => IsVerbName(InvokedName(i))))
         {
             cancellationToken.ThrowIfCancellationRequested();
+            forwarderModel ??= compilation.GetSemanticModel(tree);
             if (forwarderModel.GetSymbolInfo(inner, cancellationToken).Symbol is not IMethodSymbol innerMethod)
             {
                 continue;
             }
 
-            var innerOriginal = (innerMethod.ReducedFrom ?? innerMethod).OriginalDefinition;
-            if (!IsVerbName(innerOriginal.Name) || !IsFrameworkMapMethod(innerOriginal))
+            var innerOriginal = OriginalOf(innerMethod);
+            ForwarderShape? called = null;
+            IParameterSymbol innerPattern, innerHandler;
+            if (IsFrameworkMapMethod(innerOriginal))
             {
-                continue;
+                if (!TryFindPatternAndHandlerParameters(innerMethod, out innerPattern, out innerHandler))
+                {
+                    continue;
+                }
             }
-
-            if (!TryFindPatternAndHandlerParameters(innerMethod, out var innerPattern, out var innerHandler))
+            else if ((called = TryGetForwarderShape(innerOriginal, compilation, depth - 1, cancellationToken)) is not null)
+            {
+                (innerPattern, innerHandler) = (called.PatternParameter, called.HandlerParameter);
+            }
+            else
             {
                 continue;
             }
@@ -391,11 +464,61 @@ internal static class EndpointFacts
                 continue;
             }
 
-            return new ForwarderShape(outerPattern, outerHandler, innerOriginal);
+            if (shape is null)
+            {
+                shape = new ForwarderShape(outerPattern, outerHandler, called?.Verb ?? VerbOf(innerOriginal.Name), [inner], innerMethod, called, forwarderModel);
+            }
+            else if (SymbolEqualityComparer.Default.Equals(OriginalOf(shape.CalledAsResolved), innerOriginal)
+                && SymbolEqualityComparer.Default.Equals(shape.PatternParameter, outerPattern)
+                && SymbolEqualityComparer.Default.Equals(shape.HandlerParameter, outerHandler)
+                && ReceiverOf(shape.Calls[0], shape.CalledAsResolved) is { } first
+                && ReceiverOf(inner, innerMethod) is { } second
+                && first.IsEquivalentTo(second))
+            {
+                shape = shape with { Calls = [.. shape.Calls, inner] };
+            }
+            else
+            {
+                return null;
+            }
         }
 
-        return null;
+        return shape;
     }
+
+    /// <summary>
+    /// The same question for a method of another project, whose body can only be read as text: a Map* call that is
+    /// given its text parameter and its delegate parameter.
+    /// </summary>
+    private static bool ReadsLikeForwarder(IMethodSymbol original, CancellationToken cancellationToken) =>
+        original.DeclaringSyntaxReferences.Length > 0
+        && BodyOf(original.DeclaringSyntaxReferences[0].GetSyntax(cancellationToken)) is { } body
+        && body.DescendantNodes().OfType<InvocationExpressionSyntax>().Any(inner =>
+        {
+            if (!IsVerbName(InvokedName(inner)))
+            {
+                return false;
+            }
+
+            var handedOn = inner.ArgumentList.Arguments.Select(static a => a.Expression).OfType<IdentifierNameSyntax>()
+                .Select(static i => i.Identifier.ValueText).ToHashSet(StringComparer.Ordinal);
+            return original.Parameters.Any(p => p.Type.SpecialType == SpecialType.System_String && handedOn.Contains(p.Name))
+                && original.Parameters.Any(p => IsDelegateLike(p.Type) && handedOn.Contains(p.Name));
+        });
+
+    private static SyntaxNode? BodyOf(SyntaxNode declaration) => declaration switch
+    {
+        MethodDeclarationSyntax method => method.Body ?? (SyntaxNode?)method.ExpressionBody,
+        LocalFunctionStatementSyntax local => local.Body ?? (SyntaxNode?)local.ExpressionBody,
+        _ => null,
+    };
+
+    private static string InvokedName(InvocationExpressionSyntax invocation) => invocation.Expression switch
+    {
+        MemberAccessExpressionSyntax access => access.Name.Identifier.ValueText,
+        SimpleNameSyntax name => name.Identifier.ValueText,
+        _ => string.Empty,
+    };
 
     /// <summary>
     /// Locates the route-pattern parameter (the unique string) and the handler parameter (the unique
@@ -462,10 +585,16 @@ internal static class EndpointFacts
         InvocationExpressionSyntax invocation,
         IMethodSymbol asResolved,
         string parameterName,
+        out bool omitted) => FindArgumentExpression(invocation.ArgumentList, asResolved, parameterName, out omitted);
+
+    private static ExpressionSyntax? FindArgumentExpression(
+        ArgumentListSyntax argumentList,
+        IMethodSymbol asResolved,
+        string parameterName,
         out bool omitted)
     {
         omitted = false;
-        var arguments = invocation.ArgumentList.Arguments;
+        var arguments = argumentList.Arguments;
         for (int i = 0; i < arguments.Count; i++)
         {
             var argument = arguments[i];
@@ -503,12 +632,18 @@ internal static class EndpointFacts
     // ---- route pattern resolution ----------------------------------------------------------------
 
     /// <summary>
-    /// A parameter-substitution scope for single-hop forwarder folding: maps the forwarder's own
+    /// A parameter-substitution scope for forwarder folding: maps the forwarder's own
     /// parameters back to the caller-side argument expressions (with the caller's semantic model),
-    /// or to the overload's default value when the argument was omitted.
+    /// or to the overload's default value when the argument was omitted. <paramref name="outer"/> is the
+    /// scope those expressions stand in, when the caller is a forwarder itself.
     /// </summary>
-    private sealed class BindingScope
+    private sealed class BindingScope(BindingScope? outer)
     {
+        public BindingScope? Outer => outer;
+
+        /// <summary>The object an instance forwarder is called on, in the caller's words.</summary>
+        public (ExpressionSyntax Expression, SemanticModel Model)? Instance { get; init; }
+
         private readonly Dictionary<IParameterSymbol, (ExpressionSyntax? Expression, SemanticModel? Model, string? Constant)> _bindings =
             new(SymbolEqualityComparer.Default);
 
@@ -587,9 +722,8 @@ internal static class EndpointFacts
                 return callerConstant;
             }
 
-            // Single hop by design: the caller side resolves without a further scope.
             return callerExpr is not null && callerModel is not null
-                ? TryResolveRoutePattern(callerExpr, callerModel, scope: null, depth - 1, cancellationToken)
+                ? TryResolveRoutePattern(callerExpr, callerModel, scope.Outer, depth - 1, cancellationToken)
                 : null;
         }
 
@@ -726,27 +860,37 @@ internal static class EndpointFacts
     // ---- group prefix resolution -----------------------------------------------------------------
 
     /// <summary>
+    /// The prefixes a route group can have: one, or several when the method that registers is called for several
+    /// groups. A <see cref="Reason"/> says that at least one of them is not known.
+    /// </summary>
+    private sealed record GroupPrefixes(IReadOnlyList<string> Values, string? Reason)
+    {
+        public static GroupPrefixes Of(string prefix) => new([prefix], null);
+
+        public static GroupPrefixes Refused(string reason) => new([], reason);
+
+        public static GroupPrefixes Union(IReadOnlyCollection<GroupPrefixes> parts) =>
+            new([.. parts.SelectMany(static p => p.Values).Distinct(StringComparer.Ordinal)], parts.Select(static p => p.Reason).FirstOrDefault(static r => r is not null));
+    }
+
+    /// <summary>
     /// Traces the receiver of a Map* call back to its route-group prefix. Follows locals to their
     /// initializers, fluent convention chains back to their receivers, framework MapGroup calls
-    /// (recursing for nested groups), and single-hop in-source MapGroup forwarders (the guarded
-    /// convention). Returns false — with a reason — whenever a receiver that could carry a prefix
+    /// (recursing for nested groups), in-source MapGroup forwarders (the guarded convention), a helper
+    /// object to the constructor argument it was made with, and a parameter of a private method to the
+    /// calls of that method. Answers with a reason whenever a receiver that could carry a prefix
     /// cannot be traced: count, never guess.
     /// </summary>
-    private static bool TryResolveGroupPrefix(
+    private static GroupPrefixes TraceGroupPrefix(
         ExpressionSyntax? receiver,
         SemanticModel model,
         BindingScope? scope,
         int hops,
-        CancellationToken cancellationToken,
-        out string? prefix,
-        out string? reason)
+        CancellationToken cancellationToken)
     {
-        prefix = null;
-        reason = null;
         if (receiver is null)
         {
-            prefix = string.Empty;
-            return true;
+            return GroupPrefixes.Of(string.Empty);
         }
 
         var expression = Unwrap(receiver);
@@ -758,16 +902,16 @@ internal static class EndpointFacts
             if (expression is InvocationExpressionSyntax invocation
                 && model.GetSymbolInfo(invocation, cancellationToken).Symbol is IMethodSymbol method)
             {
-                var original = (method.ReducedFrom ?? method).OriginalDefinition;
+                var original = OriginalOf(method);
 
                 if (original.Name == "MapGroup" && IsFrameworkMapMethod(original))
                 {
-                    return ResolveFrameworkMapGroup(invocation, method, model, scope, hops - hop - 1, cancellationToken, out prefix, out reason);
+                    return ResolveFrameworkMapGroup(invocation, method, model, scope, hops - hop - 1, cancellationToken);
                 }
 
                 if (original.Name == "MapGroup" && SymbolFacts.IsInSource(original))
                 {
-                    return ResolveMapGroupForwarder(invocation, method, original, model, hops - hop - 1, cancellationToken, out prefix, out reason);
+                    return ResolveMapGroupForwarder(invocation, method, original, model, scope, hops - hop - 1, cancellationToken);
                 }
 
                 // Fluent convention chain (WithTags(...).RequireRateLimiting(...)): an extension
@@ -781,13 +925,11 @@ internal static class EndpointFacts
                     continue;
                 }
 
-                return Terminal(invocation, model, cancellationToken, out prefix, out reason);
+                return Terminal(invocation, model, cancellationToken);
             }
 
             var symbol = model.GetSymbolInfo(expression, cancellationToken).Symbol;
-            if (symbol is ILocalSymbol local
-                && local.DeclaringSyntaxReferences.Length == 1
-                && local.DeclaringSyntaxReferences[0].GetSyntax(cancellationToken) is VariableDeclaratorSyntax { Initializer.Value: { } initializer })
+            if (InitializerOf(symbol, cancellationToken) is { } initializer)
             {
                 expression = initializer;
                 continue;
@@ -797,35 +939,213 @@ internal static class EndpointFacts
                 && scope.TryGet(parameter, out var callerExpr, out var callerModel, out _)
                 && callerExpr is not null && callerModel is not null)
             {
-                // Cross back into the caller: from here on the caller's model governs, single hop.
-                return TryResolveGroupPrefix(callerExpr, callerModel, scope: null, hops - hop - 1, cancellationToken, out prefix, out reason);
+                // Cross back into the caller: from here on the caller's model governs.
+                return TraceGroupPrefix(callerExpr, callerModel, scope.Outer, hops - hop - 1, cancellationToken);
             }
 
-            return Terminal(expression, model, cancellationToken, out prefix, out reason);
+            var terminal = Terminal(expression, model, cancellationToken);
+            if (terminal.Reason is null || symbol is null)
+            {
+                return terminal;
+            }
+
+            if (scope?.Instance is { } instance && ConstructorParameterOf(symbol, model.Compilation, cancellationToken) is { } held)
+            {
+                return TraceHeldGroup(held, instance.Expression, instance.Model, scope.Outer, hops - hop - 1, cancellationToken);
+            }
+
+            int left = hops - hop - CallerHopCost;
+            return symbol is IParameterSymbol passed
+                && FollowCalls(passed, model, (argument, at) => TraceGroupPrefix(argument, at, scope: null, left, cancellationToken), cancellationToken) is { } followed
+                    ? followed
+                    : terminal;
         }
 
-        reason = "group receiver chain exceeds the traceable depth";
-        return false;
+        return GroupPrefixes.Refused("group receiver chain exceeds the traceable depth");
     }
 
-    private static bool ResolveFrameworkMapGroup(
+    /// <summary>
+    /// The prefix of a group that a helper object holds: <paramref name="held"/> is the constructor parameter it came
+    /// in through, <paramref name="instance"/> the object. Follows the object to the place that creates it.
+    /// </summary>
+    private static GroupPrefixes TraceHeldGroup(
+        IParameterSymbol held,
+        ExpressionSyntax instance,
+        SemanticModel model,
+        BindingScope? scope,
+        int hops,
+        CancellationToken cancellationToken)
+    {
+        var refused = GroupPrefixes.Refused($"the helper object {Describe(instance)} cannot be traced to the place that creates it");
+        for (int hop = 0; hop < hops; hop++)
+        {
+            instance = Unwrap(instance);
+            if (instance is BaseObjectCreationExpressionSyntax { ArgumentList: { } arguments } creation)
+            {
+                return model.GetSymbolInfo(creation, cancellationToken).Symbol is IMethodSymbol constructor
+                    && SymbolEqualityComparer.Default.Equals(constructor.OriginalDefinition, held.ContainingSymbol)
+                    && FindArgumentExpression(arguments, constructor, held.Name, out _) is { } argument
+                        ? TraceGroupPrefix(argument, model, scope, hops - hop - 1, cancellationToken)
+                        : refused;
+            }
+
+            var symbol = model.GetSymbolInfo(instance, cancellationToken).Symbol;
+            if (InitializerOf(symbol, cancellationToken) is { } initializer)
+            {
+                instance = initializer;
+                continue;
+            }
+
+            if (symbol is not IParameterSymbol parameter)
+            {
+                return refused;
+            }
+
+            if (scope is not null && scope.TryGet(parameter, out var callerExpr, out var callerModel, out _))
+            {
+                return callerExpr is not null && callerModel is not null
+                    ? TraceHeldGroup(held, callerExpr, callerModel, scope.Outer, hops - hop - 1, cancellationToken)
+                    : refused;
+            }
+
+            int left = hops - hop - CallerHopCost;
+            return FollowCalls(parameter, model, (argument, at) => TraceHeldGroup(held, argument, at, scope: null, left, cancellationToken), cancellationToken) ?? refused;
+        }
+
+        return refused;
+    }
+
+    /// <summary>
+    /// Answers for a parameter by answering for what each call passes. Only where every call can be seen in
+    /// the file at hand, which is also what an incremental run reads again: a local function, or a private method of a
+    /// type declared in one file. Null for any other method.
+    /// </summary>
+    private static GroupPrefixes? FollowCalls(
+        IParameterSymbol parameter,
+        SemanticModel model,
+        Func<ExpressionSyntax, SemanticModel, GroupPrefixes> trace,
+        CancellationToken cancellationToken)
+    {
+        if (parameter.ContainingSymbol is not IMethodSymbol method
+            || DeclarationTreeOf(method) is not { } tree
+            || !model.Compilation.ContainsSyntaxTree(tree)
+            || !(method.MethodKind == MethodKind.LocalFunction
+                || (method is { MethodKind: MethodKind.Ordinary, DeclaredAccessibility: Accessibility.Private }
+                    && method.ContainingType.DeclaringSyntaxReferences.All(r => r.SyntaxTree == tree))))
+        {
+            return null;
+        }
+
+        var at = model.SyntaxTree == tree ? model : model.Compilation.GetSemanticModel(tree);
+        var parts = new List<GroupPrefixes>();
+        foreach (var name in tree.GetRoot(cancellationToken).DescendantNodes().OfType<SimpleNameSyntax>().Where(n => n.Identifier.ValueText == method.Name))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (at.GetSymbolInfo(name, cancellationToken).Symbol is not IMethodSymbol asResolved
+                || !SymbolEqualityComparer.Default.Equals(OriginalOf(asResolved), method.OriginalDefinition))
+            {
+                continue;
+            }
+
+            ExpressionSyntax callee = name.Parent is MemberAccessExpressionSyntax access && access.Name == name ? access : name;
+            if (callee.Parent is not InvocationExpressionSyntax call || call.Expression != callee)
+            {
+                return GroupPrefixes.Refused($"'{method.Name}' is also handed on as a delegate, so not every group it is called for can be seen");
+            }
+
+            var argument = asResolved.ReducedFrom is not null && parameter.Ordinal == 0
+                ? (callee as MemberAccessExpressionSyntax)?.Expression
+                : FindArgumentExpression(call, asResolved, parameter.Name, out _);
+            parts.Add(argument is null ? GroupPrefixes.Refused($"a call of '{method.Name}' does not name its route group") : trace(argument, at));
+        }
+
+        return parts.Count == 0 ? GroupPrefixes.Refused($"'{method.Name}' is not called in its own type") : GroupPrefixes.Union(parts);
+    }
+
+    /// <summary>
+    /// The constructor parameter a member of a helper object stands for: a primary constructor's parameter itself, or a
+    /// read-only field or property that is given one, where it is declared or in the only constructor.
+    /// </summary>
+    private static IParameterSymbol? ConstructorParameterOf(ISymbol member, Compilation compilation, CancellationToken cancellationToken)
+    {
+        member = member.OriginalDefinition;
+        if (member is IParameterSymbol parameter)
+        {
+            return IsConstructorParameter(parameter) ? parameter : null;
+        }
+
+        if (member is not (IFieldSymbol { IsReadOnly: true, IsStatic: false } or IPropertySymbol { SetMethod: null, IsStatic: false })
+            || member.DeclaringSyntaxReferences.Length != 1)
+        {
+            return null;
+        }
+
+        var declaration = member.DeclaringSyntaxReferences[0].GetSyntax(cancellationToken);
+        var value = declaration switch
+        {
+            VariableDeclaratorSyntax field => field.Initializer?.Value,
+            PropertyDeclarationSyntax property => property.Initializer?.Value,
+            _ => null,
+        };
+
+        if (!compilation.ContainsSyntaxTree(declaration.SyntaxTree))
+        {
+            return null;
+        }
+
+        var model = compilation.GetSemanticModel(declaration.SyntaxTree);
+        if (value is null)
+        {
+            var constructors = member.ContainingType.InstanceConstructors.Where(static c => !c.IsImplicitlyDeclared).ToList();
+            if (constructors.Count != 1
+                || constructors[0].DeclaringSyntaxReferences.Length != 1
+                || constructors[0].DeclaringSyntaxReferences[0].GetSyntax(cancellationToken) is not ConstructorDeclarationSyntax constructor)
+            {
+                return null;
+            }
+
+            model = compilation.GetSemanticModel(constructor.SyntaxTree);
+            var assignments = constructor.DescendantNodes().OfType<AssignmentExpressionSyntax>()
+                .Where(a => SymbolEqualityComparer.Default.Equals(model.GetSymbolInfo(a.Left, cancellationToken).Symbol, member)).ToList();
+            if (assignments.Count != 1)
+            {
+                return null;
+            }
+
+            value = assignments[0].Right;
+        }
+
+        // _group = group ?? throw new ArgumentNullException(nameof(group))
+        if (Unwrap(value) is BinaryExpressionSyntax { RawKind: (int)SyntaxKind.CoalesceExpression, Right: ThrowExpressionSyntax } orThrow)
+        {
+            value = orThrow.Left;
+        }
+
+        return model.GetSymbolInfo(Unwrap(value), cancellationToken).Symbol is IParameterSymbol given && IsConstructorParameter(given) ? given : null;
+    }
+
+    private static bool IsConstructorParameter(IParameterSymbol parameter) =>
+        parameter.ContainingSymbol is IMethodSymbol { MethodKind: MethodKind.Constructor };
+
+    /// <summary>What a local is declared with.</summary>
+    private static ExpressionSyntax? InitializerOf(ISymbol? symbol, CancellationToken cancellationToken) =>
+        symbol is ILocalSymbol { DeclaringSyntaxReferences.Length: 1 } local
+        && local.DeclaringSyntaxReferences[0].GetSyntax(cancellationToken) is VariableDeclaratorSyntax { Initializer.Value: { } value }
+            ? value
+            : null;
+
+    private static GroupPrefixes ResolveFrameworkMapGroup(
         InvocationExpressionSyntax invocation,
         IMethodSymbol asResolved,
         SemanticModel model,
         BindingScope? scope,
         int hops,
-        CancellationToken cancellationToken,
-        out string? prefix,
-        out string? reason)
+        CancellationToken cancellationToken)
     {
-        prefix = null;
-        reason = null;
-
         var patternParam = asResolved.Parameters.FirstOrDefault(p => p.Type.SpecialType == SpecialType.System_String);
         if (patternParam is null)
         {
-            reason = "MapGroup overload takes a non-string route pattern";
-            return false;
+            return GroupPrefixes.Refused("MapGroup overload takes a non-string route pattern");
         }
 
         var patternExpr = FindArgumentExpression(invocation, asResolved, patternParam.Name, out bool omitted);
@@ -834,17 +1154,11 @@ internal static class EndpointFacts
             : patternExpr is null ? null : TryResolveRoutePattern(patternExpr, model, scope, MaxResolutionDepth, cancellationToken);
         if (segment is null)
         {
-            reason = $"group prefix does not resolve to a compile-time string ({Describe(patternExpr)})";
-            return false;
+            return GroupPrefixes.Refused($"group prefix does not resolve to a compile-time string ({Describe(patternExpr)})");
         }
 
-        if (!TryResolveGroupPrefix(ReceiverOf(invocation, asResolved), model, scope, hops, cancellationToken, out string? parent, out reason))
-        {
-            return false;
-        }
-
-        prefix = CombinePrefix(parent!, segment);
-        return true;
+        var parents = TraceGroupPrefix(ReceiverOf(invocation, asResolved), model, scope, hops, cancellationToken);
+        return parents with { Values = [.. parents.Values.Select(parent => CombinePrefix(parent, segment))] };
     }
 
     /// <summary>
@@ -854,54 +1168,26 @@ internal static class EndpointFacts
     /// the caller's argument expressions so the interpolation and the inner receiver resolve — and
     /// the <c>GetType().Name</c> leaf guard applies to the caller's static argument type.
     /// </summary>
-    private static bool ResolveMapGroupForwarder(
+    private static GroupPrefixes ResolveMapGroupForwarder(
         InvocationExpressionSyntax invocation,
         IMethodSymbol asResolved,
         IMethodSymbol original,
         SemanticModel model,
+        BindingScope? outer,
         int hops,
-        CancellationToken cancellationToken,
-        out string? prefix,
-        out string? reason)
+        CancellationToken cancellationToken)
     {
-        prefix = null;
-        reason = null;
-
         if (DeclarationTreeOf(original) is not { } tree || !model.Compilation.ContainsSyntaxTree(tree))
         {
-            reason = $"'{original.Name}' is declared in another project — its body cannot be folded from this compilation";
-            return false;
+            return GroupPrefixes.Refused($"'{original.Name}' is declared in another project — its body cannot be folded from this compilation");
         }
 
-        if (original.DeclaringSyntaxReferences[0].GetSyntax(cancellationToken) is not MethodDeclarationSyntax declaration
-            || (declaration.Body ?? (SyntaxNode?)declaration.ExpressionBody) is not { } body)
+        if (BodyOf(original.DeclaringSyntaxReferences[0].GetSyntax(cancellationToken)) is not { } body)
         {
-            reason = $"'{original.Name}' has no inspectable body";
-            return false;
+            return GroupPrefixes.Refused($"'{original.Name}' has no inspectable body");
         }
 
-        // Bind the forwarder's parameters to the caller's arguments (receiver included for the
-        // extension this-parameter, so the inner builder receiver can cross back to the caller).
-        var scope = new BindingScope();
-        var parameters = original.Parameters;
-        if (asResolved.ReducedFrom is not null && invocation.Expression is MemberAccessExpressionSyntax callerAccess && parameters.Length > 0)
-        {
-            scope.Bind(parameters[0], callerAccess.Expression, model);
-        }
-
-        foreach (var parameter in parameters)
-        {
-            string name = parameter.Name;
-            if (FindArgumentExpression(invocation, asResolved, name, out bool omitted) is { } argumentExpr)
-            {
-                scope.Bind(parameter, argumentExpr, model);
-            }
-            else if (omitted && parameter.HasExplicitDefaultValue && parameter.ExplicitDefaultValue is string defaultValue)
-            {
-                scope.BindConstant(parameter, defaultValue);
-            }
-        }
-
+        var scope = BindArguments(invocation, asResolved, model, outer);
         var forwarderModel = model.Compilation.GetSemanticModel(tree);
         foreach (var inner in body.DescendantNodes().OfType<InvocationExpressionSyntax>())
         {
@@ -911,17 +1197,46 @@ internal static class EndpointFacts
                 continue;
             }
 
-            var innerOriginal = (innerMethod.ReducedFrom ?? innerMethod).OriginalDefinition;
+            var innerOriginal = OriginalOf(innerMethod);
             if (innerOriginal.Name != "MapGroup" || !IsFrameworkMapMethod(innerOriginal))
             {
                 continue;
             }
 
-            return ResolveFrameworkMapGroup(inner, innerMethod, forwarderModel, scope, hops, cancellationToken, out prefix, out reason);
+            return ResolveFrameworkMapGroup(inner, innerMethod, forwarderModel, scope, hops, cancellationToken);
         }
 
-        reason = $"'{original.Name}' does not forward to the framework MapGroup in a single hop";
-        return false;
+        return GroupPrefixes.Refused($"'{original.Name}' does not forward to the framework MapGroup in a single hop");
+    }
+
+    /// <summary>
+    /// Binds a forwarder's parameters to the caller's arguments (receiver included for the
+    /// extension this-parameter, so the inner builder receiver can cross back to the caller), and an
+    /// instance method to the object it is called on.
+    /// </summary>
+    private static BindingScope BindArguments(InvocationExpressionSyntax invocation, IMethodSymbol asResolved, SemanticModel model, BindingScope? outer)
+    {
+        var original = OriginalOf(asResolved);
+        var callee = (invocation.Expression as MemberAccessExpressionSyntax)?.Expression;
+        var scope = new BindingScope(outer) { Instance = !original.IsStatic && callee is not null ? (callee, model) : null };
+        if (asResolved.ReducedFrom is not null && callee is not null && original.Parameters.Length > 0)
+        {
+            scope.Bind(original.Parameters[0], callee, model);
+        }
+
+        foreach (var parameter in original.Parameters)
+        {
+            if (FindArgumentExpression(invocation, asResolved, parameter.Name, out bool omitted) is { } argument)
+            {
+                scope.Bind(parameter, argument, model);
+            }
+            else if (omitted && parameter.HasExplicitDefaultValue && parameter.ExplicitDefaultValue is string defaultValue)
+            {
+                scope.BindConstant(parameter, defaultValue);
+            }
+        }
+
+        return scope;
     }
 
     /// <summary>
@@ -929,31 +1244,15 @@ internal static class EndpointFacts
     /// IEndpointRouteBuilder interface, which may hold a group at runtime) is refused; any other
     /// concrete builder type (WebApplication, ...) carries no prefix.
     /// </summary>
-    private static bool Terminal(
-        ExpressionSyntax expression,
-        SemanticModel model,
-        CancellationToken cancellationToken,
-        out string? prefix,
-        out string? reason)
-    {
-        prefix = null;
-        reason = null;
-        var type = model.GetTypeInfo(expression, cancellationToken).Type;
-        if (type is { Name: "RouteGroupBuilder" } && type.ContainingNamespace?.ToDisplayString() == "Microsoft.AspNetCore.Routing")
+    private static GroupPrefixes Terminal(ExpressionSyntax expression, SemanticModel model, CancellationToken cancellationToken) =>
+        model.GetTypeInfo(expression, cancellationToken).Type switch
         {
-            reason = "receiver is a route group whose MapGroup origin cannot be traced statically";
-            return false;
-        }
-
-        if (type is { TypeKind: TypeKind.Interface, Name: "IEndpointRouteBuilder" })
-        {
-            reason = "receiver is an IEndpointRouteBuilder parameter — it may carry a group prefix at runtime that cannot be seen statically";
-            return false;
-        }
-
-        prefix = string.Empty;
-        return true;
-    }
+            { Name: "RouteGroupBuilder" } type when type.ContainingNamespace?.ToDisplayString() == "Microsoft.AspNetCore.Routing" =>
+                GroupPrefixes.Refused("receiver is a route group whose MapGroup origin cannot be traced statically"),
+            { TypeKind: TypeKind.Interface, Name: "IEndpointRouteBuilder" } =>
+                GroupPrefixes.Refused("receiver is an IEndpointRouteBuilder parameter — it may carry a group prefix at runtime that cannot be seen statically"),
+            _ => GroupPrefixes.Of(string.Empty),
+        };
 
     // ---- composition -------------------------------------------------------------------------------
 

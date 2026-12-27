@@ -223,6 +223,7 @@ public sealed partial class SlnmapQueries
             builder.AppendLine($"  ...and {hidden} more — at most {CrossStackListCap} are listed per category; list_frontend_callsites pages through every call site.");
         }
 
+        await AppendUnresolvedRegistrationsAsync(builder, cancellationToken, "are not in the graph, so a call to one of them is in this list").ConfigureAwait(false);
         await AppendLinkerStalenessNoteAsync(builder, cancellationToken).ConfigureAwait(false);
         await AppendRouteConventionNoteAsync(builder, cancellationToken).ConfigureAwait(false);
         await AppendUnresolvedPointerNoteAsync(builder, cancellationToken).ConfigureAwait(false);
