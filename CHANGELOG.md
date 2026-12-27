@@ -23,6 +23,10 @@ the new calls.
 - **`explain` takes `"code": false`**: an outline without the code, 31 to 55% of the length for the four endpoints and one entity
   measured. The attributes stay, because they hold the permission. A whole feature (`/api/orders/*`) hardly gets shorter: it has little code.
 
+- **An orphan call says whether a page gets to it.** `find_orphan_calls` gives the function it is in, who uses that and the route
+  pages, or "nothing uses" it: a failure a user can meet, or dead code. In a large private frontend 8 calls with no endpoint
+  turned out to be 5 on pages and 3 that nothing uses.
+
 ### Changed
 
 - **A call that a factory makes is marked.** It is there to be sent, and whether a page does is not known from there. Without an

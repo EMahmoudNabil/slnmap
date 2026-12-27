@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 using Slnmap.Core.Graph;
 using Slnmap.Core.Storage;
 
@@ -219,6 +220,10 @@ public sealed partial class SlnmapQueries
                     ? $" — no {VerbOfCallSite(result.CallSite)} registered; " + string.Join(", ", result.ConflictingVerbEndpoints.Select(e => e.Fqn)) + " exists"
                     : result.AmbiguityReason is { } reason ? $" — {reason}" : string.Empty;
                 builder.AppendLine($"    {CallSiteIdentity.PlaceOf(result.CallSite)} ({result.CallSite.Name}){conflict}");
+                if (await ReachOfAsync(result.CallSite, cancellationToken).ConfigureAwait(false) is { } reach)
+                {
+                    builder.AppendLine($"      {reach}");
+                }
             }
         }
 
@@ -336,6 +341,39 @@ public sealed partial class SlnmapQueries
         await AppendFrontendExclusionNoteAsync(builder, cancellationToken).ConfigureAwait(false);
         return builder.ToString().TrimEnd();
     }
+
+    /// <summary>
+    /// Whether a page gets to an HTTP call: "in orderApi.cancel; used by OrderDialog; pages: src/app/orders/page.tsx" is a
+    /// failure a user can see, "nothing uses orderApi.cancel" is dead code. Null when the graph does not say.
+    /// </summary>
+    private async Task<string?> ReachOfAsync(SymbolNode call, CancellationToken cancellationToken)
+    {
+        var isTest = await TestCodeFilterAsync(cancellationToken).ConfigureAwait(false);
+        if (isTest(call))
+        {
+            return "in a test";
+        }
+
+        var held = await _store.GetEdgesAsync(call.Id, EdgeDirection.Incoming, RelationshipKind.Uses, cancellationToken).ConfigureAwait(false);
+        var holder = (await _store.GetNodesByIdsAsync(held.Select(static e => e.SourceId), cancellationToken).ConfigureAwait(false))
+            .OrderBy(static n => n.Fqn, StringComparer.Ordinal).FirstOrDefault(static n => n.Kind != NodeKind.FrontendModule);
+        if (holder is null)
+        {
+            return null;
+        }
+
+        if (RouteHandlerFile().IsMatch(holder.Fqn))
+        {
+            return $"in {ShortName(holder)}, a route handler: the framework calls it";
+        }
+
+        string way = await UsersAndPagesAsync(holder, isTest, cancellationToken).ConfigureAwait(false);
+        return way.Length > 0 ? $"in {ShortName(holder)}{way}" : $"nothing uses {ShortName(holder)}";
+    }
+
+    /// <summary>"src/app/api/files/route.ts#GET": Next.js calls the function, so no code of the project does.</summary>
+    [GeneratedRegex(@"(^|/)app/(.+/)?route.[jt]s#")]
+    private static partial Regex RouteHandlerFile();
 
     private static void AppendFactoryCallsWithoutEndpoint(StringBuilder builder, List<CallSiteLinkResult> calls)
     {
