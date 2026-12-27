@@ -2,10 +2,11 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
-## Unreleased
+## 0.24.0
 
-Needs slnmap-ts 0.7.0, which `analyze-ts` pins. No graph schema change; run `slnmap analyze-ts` and `link` once to get
-the new calls.
+Frontend calls that a factory makes are linked to their endpoints, and an orphan call says which page gets to it. Ships
+with slnmap-ts 0.7.0, which `analyze-ts` pins. No graph schema change: an existing database keeps working; run
+`slnmap analyze-ts` and `link` once to get the new calls.
 
 ### Fixed
 

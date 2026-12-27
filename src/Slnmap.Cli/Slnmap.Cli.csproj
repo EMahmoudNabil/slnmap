@@ -8,7 +8,7 @@
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>slnmap</ToolCommandName>
     <PackageId>Slnmap</PackageId>
-    <Version>0.23.0</Version>
+    <Version>0.24.0</Version>
     <RollForward>Major</RollForward>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageIcon>icon.png</PackageIcon>
@@ -16,18 +16,17 @@
     <Copyright>Copyright (c) 2026 the Slnmap authors. All rights reserved.</Copyright>
     <PackageProjectUrl>https://slnmap.dev</PackageProjectUrl>
     <PackageTags>dotnet;roslyn;mcp;ai;code-analysis;claude-code;knowledge-graph</PackageTags>
-    <PackageReleaseNotes>0.23.0 - endpoints registered through a helper of your own are in the graph. No graph schema change;
-run slnmap analyze, analyze-ts and link once more to get them.
+    <PackageReleaseNotes>0.24.0 - frontend calls that a factory makes are linked to their endpoints. No graph schema change; run
+slnmap analyze-ts and link once more to get them. Ships with slnmap-ts 0.7.0.
 
-Fixed: only an extension named MapGet, MapPost and so on was followed. Now a method of any name that
-hands its route and handler to a Map* call is, also on an object that holds the route group, and
-through a private method that maps the same routes for several groups. A helper class with a method
-named MapGet lost the prefix of its group.
+Fixed: a URL that begins with a parameter is followed to who names the beginning: a factory
+(createOrderService('/Orders')), a function that appends to the route it gets, a constant table.
 
-Changed: an answer that finds no endpoint names the registrations that could not be read, with file,
-line and reason: list_endpoints, find_endpoint, explain and find_orphan_calls. slnmap check gives
-their number next to the orphans.
-analyze-ts still uses slnmap-ts 0.6.0.
+Added: explain with "code": false gives an outline without the code. find_orphan_calls says which route
+page gets to a call, or that nothing uses it.
+
+Changed: a call that a factory makes and that has no endpoint is not an orphan, because no page may use
+it; it is listed apart, and slnmap check does not fail on it.
 
 Source: https://github.com/EMahmoudNabil/slnmap</PackageReleaseNotes>
   </PropertyGroup>
