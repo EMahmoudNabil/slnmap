@@ -2,6 +2,32 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
+## Unreleased
+
+No graph schema change. Run `slnmap analyze` and `link` once to get the endpoints that were missing.
+
+### Fixed
+
+- **Endpoints registered through a helper were missing.** Only an extension named `MapGet`, `MapPost` and so on was
+  followed. Now a method of any name that hands its route and handler to a `Map*` call is, and each call of it is a
+  registration: `routes.Get(List, "items")`, `group.Read("items", List)`, a local function. The route group is found
+  - through the object the helper is called on, back to the constructor argument it was created with;
+  - through a parameter of a private method, at each call of that method: one that maps the same routes for two groups
+    (`MapRoutes(v1); MapRoutes(v2);`) registers each route twice.
+
+  In a large private solution one file did both: its 60 routes were missing, and the 27 frontend calls to them were
+  reported as orphans. With this version the 60 are there, and nothing else in its graph of 99,000 nodes changed.
+- **A helper class with a method named `MapGet` lost its group**: `table.MapPut("{id}", ...)` on a table made for
+  `/api/orders` was listed as `PUT /{id}`. It is `PUT /api/orders/{id}`.
+
+### Changed
+
+- **An answer that finds no endpoint says which registrations the graph does not hold**, with file, line and reason:
+  `list_endpoints` (also when nothing matches its filter), `find_endpoint` on a miss, `explain` of an unknown route and
+  `find_orphan_calls`. Before, "0 endpoints match" said nothing about them, and the full list gave only a number.
+  `slnmap check` gives the number next to the orphans.
+- A helper of another project that cannot be read is counted where it is called.
+
 ## 0.22.0
 
 Answers follow the files as they are being edited, the graph brings itself up to date, and `explain` knows the rules

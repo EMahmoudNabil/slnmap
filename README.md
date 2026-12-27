@@ -103,7 +103,9 @@ so `impact_analysis` and `find_usages` on a handler surface the actual routes th
 templates are resolved statically — `MapGroup` prefixes, `const` patterns, the common
 CleanArchitecture registration conventions, class-level `[Route]` (including inherited ones and
 `[controller]`/`[action]` tokens), and controller base classes reached through packages
-(Ardalis.ApiEndpoints works out of the box). Anything that can't be resolved statically is counted
+(Ardalis.ApiEndpoints works out of the box). A helper of your own that hands a
+route and a handler to `Map*` is followed too, whatever its name, also as a method of an object that
+holds the group. Anything that can't be resolved statically is counted
 and reported, never guessed — controllers routed *conventionally* (`MapControllerRoute`, no route
 attributes) are detected and disclosed rather than silently absent, and so are **Razor Pages**
 (`PageModel`-derived classes with `OnGet`/`OnPost`/… handlers — they route by file location, a

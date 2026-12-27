@@ -432,8 +432,8 @@ internal sealed partial class DocumentWalker
         // Minimal-API endpoint registrations (Map* calls) would otherwise die at the external-target
         // early return below — the framework Map* is not in source. Handled additively, before the
         // un-reduction: EndpointFacts maps arguments to parameters on the symbol exactly as resolved.
-        // Name prefilter first, so the common case pays a single string comparison.
-        if (method.Name.StartsWith("Map", StringComparison.Ordinal))
+        // The prefilter looks at the signature only, so the common case pays a few comparisons.
+        if (EndpointFacts.MayRegister(method))
         {
             HandleEndpointRegistration(invocation, method);
         }
@@ -1123,10 +1123,15 @@ internal sealed partial class DocumentWalker
             return;
         }
 
-        if (extraction.Template is null)
+        // A registration made for several groups can resolve for some of them: those are modeled, the rest is counted.
+        if (extraction.UnresolvedReason is { } unresolved)
         {
-            Disclose(DisclosureKinds.UnresolvedEndpoint, extraction.UnresolvedReason ?? "unresolved", invocation);
-            _warnings.Add($"Unresolved endpoint registration at {Location(invocation)}: {extraction.UnresolvedReason} (counted, not guessed).");
+            Disclose(DisclosureKinds.UnresolvedEndpoint, unresolved, invocation);
+            _warnings.Add($"Unresolved endpoint registration at {Location(invocation)}: {unresolved} (counted, not guessed).");
+        }
+
+        if (extraction.Templates.Count == 0)
+        {
             return;
         }
 
@@ -1134,21 +1139,24 @@ internal sealed partial class DocumentWalker
         // graph does not model — counted with a reason, as controllers' [HttpHead] is.
         foreach (string outOfSet in extraction.OutOfSetVerbs)
         {
-            string reason = $"'{outOfSet}' is outside the modeled verb set ({string.Join('/', EndpointFacts.ModeledVerbs)}) — {extraction.Template}";
+            string reason = $"'{outOfSet}' is outside the modeled verb set ({string.Join('/', EndpointFacts.ModeledVerbs)}) — {string.Join(", ", extraction.Templates)}";
             Disclose(DisclosureKinds.UnresolvedEndpoint, reason, invocation);
             _warnings.Add($"Unresolved endpoint registration at {Location(invocation)}: {reason} (counted, not guessed).");
         }
 
-        // One node per verb (a MapMethods registration can carry several), all at this call site.
+        // One node per verb (a MapMethods registration can carry several) and group, all at this call site.
         ExpressionSyntax? handlerExpression = extraction.HandlerExpression;
         IMethodSymbol? handler = handlerExpression is not null
             && ResolveSymbol(handlerExpression) is IMethodSymbol resolved
             && resolved.MethodKind is not (MethodKind.AnonymousFunction or MethodKind.LocalFunction)
                 ? resolved
                 : null;
-        foreach (string verb in extraction.Verbs)
+        foreach (string template in extraction.Templates)
         {
-            AddEndpointNode(invocation, verb, extraction.Template, handler);
+            foreach (string verb in extraction.Verbs)
+            {
+                AddEndpointNode(invocation, verb, template, handler);
+            }
         }
     }
 

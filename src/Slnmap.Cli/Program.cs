@@ -1417,6 +1417,14 @@ checkCommand.SetAction(async (parseResult, cancellationToken) =>
             string detail = orphan.Detail.Length > 0 ? $"; {orphan.Detail}" : string.Empty;
             Console.WriteLine("  " + pal.Error("NEW") + pal.Label($"  {orphan.Verb} {orphan.File}{line} ({orphan.Template}) — {orphan.Category}{detail}"));
         }
+
+        if (orphanCount > 0
+            && meta.TryGetValue(MetaKeys.UnresolvedEndpoints, out var notReadRaw)
+            && int.TryParse(notReadRaw, NumberStyles.None, CultureInfo.InvariantCulture, out int notRead)
+            && notRead > 0)
+        {
+            Console.WriteLine(pal.Label("Endpoints:     ") + pal.Warn(notRead.ToString(CultureInfo.InvariantCulture)) + pal.Label(" registration(s) could not be resolved statically: a call to one of them counts as an orphan (see 'slnmap analyze --verbose')"));
+        }
     }
 
     Console.WriteLine(

@@ -67,8 +67,11 @@ public sealed partial class SlnmapQueries
         };
         if (filtered.Count == 0)
         {
-            return $"0 of {endpoints.Count} endpoint(s) match{filterNote}. "
-                + "The prefix is compared against the composed route template (e.g. '/api/sellers'); call list_endpoints without filters to see everything.";
+            var none = new StringBuilder();
+            none.AppendLine($"0 of {endpoints.Count} endpoint(s) match{filterNote}. "
+                + "The prefix is compared against the composed route template (e.g. '/api/sellers'); call list_endpoints without filters to see everything.");
+            await AppendUnresolvedRegistrationsAsync(none, cancellationToken).ConfigureAwait(false);
+            return none.ToString().TrimEnd();
         }
 
         var page = filtered.Skip(offset).Take(EndpointListCap).ToList();
@@ -206,6 +209,7 @@ public sealed partial class SlnmapQueries
                 builder.AppendLine("Use list_endpoints to browse all routes, optionally filtered by prefix.");
             }
 
+            await AppendUnresolvedRegistrationsAsync(builder, cancellationToken).ConfigureAwait(false);
             await AppendRouteConventionNoteAsync(builder, cancellationToken).ConfigureAwait(false);
             return builder.ToString().TrimEnd();
         }
@@ -382,16 +386,46 @@ public sealed partial class SlnmapQueries
         }
     }
 
-    private async Task AppendUnresolvedNoteAsync(StringBuilder builder, CancellationToken cancellationToken)
+    /// <summary>
+    /// Names the endpoint registrations the graph does not hold, with the place and the reason, so that an answer
+    /// that finds no endpoint is not read as "there is none". Those of one file with the same reason are one line:
+    /// a helper that cannot be followed hides a whole feature behind a few of them.
+    /// </summary>
+    private async Task AppendUnresolvedRegistrationsAsync(StringBuilder builder, CancellationToken cancellationToken, string consequence = "are not listed")
     {
-        var meta = await _store.GetMetaAsync(cancellationToken).ConfigureAwait(false);
-        if (meta.TryGetValue(MetaKeys.UnresolvedEndpoints, out var raw)
-            && int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int unresolved)
-            && unresolved > 0)
+        var unresolved = await _store.GetDisclosuresAsync(DisclosureKinds.UnresolvedEndpoint, cancellationToken).ConfigureAwait(false);
+        if (unresolved.Count == 0)
         {
-            builder.AppendLine($"note: {unresolved} registration(s) could not be resolved statically and are not listed — 'slnmap analyze --verbose' prints each with its location and reason.");
+            return;
         }
 
+        builder.AppendLine($"note: {unresolved.Count} registration(s) could not be resolved statically and {consequence}:");
+        var resolver = new LineResolver();
+        var groups = unresolved
+            .GroupBy(static d => (d.FilePath, d.Detail))
+            .Select(static g => (g.Key.FilePath, g.Key.Detail, First: g.Min(static d => d.SpanStart), Count: g.Count()))
+            .OrderByDescending(static g => g.Count)
+            .ThenBy(static g => g.FilePath, StringComparer.Ordinal)
+            .ThenBy(static g => g.First)
+            .ToList();
+        foreach (var (file, detail, first, count) in groups.Take(UnresolvedRegistrationCap))
+        {
+            string more = count > 1 ? $" (+{count - 1} more in this file)" : string.Empty;
+            builder.AppendLine($"  {file}:{resolver.LineOf(file, first)}{more} — {detail}");
+        }
+
+        if (groups.Count > UnresolvedRegistrationCap)
+        {
+            builder.AppendLine($"  ...and {groups.Skip(UnresolvedRegistrationCap).Sum(static g => g.Count)} more — 'slnmap analyze --verbose' prints each with its location and reason.");
+        }
+    }
+
+    private const int UnresolvedRegistrationCap = 5;
+
+    private async Task AppendUnresolvedNoteAsync(StringBuilder builder, CancellationToken cancellationToken)
+    {
+        await AppendUnresolvedRegistrationsAsync(builder, cancellationToken).ConfigureAwait(false);
+        var meta = await _store.GetMetaAsync(cancellationToken).ConfigureAwait(false);
         if (meta.TryGetValue(MetaKeys.ConventionalControllers, out var conventionalRaw)
             && int.TryParse(conventionalRaw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int conventional)
             && conventional > 0)
