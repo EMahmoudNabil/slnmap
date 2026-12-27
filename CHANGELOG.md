@@ -2,9 +2,11 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
-## Unreleased
+## 0.23.0
 
-No graph schema change. Run `slnmap analyze` and `link` once to get the endpoints that were missing.
+Endpoints registered through a helper of your own are in the graph, and an answer names the registrations it does not
+hold. Uses slnmap-ts 0.6.0 as before. No graph schema change: an existing database keeps working; run `slnmap analyze`,
+`analyze-ts` and `link` once to get the endpoints that were missing.
 
 ### Fixed
 
