@@ -55,6 +55,25 @@ public sealed class AnalyzeTsIngestionTests
     }
 
     /// <summary>
+    /// slnmap-ts 0.7.0: `createService('/Orders')` makes several calls at one place. Each is a node of its own, and
+    /// a call that is alone at its place keeps the identity it always had.
+    /// </summary>
+    [Fact]
+    public void BuildNodes_SeveralCallsOfAFactoryAtOnePlace_AreNodesOfTheirOwn()
+    {
+        static TsArtifactCallSite Site(string verb, string template, int line) =>
+            new("FrontendCallSite", verb, template, "const-resolved", null, null, "src/orders.ts", line, 3, 10, 40);
+        var artifact = SampleArtifact with { CallSites = [Site("GET", "/Orders/items", 3), Site("GET", "/Orders/items/{*}", 3), Site("POST", "/Orders/items", 3), Site("GET", "/Carts", 9)] };
+
+        var nodes = TsArtifactFacts.BuildNodes(artifact, Path.GetTempPath());
+
+        Assert.Equal(
+            ["GET src/orders.ts:3:3 /Orders/items", "GET src/orders.ts:3:3 /Orders/items/{*}", "POST src/orders.ts:3:3", "GET src/orders.ts:9:3"],
+            nodes.Select(static n => n.Fqn));
+        Assert.Equal(["GET src/orders.ts:3:3", "GET src/orders.ts:3:3", "POST src/orders.ts:3:3", "GET src/orders.ts:9:3"], nodes.Select(CallSiteIdentity.PlaceOf));
+    }
+
+    /// <summary>
     /// v0.12.2 regression (foreign-patterns-trial finding #3): node identity is `(kind, fqn)`,
     /// and fqn embeds `line:column` — so two call sites that legitimately land at DIFFERENT
     /// positions must persist as two distinct graph nodes. The Turborepo kitchen-sink bug (4

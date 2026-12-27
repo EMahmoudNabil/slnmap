@@ -189,13 +189,17 @@ public sealed partial class SlnmapQueries
             .Where(r => r.Outcome is CallSiteLinkOutcome.NoSkeletonMatch or CallSiteLinkOutcome.VerbMismatch or CallSiteLinkOutcome.UnknownVerb or CallSiteLinkOutcome.AmbiguousHost)
             .Where(r => outcomeFilter is null || r.Outcome == outcomeFilter)
             .ToList();
+        // A call that a factory makes is only there to be sent: without an endpoint it may be a member nobody uses.
+        var unused = disclosed.Where(static r => CallSiteIdentity.IsFromFactory(r.CallSite)).ToList();
+        disclosed = disclosed.Except(unused).ToList();
 
         var builder = new StringBuilder();
         if (disclosed.Count == 0)
         {
             builder.AppendLine(outcomeFilter is null
-                ? $"0 orphaned call sites — all {results.Count} link to at least one endpoint."
+                ? $"0 orphaned call sites — all {results.Count - unused.Count} link to at least one endpoint."
                 : $"0 call sites in category '{category}'.");
+            AppendFactoryCallsWithoutEndpoint(builder, unused);
             await AppendLinkerStalenessNoteAsync(builder, cancellationToken).ConfigureAwait(false);
             await AppendRouteConventionNoteAsync(builder, cancellationToken).ConfigureAwait(false);
             await AppendUnresolvedPointerNoteAsync(builder, cancellationToken).ConfigureAwait(false);
@@ -214,7 +218,7 @@ public sealed partial class SlnmapQueries
                 string conflict = result.ConflictingVerbEndpoints.Count > 0
                     ? $" — no {VerbOfCallSite(result.CallSite)} registered; " + string.Join(", ", result.ConflictingVerbEndpoints.Select(e => e.Fqn)) + " exists"
                     : result.AmbiguityReason is { } reason ? $" — {reason}" : string.Empty;
-                builder.AppendLine($"    {result.CallSite.Fqn} ({result.CallSite.Name}){conflict}");
+                builder.AppendLine($"    {CallSiteIdentity.PlaceOf(result.CallSite)} ({result.CallSite.Name}){conflict}");
             }
         }
 
@@ -223,6 +227,7 @@ public sealed partial class SlnmapQueries
             builder.AppendLine($"  ...and {hidden} more — at most {CrossStackListCap} are listed per category; list_frontend_callsites pages through every call site.");
         }
 
+        AppendFactoryCallsWithoutEndpoint(builder, unused);
         await AppendUnresolvedRegistrationsAsync(builder, cancellationToken, "are not in the graph, so a call to one of them is in this list").ConfigureAwait(false);
         await AppendLinkerStalenessNoteAsync(builder, cancellationToken).ConfigureAwait(false);
         await AppendRouteConventionNoteAsync(builder, cancellationToken).ConfigureAwait(false);
@@ -316,7 +321,7 @@ public sealed partial class SlnmapQueries
             string hostNote = result.Host is { } host ? $" [host: {host}]" : string.Empty;
             // v0.13.1: an inferred link must never look identical to a literal one
             // (CallSiteLinkResult.InferredMarker).
-            builder.AppendLine($"  {result.CallSite.Fqn} ({result.CallSite.Name}) {status}{result.InferredMarker}{hostNote}");
+            builder.AppendLine($"  {CallSiteIdentity.PlaceOf(result.CallSite)} ({result.CallSite.Name}) {status}{result.InferredMarker}{hostNote}");
         }
 
         int remaining = filtered.Count - offset - page.Count;
@@ -330,6 +335,25 @@ public sealed partial class SlnmapQueries
         await AppendUnresolvedPointerNoteAsync(builder, cancellationToken).ConfigureAwait(false);
         await AppendFrontendExclusionNoteAsync(builder, cancellationToken).ConfigureAwait(false);
         return builder.ToString().TrimEnd();
+    }
+
+    private static void AppendFactoryCallsWithoutEndpoint(StringBuilder builder, List<CallSiteLinkResult> calls)
+    {
+        if (calls.Count == 0)
+        {
+            return;
+        }
+
+        builder.AppendLine($"note: {calls.Count} more call(s) without an endpoint are made by a factory. They fail only if a page uses them:");
+        foreach (var call in calls.OrderBy(static r => r.CallSite.Fqn, StringComparer.Ordinal).Take(CrossStackListCap))
+        {
+            builder.AppendLine($"    {CallSiteIdentity.PlaceOf(call.CallSite)} ({call.CallSite.Name})");
+        }
+
+        if (calls.Count > CrossStackListCap)
+        {
+            builder.AppendLine($"    ...and {calls.Count - CrossStackListCap} more.");
+        }
     }
 
     private static string VerbOfCallSite(SymbolNode callSite) =>

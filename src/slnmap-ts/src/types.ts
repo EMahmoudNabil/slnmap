@@ -28,6 +28,9 @@ export interface ResolvedCallSite {
   verb: string;
   template: string;
   resolutionTier: ResolutionTier;
+  /** Since 0.7.0: the call is a member of an object that a factory made here (`createOrderService('/Orders')`).
+   * It is there to be sent; whether a page does is not known from this place. */
+  fromFactory?: true;
   file: string;
   line: number;
   column: number;

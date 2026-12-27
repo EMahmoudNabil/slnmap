@@ -46,6 +46,7 @@ public sealed partial class SlnmapQueries
     /// <summary>One frontend call as a row: where, the code, and the line that opens the block around it (usually the function).</summary>
     private static string CallSiteRow(SymbolNode call, string? marker, LineResolver source)
     {
+        marker += CallSiteIdentity.IsFromFactory(call) ? " (made by a factory)" : string.Empty;
         if (call.FilePath is not { } file || call.Span is not { } span)
         {
             return call.Fqn + marker;

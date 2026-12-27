@@ -1,7 +1,7 @@
 import ts from 'typescript';
 import type { LoadedProgram } from './program.js';
 import { HTTP_VERB_METHODS, httpRequestOf, isKnownHttpClient, resolveHttpWrapper } from './detection.js';
-import { namesAPath, UrlForwarding } from './forwarding.js';
+import { namesAPath, UrlForwarding, type Forwarding } from './forwarding.js';
 import { foldUrlArgument, noteExtendedClasses, tracesThroughDynamicImportOrRequire, unwrap, type UrlFoldResult } from './resolve.js';
 import type { CallSiteRecord, ResolutionTier, UnresolvedCallSiteRecord, UnresolvedCategory } from './types.js';
 
@@ -271,7 +271,12 @@ function compareRecords(a: CallSiteRecord, b: CallSiteRecord): number {
   if (a.line !== b.line) {
     return a.line - b.line;
   }
-  return a.column - b.column;
+  if (a.column !== b.column) {
+    return a.column - b.column;
+  }
+  // Several at one place: the calls of a service that a factory makes there.
+  const text = (record: CallSiteRecord): string => `${record.kind === 'FrontendCallSite' ? record.template : ''} ${record.verb}`;
+  return text(a) < text(b) ? -1 : text(a) > text(b) ? 1 : 0;
 }
 
 /**
@@ -318,8 +323,8 @@ function collectWrapperInternalCalls(loaded: LoadedProgram): Set<ts.CallExpressi
 }
 
 /**
- * The calls that decide the URL of an HTTP call that only got it as a parameter (forwarding.ts).
- * `undefined` for every other call: its own record, resolved or not, is the answer.
+ * The calls that decide the URL of an HTTP call that got it, or the beginning of it, as a parameter
+ * (forwarding.ts). `undefined` for every other call: its own record, resolved or not, is the answer.
  */
 function forwardedRecords(
   node: ts.CallExpression,
@@ -332,28 +337,40 @@ function forwardedRecords(
     record.kind === 'FrontendCallSite'
       ? !namesAPath({ ok: true, value: record.template, resolutionTier: record.resolutionTier })
       : record.category === 'runtime-computed-segment' || record.category === 'string-concatenation';
-  const request = unread ? httpRequestOf(node, checker) : undefined;
-  const traced = request?.url && forwarding.trace(request.url);
+  const unrooted = !unread && record.kind === 'FrontendCallSite' && record.template.startsWith('{*}');
+  const request = unread || unrooted ? httpRequestOf(node, checker) : undefined;
+  if (!request?.url) {
+    return undefined;
+  }
+  const bases = unrooted ? forwarding.basesInTable(request.url) : undefined;
+  if (bases && record.kind === 'FrontendCallSite') {
+    const rest = record.template.slice('{*}'.length);
+    return { escapes: false, records: bases.map((base) => ({ ...record, template: base + rest })) };
+  }
+  const traced: Forwarding | undefined = unrooted ? forwarding.traceBase(request.url) : forwarding.trace(request.url);
   return traced && {
     escapes: traced.escapes,
     records: traced.sites.map((site) => {
       const sourceFile = site.call.getSourceFile();
       const verb = request.verb ?? forwarding.fetchMethod(request.options, site.bound) ?? 'GET';
-      return recordOf(verb, site.url, relativePath(sourceFile.fileName).replace(/\\/g, '/'), positionOf(site.call, sourceFile));
+      const made = recordOf(verb, site.url, relativePath(sourceFile.fileName).replace(/\\/g, '/'), positionOf(site.call, sourceFile));
+      return made.kind === 'FrontendCallSite' && site.fromFactory ? { ...made, fromFactory: true } : made;
     }),
   };
 }
 
-/** One record per verb and position: a helper with two HTTP calls reports its caller twice, and a
- * position is what identifies a call site downstream. A resolved record wins, also over the
+/** One record per verb, URL and position: a helper with two HTTP calls reports its caller twice, and one
+ * call of a factory makes every call of the service it returns. A resolved record wins, also over the
  * "unrecognized client" one that a call of a hand-written client (`api.get('/x')`) has by itself. */
 function withoutRepeats(records: CallSiteRecord[]): CallSiteRecord[] {
   const byPlace = new Map<string, CallSiteRecord>();
+  const placeOf = (record: CallSiteRecord): string => `${record.verb} ${record.file}:${record.line}:${record.column}`;
+  const resolvedAt = new Set(records.filter((r) => r.kind === 'FrontendCallSite').map(placeOf));
   for (const record of records) {
-    const place = `${record.verb} ${record.file}:${record.line}:${record.column}`;
-    const known = byPlace.get(place);
-    if (!known || (known.kind === 'UnresolvedCallSite' && record.kind === 'FrontendCallSite')) {
-      byPlace.set(place, record);
+    const place = placeOf(record);
+    const key = record.kind === 'FrontendCallSite' ? `${place} ${record.template}` : place;
+    if (!byPlace.has(key) && (record.kind === 'FrontendCallSite' || !resolvedAt.has(place))) {
+      byPlace.set(key, record);
     }
   }
   const read = new Set(records.filter((r) => r.kind === 'FrontendCallSite').map((r) => `${r.file}:${r.line}:${r.column}`));
