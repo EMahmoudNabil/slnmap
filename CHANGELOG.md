@@ -2,6 +2,33 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
+## Unreleased
+
+Needs slnmap-ts 0.7.0, which `analyze-ts` pins. No graph schema change; run `slnmap analyze-ts` and `link` once to get
+the new calls.
+
+### Fixed
+
+- **Frontend calls whose URL begins with a parameter are linked.** `apiClient.get(\`${base}/items\`)` was one call site with
+  an open beginning and, as a rule, an orphan. Now it is followed to who names the beginning:
+  - a factory: `createOrderService('/Orders')` is every call of the service it makes, reported where the factory is called;
+  - a function that appends to the route it gets: `checkImport('/Orders/import')`;
+  - a constant table: `${BASE_OF[source]}/options` is one call for each value of the table.
+
+  In a large private frontend 23 such call sites became 150 with their whole URL, 127 of them linked. "Who calls this endpoint"
+  had no answer for seven services that one factory makes.
+
+### Added
+
+- **`explain` takes `"code": false`**: an outline without the code, 32 to 55% of the length for five endpoints and entities
+  measured. The attributes stay, because they hold the permission.
+
+### Changed
+
+- **A call that a factory makes is marked.** It is there to be sent, and whether a page does is not known from there. Without an
+  endpoint it is not an orphan: `find_orphan_calls` lists it in a note of its own, and `slnmap check` does not fail on it.
+- `explain` names the file of several constants once.
+
 ## 0.23.0
 
 Endpoints registered through a helper of your own are in the graph, and an answer names the registrations it does not

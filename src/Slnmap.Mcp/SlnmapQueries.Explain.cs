@@ -18,6 +18,66 @@ public sealed partial class SlnmapQueries
     private const string ValidatorBase = "FluentValidation.AbstractValidator<";
 
     /// <summary>
+    /// The same answer, and without <paramref name="code"/> its outline: which code belongs to it and where, who
+    /// uses it, the rules, constants and tests. That is what finding the way takes; the code is most of the length.
+    /// </summary>
+    public async Task<string> ExplainAsync(string target, bool code, CancellationToken cancellationToken = default)
+    {
+        string answer = await ExplainAsync(target, cancellationToken).ConfigureAwait(false);
+        return code ? answer : Outline(answer);
+    }
+
+    /// <summary>
+    /// An answer without its lines of code; the heading above them says how many there are. Attributes stay: they
+    /// hold the permission and the route. The constants go: without the code nobody asks for their values.
+    /// </summary>
+    internal static string Outline(string answer)
+    {
+        var kept = new List<string>();
+        int heading = 0, left = 0, total = 0;
+        bool constants = false;
+        foreach (string line in answer.Split('\n').Select(static l => l.TrimEnd('\r')).Append(string.Empty))
+        {
+            if (kept.Count > 0 && SourceLine().Match(line) is { Success: true } code)
+            {
+                left++;
+                if (line.AsSpan(code.Length).StartsWith("[", StringComparison.Ordinal))
+                {
+                    kept.Add(line);
+                }
+
+                continue;
+            }
+
+            constants = line.StartsWith(ConstantsHeading, StringComparison.Ordinal) || (constants && line.StartsWith(' '));
+            if (constants && line.StartsWith(' '))
+            {
+                continue;
+            }
+
+            if (left > 0)
+            {
+                kept[heading] += $" ({left} {(left == 1 ? "line" : "lines")})";
+                total += left;
+                left = 0;
+            }
+
+            heading = kept.Count;
+            kept.Add(line);
+        }
+
+        kept.RemoveAt(kept.Count - 1);
+        if (total > 0)
+        {
+            kept.Add($"An outline: {total} lines of code are left out. get_symbol_source shows one of these, explain without \"code\": false all of them.");
+        }
+
+        return string.Join(Environment.NewLine, kept);
+    }
+
+    private const string ConstantsHeading = "Constants it uses (";
+
+    /// <summary>
     /// One endpoint, mediator request, handler or method with the code a reader would open next: the
     /// registration, who calls it from the frontend, the request with its attributes, the validator, the
     /// handler, what the handler calls and the tests. Following that chain by hand is a search and a file
@@ -336,14 +396,38 @@ public sealed partial class SlnmapQueries
             return;
         }
 
-        builder.AppendLine($"Constants it uses ({rows.Count}):");
-        foreach (var (field, code) in rows.Take(ExplainListCap))
+        builder.AppendLine($"{ConstantsHeading}{rows.Count}):");
+        // Keys and statuses come by the dozen from one class: its file is named once.
+        foreach (var file in rows.Take(ExplainListCap).GroupBy(static r => r.Field.FilePath))
         {
-            builder.AppendLine($"  {ShortName(field)}{LocationSuffix(field, source)}{CodeSeparator}{code}");
+            if (file.Skip(1).Any())
+            {
+                builder.AppendLine($"  {file.Key}:");
+                foreach (var (field, code) in file)
+                {
+                    builder.AppendLine($"    {source.LineOf(field.FilePath!, field.Span?.Start ?? 0)} {ShortName(field)}{CodeSeparator}{ValueOf(field, code)}");
+                }
+            }
+            else
+            {
+                var (field, code) = file.First();
+                builder.AppendLine($"  {ShortName(field)}{LocationSuffix(field, source)}{CodeSeparator}{code}");
+            }
         }
 
         AppendMore(builder, rows.Count, ExplainListCap);
     }
+
+    /// <summary>`"risk.edit"` of `public const string Edit = "risk.edit";`: the row names the field already.</summary>
+    private static string ValueOf(SymbolNode field, string code)
+    {
+        int at = code.IndexOf($" {field.Name} = ", StringComparison.Ordinal);
+        return at < 0 ? code : code[(at + field.Name.Length + 4)..].TrimEnd(';');
+    }
+
+    /// <summary>One line of code in an answer: its number, at the beginning of the row.</summary>
+    [GeneratedRegex(@"^\d+ \| ")]
+    private static partial Regex SourceLine();
 
     /// <summary>The declaration with its attributes, without documentation comments and shared indentation.</summary>
     private static void AppendSource(StringBuilder builder, string title, SymbolNode node, LineResolver source, int maxLines)

@@ -193,6 +193,41 @@ public sealed class AgentAnswerTests : IDisposable
     }
 
     [Fact]
+    public void AnOutline_LeavesOutTheCode_AndKeepsWhatFindsIt()
+    {
+        string answer = string.Join('\n',
+            "PUT /api/orders/{id} — Orders.cs:9 | group.MapPut(Save, \"{id}\");",
+            "Request SaveOrder — SaveOrder.cs:3",
+            "3 | [Authorize(\"orders.edit\")]",
+            "4 | public record SaveOrder(int Id);",
+            "Handler SaveOrderHandler.Handle — SaveOrder.cs:8",
+            "8 | public Task Handle(SaveOrder request)",
+            "9 | {",
+            "10 |     return Store(request);",
+            "... goes on to line 90.",
+            "Constants it uses (2):",
+            "  Keys.cs:",
+            "    3 Keys.Required | \"required\"",
+            "Tests that use it directly (1): SaveOrderTests.Saves");
+
+        Assert.Equal(
+            string.Join(Environment.NewLine,
+                "PUT /api/orders/{id} — Orders.cs:9 | group.MapPut(Save, \"{id}\");",
+                "Request SaveOrder — SaveOrder.cs:3 (2 lines)",
+                "3 | [Authorize(\"orders.edit\")]",
+                "Handler SaveOrderHandler.Handle — SaveOrder.cs:8 (3 lines)",
+                "... goes on to line 90.",
+                "Constants it uses (2):",
+                "Tests that use it directly (1): SaveOrderTests.Saves",
+                "An outline: 5 lines of code are left out. get_symbol_source shows one of these, explain without \"code\": false all of them."),
+            SlnmapQueries.Outline(answer));
+    }
+
+    [Fact]
+    public void AnOutline_OfAnAnswerWithoutCode_IsThatAnswer() =>
+        Assert.Equal("No symbol matches 'X'.", SlnmapQueries.Outline("No symbol matches 'X'."));
+
+    [Fact]
     public async Task NameOfSeveralOverloads_AnswersEachOnItsOwn_ButNotForScripts()
     {
         var graph = OrderGraph();
