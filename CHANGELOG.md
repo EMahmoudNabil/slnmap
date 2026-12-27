@@ -9,19 +9,19 @@ the new calls.
 
 ### Fixed
 
-- **Frontend calls whose URL begins with a parameter are linked.** `apiClient.get(\`${base}/items\`)` was one call site with
+- **Frontend calls whose URL begins with a parameter are linked.** ``apiClient.get(`${base}/items`)`` was one call site with
   an open beginning and, as a rule, an orphan. Now it is followed to who names the beginning:
   - a factory: `createOrderService('/Orders')` is every call of the service it makes, reported where the factory is called;
   - a function that appends to the route it gets: `checkImport('/Orders/import')`;
   - a constant table: `${BASE_OF[source]}/options` is one call for each value of the table.
 
-  In a large private frontend 23 such call sites became 150 with their whole URL, 127 of them linked. "Who calls this endpoint"
+  In a large private frontend 23 such call sites became 150 with their whole URL, 139 of them linked. "Who calls this endpoint"
   had no answer for seven services that one factory makes.
 
 ### Added
 
-- **`explain` takes `"code": false`**: an outline without the code, 32 to 55% of the length for five endpoints and entities
-  measured. The attributes stay, because they hold the permission.
+- **`explain` takes `"code": false`**: an outline without the code, 31 to 55% of the length for the four endpoints and one entity
+  measured. The attributes stay, because they hold the permission. A whole feature (`/api/orders/*`) hardly gets shorter: it has little code.
 
 ### Changed
 
