@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "producer": "slnmap-ts",
-  "producerVersion": "0.7.0",
+  "producerVersion": "0.8.0",
   "project": {
     "root": ".",
     "tsconfig": "tsconfig.json"
@@ -12,15 +12,14 @@
     "unmatchedPatterns": []
   },
   "stats": {
-    "resolvedCount": 8,
-    "unresolvedCount": 7,
-    "coveragePercent": 53.3,
+    "resolvedCount": 9,
+    "unresolvedCount": 6,
+    "coveragePercent": 60,
     "byCategory": {
       "dynamic-base-url": 1,
       "string-concatenation": 1,
       "non-constant-identifier": 1,
       "unrecognized-callee": 2,
-      "dynamic-import-or-indirection": 1,
       "resolution-depth-exceeded": 1
     }
   },
@@ -114,15 +113,15 @@
       "spanEnd": 2091
     },
     {
-      "kind": "UnresolvedCallSite",
+      "kind": "FrontendCallSite",
       "verb": "GET",
-      "category": "dynamic-import-or-indirection",
-      "reason": "receiver flows through a dynamic import/require: 'client.default'",
+      "template": "/Deferred/endpoint",
+      "resolutionTier": "literal",
       "file": "src/services/dynamicService.ts",
       "line": 46,
       "column": 10,
-      "spanStart": 2348,
-      "spanEnd": 2388
+      "spanStart": 2362,
+      "spanEnd": 2402
     },
     {
       "kind": "UnresolvedCallSite",
@@ -132,8 +131,8 @@
       "file": "src/services/dynamicService.ts",
       "line": 64,
       "column": 10,
-      "spanStart": 3038,
-      "spanEnd": 3060
+      "spanStart": 3052,
+      "spanEnd": 3074
     },
     {
       "kind": "FrontendCallSite",

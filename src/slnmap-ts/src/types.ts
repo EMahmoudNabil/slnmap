@@ -31,6 +31,9 @@ export interface ResolvedCallSite {
   /** Since 0.7.0: the call is a member of an object that a factory made here (`createOrderService('/Orders')`).
    * It is there to be sent; whether a page does is not known from this place. */
   fromFactory?: true;
+  /** Since 0.8.0: which `{*}` of the template, counted from 0, hold a number. `/Orders/{*}` with a number is
+   * never `/Orders/summary`. */
+  numberHoles?: number[];
   file: string;
   line: number;
   column: number;

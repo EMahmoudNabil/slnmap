@@ -1,8 +1,8 @@
 import ts from 'typescript';
 import type { LoadedProgram } from './program.js';
-import { HTTP_VERB_METHODS, httpRequestOf, isKnownHttpClient, resolveHttpWrapper } from './detection.js';
+import { HTTP_VERB_METHODS, httpRequestOf, isKnownHttpClient, isRequestMock, resolveHttpWrapper } from './detection.js';
 import { namesAPath, UrlForwarding, type Forwarding } from './forwarding.js';
-import { foldUrlArgument, noteExtendedClasses, tracesThroughDynamicImportOrRequire, unwrap, type UrlFoldResult } from './resolve.js';
+import { foldUrlArgument, noteExtendedClasses, readNumberHoles, tracesThroughDynamicImportOrRequire, unwrap, type UrlFoldResult } from './resolve.js';
 import type { CallSiteRecord, ResolutionTier, UnresolvedCallSiteRecord, UnresolvedCategory } from './types.js';
 
 interface Position {
@@ -213,8 +213,12 @@ function classifyCallExpression(
   if (ts.isPropertyAccessExpression(callee) && HTTP_VERB_METHODS.has(callee.name.text)) {
     const verb = HTTP_VERB_METHODS.get(callee.name.text)!;
     const receiver = callee.expression;
+    if (isRequestMock(receiver, checker)) {
+      return null;
+    }
 
-    if (tracesThroughDynamicImportOrRequire(receiver, checker)) {
+    const known = isKnownHttpClient(receiver, checker);
+    if (!known && tracesThroughDynamicImportOrRequire(receiver, checker)) {
       return unresolved(
         verb,
         'dynamic-import-or-indirection',
@@ -224,7 +228,7 @@ function classifyCallExpression(
       );
     }
 
-    if (!isKnownHttpClient(receiver, checker)) {
+    if (!known) {
       const wrapperResult = classifyWrapperForward(node, callee, verb, file, position, checker);
       if (wrapperResult) {
         return wrapperResult;
@@ -379,6 +383,15 @@ function withoutRepeats(records: CallSiteRecord[]): CallSiteRecord[] {
   );
 }
 
+/** Takes the marks of `foldUrlArgument` out of a template and says which holes had one. */
+function withNumberHoles(record: CallSiteRecord): CallSiteRecord {
+  if (record.kind !== 'FrontendCallSite') {
+    return record;
+  }
+  const { template, numberHoles } = readNumberHoles(record.template);
+  return numberHoles.length > 0 ? { ...record, template, numberHoles } : record;
+}
+
 /** Walks every in-project source file's call expressions and returns call-site records sorted
  * by (file, line, column) — deterministic, byte-identical output across runs on unchanged input
  * (the investigation's determinism contract, §Q1/§Q2.2). */
@@ -411,5 +424,5 @@ export function extractCallSites(loaded: LoadedProgram): CallSiteRecord[] {
     ts.forEachChild(sourceFile, visit);
   }
 
-  return withoutRepeats(records).sort(compareRecords);
+  return withoutRepeats(records.map(withNumberHoles)).sort(compareRecords);
 }

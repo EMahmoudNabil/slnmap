@@ -39,8 +39,8 @@ export function fetchViaCustom() {
   return customClient.get('/Custom/endpoint');
 }
 
-// Category: dynamic-import-or-indirection -- the client itself arrives through a dynamic
-// `import()`; static resolution stops at the indirection.
+// Resolved since slnmap-ts 0.8.0 -- the client arrives through a dynamic `import()` of a module
+// that is named here, so it is followed to its `axios.create()`.
 export async function fetchViaDynamicImport() {
   const client = await import('./apiClient');
   return client.default.get('/Deferred/endpoint');

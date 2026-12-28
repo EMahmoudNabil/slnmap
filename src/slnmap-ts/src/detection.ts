@@ -80,9 +80,25 @@ export function importedModuleSpecifierText(symbol: ts.Symbol): string | undefin
  * the default / namespace import of `axios` itself (v0.5.0: every verb on it sends a request).
  * On-demand, not a pre-built registry: resolves the ORIGINAL declaration behind the alias chain
  * and inspects it directly, so a barrel's default->named rename (investigation §Q3.1) and a
- * direct `export default axios.create(...)` both resolve without separate handling.
+ * direct `export default axios.create(...)` both resolve without separate handling. A client that
+ * is not declared that way is known by its type (`hasClientType`).
  */
 export function isKnownHttpClient(expr: ts.Expression, checker: ts.TypeChecker): boolean {
+  return isMadeByAxios(expr, checker) || hasClientType(expr, checker);
+}
+
+/** What `client` is in `const { default: client } = await import('./apiClient')`: an export of that module. */
+function loadedExport(symbol: ts.Symbol, checker: ts.TypeChecker): ts.Symbol | undefined {
+  const element = symbol.valueDeclaration;
+  if (!element || !ts.isBindingElement(element) || !ts.isObjectBindingPattern(element.parent) || !ts.isVariableDeclaration(element.parent.parent)) {
+    return undefined;
+  }
+  const loaded = element.parent.parent.initializer;
+  const name = element.propertyName ?? element.name;
+  return loaded && ts.isAwaitExpression(loaded) && ts.isIdentifier(name) ? checker.getTypeAtLocation(loaded).getProperty(name.text) : undefined;
+}
+
+function isMadeByAxios(expr: ts.Expression, checker: ts.TypeChecker): boolean {
   const symbol = checker.getSymbolAtLocation(expr);
   if (!symbol) {
     return false;
@@ -90,7 +106,7 @@ export function isKnownHttpClient(expr: ts.Expression, checker: ts.TypeChecker):
   if (isAxiosImport(symbol)) {
     return true;
   }
-  const resolved = resolveAlias(symbol, checker);
+  const resolved = resolveAlias(loadedExport(symbol, checker) ?? symbol, checker);
   const decl = resolved.valueDeclaration ?? resolved.declarations?.[0];
   if (!decl) {
     return false;
@@ -102,6 +118,31 @@ export function isKnownHttpClient(expr: ts.Expression, checker: ts.TypeChecker):
     return isAxiosCreateCall(decl.expression, checker);
   }
   return false;
+}
+
+/** The types whose verb methods send a request, with the package that declares each. */
+const CLIENT_TYPES = new Map([
+  ['AxiosInstance', 'axios'],
+  ['AxiosStatic', 'axios'],
+  ['Axios', 'axios'],
+  ['APIRequestContext', 'playwright-core'],
+]);
+
+/**
+ * v0.8.0: a client that no `axios.create()` can be followed to - a parameter, what a function returns,
+ * `(await import('./apiClient')).default`, the `page.request` of Playwright - is known by its type. Without
+ * the package's own types installed this says nothing, and the ways that read the source still work.
+ */
+function hasClientType(expr: ts.Expression, checker: ts.TypeChecker): boolean {
+  const symbol = checker.getNonNullableType(checker.getTypeAtLocation(expr)).getSymbol();
+  const declaredBy = symbol && CLIENT_TYPES.get(symbol.getName());
+  return declaredBy !== undefined && (symbol?.declarations ?? []).some((d) => d.getSourceFile().fileName.includes(`/node_modules/${declaredBy}/`));
+}
+
+/** `http.get('/api/orders', () => ...)` of msw says how a test answers a request. It sends none. */
+export function isRequestMock(receiver: ts.Expression, checker: ts.TypeChecker): boolean {
+  const symbol = checker.getSymbolAtLocation(receiver);
+  return symbol !== undefined && importedModuleSpecifierText(symbol) === 'msw';
 }
 
 /** `import axios from 'axios'`, `import * as axios`, `import { default as axios }`; not `{ isAxiosError }`. */

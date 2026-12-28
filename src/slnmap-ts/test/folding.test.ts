@@ -307,3 +307,46 @@ test('0.5.0: a helper whose URL is all runtime values stays unresolved', () => {
     'runtime-computed-segment',
   );
 });
+
+const numberHolesOf = (files: Record<string, string>): Record<string, number[] | undefined> =>
+  Object.fromEntries(
+    extract({ projectRoot: project({ 'src/apiClient.ts': AXIOS_CLIENT, ...files }) }).callSites.map((c) =>
+      c.kind === 'FrontendCallSite' ? [c.template, c.numberHoles] : [c.reason, undefined],
+    ),
+  );
+
+test('0.8.0: a hole that holds a number is said to, by its place among the holes of the path', () => {
+  const holes = numberHolesOf({
+    'src/call.ts': `
+      import apiClient from './apiClient';
+      type Id = number;
+      export const byNumber = (id: number) => apiClient.get(\`/a/\${id}\`);
+      export const byAlias = (id: Id | undefined) => apiClient.get(\`/b/\${id}\`);
+      export const byText = (id: string) => apiClient.get(\`/c/\${id}\`);
+      export const byEither = (id: number | string) => apiClient.get(\`/d/\${id}\`);
+      export const byAnything = (id: any) => apiClient.get(\`/e/\${id}\`);
+      export const second = (kind: string, id: number, page: number) => apiClient.get(\`/f/\${kind}/\${id}?page=\${page}\`);
+    `,
+  });
+  assert.deepEqual(holes, {
+    '/a/{*}': [0],
+    '/b/{*}': [0],
+    '/c/{*}': undefined,
+    '/d/{*}': undefined,
+    '/e/{*}': undefined,
+    '/f/{*}/{*}?page={*}': [1],
+  });
+});
+
+test('0.8.0: a number stays one through a URL helper and through a function that is given the URL', () => {
+  const holes = numberHolesOf({
+    'src/call.ts': `
+      import apiClient from './apiClient';
+      const orderUrl = (id: number) => \`/Orders/\${id}\`;
+      export const lines = (id: number) => apiClient.get(\`\${orderUrl(id)}/lines\`);
+      const load = (url: string) => apiClient.get(url);
+      export const items = (kind: string, id: number) => load(\`/Items/\${kind}/\${id}\`);
+    `,
+  });
+  assert.deepEqual(holes, { '/Orders/{*}/lines': [0], '/Items/{*}/{*}': [1] });
+});

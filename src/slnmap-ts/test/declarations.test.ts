@@ -145,3 +145,68 @@ test('a component loader is no function of its own', () => {
   });
   assert.ok(!s.declarations.some((d) => d.fqn === 'src/routes.tsx#Page'));
 });
+
+const FILES_HOOK = `
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { getOrder, deleteOrder, orderApi } from './orders';
+interface Files { show: (id: number) => void; remove: (id: number) => void; both: () => void; busy: boolean }
+export function useFiles(): Files {
+  const [busy] = useState(false);
+  const show = useCallback((id: number) => { getOrder(id); }, []);
+  const remove = (id: number) => { deleteOrder(id); };
+  function both() { show(1); remove(1); }
+  useEffect(() => { orderApi.archive(1); }, [show]);
+  return { show, remove, both, busy };
+}
+`;
+const REACT = "declare module 'react' { export function useCallback<T>(f: T, d: unknown[]): T; export function useMemo<T>(f: () => T, d: unknown[]): T; export function useEffect(f: () => void, d: unknown[]): void; export function useState<T>(v: T): [T, (v: T) => void] }";
+
+test('0.8.0: a function that a hook returns is a declaration of its own, used by who takes it', () => {
+  const s = structureOf({
+    'src/react.d.ts': REACT,
+    'src/useFiles.ts': FILES_HOOK,
+    'src/taker.ts': "import { useFiles } from './useFiles'; export function useShow() { const { show: open, busy } = useFiles(); return busy ? null : open; }",
+    'src/member.ts': "import { useFiles } from './useFiles'; export function useRemove() { const files = useFiles(); files.remove(2); }",
+    'src/direct.ts': "import { useFiles } from './useFiles'; export function useDirect() { useFiles().remove(3); }",
+    'src/whole.ts': "import { useFiles } from './useFiles'; export function useWhole() { const files = useFiles(); return files; }",
+    'src/rest.ts': "import { useFiles } from './useFiles'; export function useRest() { const { busy, ...others } = useFiles(); return others; }",
+    'src/none.ts': "import { useFiles } from './useFiles'; export function useBusy() { const { busy } = useFiles(); return busy; }",
+  });
+  const members = ['both', 'remove', 'show'].map((name) => `src/useFiles.ts#useFiles.${name}`);
+  assert.deepEqual(s.declarations.filter((d) => d.fqn.startsWith('src/useFiles.ts#useFiles')).map((d) => [d.fqn, d.kind]), members.map((fqn) => [fqn, 'function']));
+
+  // What each function does is its own, what the hook does by itself is the hook's.
+  assert.deepEqual(usesFrom(s, members[2]!), ['src/orders.ts#getOrder']);
+  assert.deepEqual(usesFrom(s, members[1]!), ['src/orders.ts#deleteOrder']);
+  assert.deepEqual(usesFrom(s, members[0]!), [members[1], members[2]]);
+  assert.deepEqual(usesFrom(s, 'src/useFiles.ts#useFiles').filter((to) => !to.endsWith('#Files')), ['src/orders.ts#orderApi', 'src/orders.ts#orderApi.archive']);
+
+  assert.deepEqual(usesFrom(s, 'src/taker.ts#useShow'), [members[2]]);
+  assert.deepEqual(usesFrom(s, 'src/member.ts#useRemove'), [members[1]]);
+  assert.deepEqual(usesFrom(s, 'src/direct.ts#useDirect'), [members[1]]);
+  assert.deepEqual(usesFrom(s, 'src/whole.ts#useWhole'), members);
+  assert.deepEqual(usesFrom(s, 'src/rest.ts#useRest'), members);
+  assert.deepEqual(usesFrom(s, 'src/none.ts#useBusy'), []);
+});
+
+test('0.8.0: a hook that returns its functions through useMemo or a const is read too, another shape is left whole', () => {
+  const s = structureOf({
+    'src/react.d.ts': REACT,
+    'src/useMemoed.ts': `
+      import { useMemo } from 'react';
+      import { getOrder } from './orders';
+      export const useMemoed = () => { const show = () => getOrder(1); return useMemo(() => ({ show }), [show]); };
+      export const useConst = () => { const api = { show: () => getOrder(1) }; return api; };
+      export const usePair = () => { const show = () => getOrder(1); return [show]; };
+      export const useQueried = () => { const order = run(() => getOrder(1)); return { order }; };
+      declare function run<T>(f: () => T): T;
+    `,
+  });
+  const at = 'src/useMemoed.ts#';
+  assert.deepEqual(usesFrom(s, `${at}useMemoed.show`), ['src/orders.ts#getOrder']);
+  assert.deepEqual(usesFrom(s, `${at}useMemoed`), []);
+  assert.deepEqual(usesFrom(s, `${at}useConst.show`), ['src/orders.ts#getOrder']);
+  assert.deepEqual(usesFrom(s, `${at}usePair`), ['src/orders.ts#getOrder']);
+  // Whatever `run` does with the function, it does when the hook runs: that is the hook's own call.
+  assert.deepEqual(usesFrom(s, `${at}useQueried`), ['src/orders.ts#getOrder', `${at}run`]);
+});

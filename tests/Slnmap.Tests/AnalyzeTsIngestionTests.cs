@@ -229,11 +229,11 @@ public sealed class AnalyzeTsIngestionTests
             Assert.Equal(csharpNode, reloadedCsharp);
 
             // Stale frontend node gone; fresh set present (matching Task A's known fixture counts,
-            // 2026-08-28: 8/7 after the resolveHttpWrapper fixture addition, httpAgent.ts).
+            // 2026-08-28: 8/7 after the resolveHttpWrapper fixture addition, httpAgent.ts; 9/6 since slnmap-ts 0.8.0).
             Assert.False(graph.ContainsNode(staleFrontendNode.Id));
-            Assert.Equal(8, graph.Nodes.Count(n => n.Kind == NodeKind.FrontendCallSite));
-            Assert.Equal(7, graph.Nodes.Count(n => n.Kind == NodeKind.UnresolvedCallSite));
-            Assert.Equal(1 + 8 + 7, graph.NodeCount);
+            Assert.Equal(9, graph.Nodes.Count(n => n.Kind == NodeKind.FrontendCallSite));
+            Assert.Equal(6, graph.Nodes.Count(n => n.Kind == NodeKind.UnresolvedCallSite));
+            Assert.Equal(1 + 9 + 6, graph.NodeCount);
 
             // The frontend root's own repository state is recorded (this checkout's
             // HEAD here), under the frontend keys only; nothing when git can't tell.

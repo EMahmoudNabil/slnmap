@@ -51,5 +51,7 @@ test('the 5 resolved templates match RouteTemplateCrossStackSpecTests.cs\'s orac
   assert.ok(byTemplate.has('GET https://conduit.productionready.io/api/articles?limit=10&offset={*}'), 'httpAgent wrapper: GET');
   assert.ok(byTemplate.has('POST https://conduit.productionready.io/api/articles/{*}/favorite'), 'httpAgent wrapper: POST');
   assert.ok(byTemplate.has('DELETE https://conduit.productionready.io/api/articles/{*}/favorite'), 'httpAgent wrapper: DELETE');
-  assert.equal(resolved.length, 8);
+  // 0.8.0: a client behind `await import('./apiClient')` is followed to that module.
+  assert.ok(byTemplate.has('GET /Deferred/endpoint'), 'client loaded on demand');
+  assert.equal(resolved.length, 9);
 });

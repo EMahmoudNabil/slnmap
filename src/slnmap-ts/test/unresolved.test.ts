@@ -171,12 +171,12 @@ test('unrecognized-callee: verb-shaped method call on a receiver that is not a k
   assert.equal(site.verb, 'GET'); // the verb is known from syntax even though the receiver isn't
 });
 
-test('dynamic-import-or-indirection: the client itself arrives through a dynamic import()', () => {
+test('dynamic-import-or-indirection: the client arrives through a dynamic import() of a module nobody names', () => {
   const root = project({
     'src/apiClient.ts': AXIOS_CLIENT,
     'src/call.ts': `
-      export async function call() {
-        const client = await import('./apiClient');
+      export async function call(module: string) {
+        const client = await import(module);
         return client.default.get('/Deferred/endpoint');
       }
     `,
@@ -251,4 +251,79 @@ test('a shadowed local variable named "fetch" is silently excluded, not reported
   });
   const artifact = extract({ projectRoot: root });
   assert.equal(artifact.callSites.length, 0, `shadowed fetch must produce no call site at all; got: ${JSON.stringify(artifact.callSites)}`);
+});
+
+const AXIOS_TYPES = `
+export interface AxiosInstance { get(url: string): Promise<any>; post(url: string, body?: unknown): Promise<any> }
+export interface AxiosStatic extends AxiosInstance { create(config?: object): AxiosInstance }
+declare const axios: AxiosStatic;
+export default axios;
+`;
+
+const sitesOf = (files: Record<string, string>): string[] =>
+  extract({ projectRoot: project(files) }).callSites.map((c) => (c.kind === 'FrontendCallSite' ? `${c.verb} ${c.template}` : `${c.verb} ${c.category}`));
+
+test('0.8.0: a request that msw is told to answer is not a request', () => {
+  assert.deepEqual(
+    sitesOf({
+      'src/mocks.ts': `
+        import { http, HttpResponse } from 'msw';
+        import { rest as old } from 'msw';
+        export const handlers = [http.get('/api/orders', () => HttpResponse.json([])), old.post('/api/orders', () => null)];
+      `,
+    }),
+    [],
+  );
+});
+
+test('0.8.0: a client that is loaded on demand is followed to the module it is in', () => {
+  assert.deepEqual(
+    sitesOf({
+      'src/apiClient.ts': AXIOS_CLIENT,
+      'src/loaded.ts': `
+        export async function whole() { const client = await import('./apiClient'); return client.default.get('/whole'); }
+        export async function named() { const { default: client } = await import('./apiClient'); return client.get('/named'); }
+        export async function direct() { return (await import('./apiClient')).default.get('/direct'); }
+      `,
+    }),
+    ['GET /whole', 'GET /named', 'GET /direct'],
+  );
+});
+
+test('0.8.0: a client is known by its type, whichever way it got here', () => {
+  assert.deepEqual(
+    sitesOf({
+      'node_modules/axios/index.d.ts': AXIOS_TYPES,
+      'node_modules/axios/package.json': '{ "name": "axios", "types": "index.d.ts" }',
+      'node_modules/playwright-core/types/types.d.ts': 'export interface APIRequestContext { get(url: string): Promise<any> }',
+      'node_modules/playwright-core/package.json': '{ "name": "playwright-core", "types": "types/types.d.ts" }',
+      'src/apiClient.ts': AXIOS_CLIENT,
+      'src/given.ts': `
+        import type { AxiosInstance } from 'axios';
+        export const list = (client: AxiosInstance) => client.get('/given');
+      `,
+      'src/made.ts': `
+        import type { AxiosInstance } from 'axios';
+        declare function clientFor(tenant: string): AxiosInstance;
+        export const load = () => clientFor('a').get('/made');
+      `,
+      'src/page.ts': `
+        import type { APIRequestContext } from 'playwright-core';
+        export const visit = (page: { request: APIRequestContext }) => page.request.get('/visited');
+      `,
+    }),
+    ['GET /given', 'GET /made', 'GET /visited'],
+  );
+});
+
+test('0.8.0: a type of the project that is only named like a client is not one', () => {
+  assert.deepEqual(
+    sitesOf({
+      'src/own.ts': `
+        interface AxiosInstance { get(url: string): string }
+        export const read = (cache: AxiosInstance) => cache.get('/key');
+      `,
+    }),
+    ['GET unrecognized-callee'],
+  );
 });
