@@ -8,7 +8,7 @@
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>slnmap</ToolCommandName>
     <PackageId>Slnmap</PackageId>
-    <Version>0.24.0</Version>
+    <Version>0.25.0</Version>
     <RollForward>Major</RollForward>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageIcon>icon.png</PackageIcon>
@@ -16,17 +16,17 @@
     <Copyright>Copyright (c) 2026 the Slnmap authors. All rights reserved.</Copyright>
     <PackageProjectUrl>https://slnmap.dev</PackageProjectUrl>
     <PackageTags>dotnet;roslyn;mcp;ai;code-analysis;claude-code;knowledge-graph</PackageTags>
-    <PackageReleaseNotes>0.24.0 - frontend calls that a factory makes are linked to their endpoints. No graph schema change; run
-slnmap analyze-ts and link once more to get them. Ships with slnmap-ts 0.7.0.
+    <PackageReleaseNotes>0.25.0 - a frontend call is linked to the endpoint it means. No graph schema change; run slnmap analyze-ts
+and link once more to get the new answers. Ships with slnmap-ts 0.8.0.
 
-Fixed: a URL that begins with a parameter is followed to who names the beginning: a factory
-(createOrderService('/Orders')), a function that appends to the route it gets, a constant table.
+Added: slnmap link --proxy "/bff=/api" for a route the frontend serves itself and hands on to the backend.
+The tools take fqn, symbol, name, target and query for each other.
 
-Added: explain with "code": false gives an outline without the code. find_orphan_calls says which route
-page gets to a call, or that nothing uses it.
+Fixed: a URL filled with a number is not linked to the literal routes beside {id}. A function that a hook
+returns is used by who takes it, not by every user of the hook. A Next.js layout counts as a page. explain
+of a literal route answers for it. Clients loaded with import() or known by their type are recognised.
 
-Changed: a call that a factory makes and that has no endpoint is not an orphan, because no page may use
-it; it is listed apart, and slnmap check does not fail on it.
+Changed: msw mocks are not requests. slnmap check can find orphans in tests that it did not see before.
 
 Source: https://github.com/EMahmoudNabil/slnmap</PackageReleaseNotes>
   </PropertyGroup>
