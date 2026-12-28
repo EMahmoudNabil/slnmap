@@ -719,6 +719,14 @@ linkCommand.SetAction(async (parseResult, cancellationToken) =>
         + pal.Number(noMatch.ToString(CultureInfo.InvariantCulture)) + pal.Label(" no match, ")
         + pal.Number(verbMismatch.ToString(CultureInfo.InvariantCulture)) + pal.Label(" verb mismatch")
         + unknownVerbSuffix + ambiguousHostSuffix + pal.Label(")"));
+    int served = byOutcome[CallSiteLinkOutcome.ServedByFrontend].Count();
+    if (served > 0)
+    {
+        Console.WriteLine(
+            pal.Label("Frontend:  ") + pal.Number(served.ToString(CultureInfo.InvariantCulture))
+            + pal.Label(" call site(s) answered by the frontend itself (a route.ts or a file in public/)"));
+    }
+
     if (withHost > 0)
     {
         Console.WriteLine(
@@ -1673,7 +1681,13 @@ static async Task<IReadOnlyList<CallSiteLinkResult>> RelinkAsync(
     var tokenTolerance = CrossStackLinker.BuildTokenTolerance(
         await store.GetDisclosuresAsync(DisclosureKinds.RouteConvention, cancellationToken).ConfigureAwait(false),
         await store.GetDisclosuresAsync(DisclosureKinds.TokenSegments, cancellationToken).ConfigureAwait(false));
-    var results = CrossStackLinker.Link(linkInput, basePath, tokenTolerance, proxies);
+    var handlers = new List<SymbolNode>();
+    foreach (string name in FrontendServed.HandlerNames)
+    {
+        handlers.AddRange(await store.GetNodesByNameAsync(name, cancellationToken).ConfigureAwait(false));
+    }
+
+    var results = CrossStackLinker.Link(linkInput, basePath, tokenTolerance, proxies, FrontendServed.Of(handlers));
     var meta = new Dictionary<string, string>(StringComparer.Ordinal)
     {
         [MetaKeys.LinkerLastRun] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),

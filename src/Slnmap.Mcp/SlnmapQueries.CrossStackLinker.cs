@@ -55,7 +55,20 @@ public sealed partial class SlnmapQueries
         var tokenTolerance = CrossStackLinker.BuildTokenTolerance(
             await _store.GetDisclosuresAsync(DisclosureKinds.RouteConvention, cancellationToken).ConfigureAwait(false),
             await _store.GetDisclosuresAsync(DisclosureKinds.TokenSegments, cancellationToken).ConfigureAwait(false));
-        return CrossStackLinker.Link(graph, basePathPrefix, tokenTolerance, ProxyRoute.FromStored(meta.GetValueOrDefault(MetaKeys.LinkerProxyRoutes)));
+        return CrossStackLinker.Link(
+            graph, basePathPrefix, tokenTolerance, ProxyRoute.FromStored(meta.GetValueOrDefault(MetaKeys.LinkerProxyRoutes)),
+            onlyCallSites is null ? await FrontendServedAsync(cancellationToken).ConfigureAwait(false) : null);
+    }
+
+    private async Task<FrontendServed> FrontendServedAsync(CancellationToken cancellationToken)
+    {
+        var handlers = new List<SymbolNode>();
+        foreach (string name in FrontendServed.HandlerNames)
+        {
+            handlers.AddRange(await _store.GetNodesByNameAsync(name, cancellationToken).ConfigureAwait(false));
+        }
+
+        return FrontendServed.Of(handlers);
     }
 
     /// <summary>
@@ -190,58 +203,129 @@ public sealed partial class SlnmapQueries
             return await NoResolvedCallSitesMessageAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        var disclosed = results
-            .Where(r => r.Outcome is CallSiteLinkOutcome.NoSkeletonMatch or CallSiteLinkOutcome.VerbMismatch or CallSiteLinkOutcome.UnknownVerb or CallSiteLinkOutcome.AmbiguousHost)
+        var orphans = results
+            .Where(static r => r.Outcome is CallSiteLinkOutcome.NoSkeletonMatch or CallSiteLinkOutcome.VerbMismatch or CallSiteLinkOutcome.UnknownVerb or CallSiteLinkOutcome.AmbiguousHost)
             .Where(r => outcomeFilter is null || r.Outcome == outcomeFilter)
             .ToList();
         // A call that a factory makes is only there to be sent: without an endpoint it may be a member nobody uses.
-        var unused = disclosed.Where(static r => CallSiteIdentity.IsFromFactory(r.CallSite)).ToList();
-        disclosed = disclosed.Except(unused).ToList();
+        var unused = orphans.Where(static r => CallSiteIdentity.IsFromFactory(r.CallSite)).ToList();
+        orphans = orphans.Except(unused).ToList();
+        var isTest = await TestCodeFilterAsync(cancellationToken).ConfigureAwait(false);
 
         var builder = new StringBuilder();
-        if (disclosed.Count == 0)
+        if (orphans.Count == 0)
         {
-            builder.AppendLine(outcomeFilter is null
-                ? $"0 orphaned call sites — all {results.Count - unused.Count} link to at least one endpoint."
-                : $"0 call sites in category '{category}'.");
-            AppendFactoryCallsWithoutEndpoint(builder, unused);
-            await AppendLinkerStalenessNoteAsync(builder, cancellationToken).ConfigureAwait(false);
-            await AppendRouteConventionNoteAsync(builder, cancellationToken).ConfigureAwait(false);
-            await AppendUnresolvedPointerNoteAsync(builder, cancellationToken).ConfigureAwait(false);
-            return builder.ToString().TrimEnd();
+            int served = results.Count(static r => r.Outcome == CallSiteLinkOutcome.ServedByFrontend);
+            builder.AppendLine(outcomeFilter is not null
+                ? $"0 call sites in category '{category}'."
+                : served == 0
+                    ? $"0 orphaned call sites — all {results.Count - unused.Count} link to at least one endpoint."
+                    : $"0 orphaned call sites — {results.Count - unused.Count - served} link to at least one endpoint.");
+        }
+        else
+        {
+            string counts = string.Join(", ", OrphanCategories
+                .Select(c => (c.Key, Count: orphans.Count(r => r.Outcome == c.Outcome)))
+                .Where(static c => c.Count > 0)
+                .Select(static c => $"{c.Key} {c.Count}"));
+            builder.AppendLine($"{orphans.Count} orphaned call site(s) ({counts}):");
+            await AppendOrphansByReachAsync(builder, orphans, isTest, cancellationToken).ConfigureAwait(false);
         }
 
-        builder.AppendLine($"{disclosed.Count} orphaned call site(s){(outcomeFilter is null ? string.Empty : $" ({category})")}:");
-        int hidden = 0;
-        foreach (var group in disclosed.GroupBy(r => r.Outcome).OrderBy(g => g.Key.ToString(), StringComparer.Ordinal))
+        if (outcomeFilter is null)
         {
-            string categoryKey = OrphanCategories.First(c => c.Outcome == group.Key).Key;
-            builder.AppendLine($"  {categoryKey} ({group.Count()}):");
+            AppendServedByFrontend(builder, results);
+        }
+
+        AppendFactoryCallsWithoutEndpoint(builder, [.. unused.Where(r => !isTest(r.CallSite))]);
+        if (orphans.Count > 0)
+        {
+            await AppendUnresolvedRegistrationsAsync(builder, cancellationToken, "are not in the graph, so a call to one of them is in this list").ConfigureAwait(false);
+        }
+
+        await AppendLinkerStalenessNoteAsync(builder, cancellationToken).ConfigureAwait(false);
+        await AppendRouteConventionNoteAsync(builder, cancellationToken).ConfigureAwait(false);
+        await AppendUnresolvedPointerNoteAsync(builder, cancellationToken).ConfigureAwait(false);
+        return builder.ToString().TrimEnd();
+    }
+
+    /// <summary>Who gets to an orphan, in the order in which they are worth reading: what a user can run into comes first.</summary>
+    private enum OrphanReach
+    {
+        Page,
+        NotKnown,
+        RuntimeBase,
+        Nothing,
+        Test,
+    }
+
+    private async Task AppendOrphansByReachAsync(
+        StringBuilder builder, IReadOnlyList<CallSiteLinkResult> orphans, Func<SymbolNode, bool> isTest, CancellationToken cancellationToken)
+    {
+        var rows = new List<(OrphanReach Reach, CallSiteLinkResult Result, string? Way)>();
+        foreach (var orphan in orphans.OrderBy(static r => r.CallSite.Fqn, StringComparer.Ordinal))
+        {
+            var (reach, way) = isTest(orphan.CallSite)
+                ? (OrphanReach.Test, null)
+                : await ReachOfAsync(orphan.CallSite, isTest, cancellationToken).ConfigureAwait(false);
+
+            // "{*}/icons/{*}": the address in front may be the backend's or another server's, so nothing is known to be missing.
+            bool runtimeBase = reach is OrphanReach.Page or OrphanReach.NotKnown && orphan.CallSite.Name.StartsWith("{*}", StringComparison.Ordinal);
+            rows.Add((runtimeBase ? OrphanReach.RuntimeBase : reach, orphan, way));
+        }
+
+        int hidden = 0;
+        foreach (var group in rows.GroupBy(static r => r.Reach).OrderBy(static g => g.Key))
+        {
+            if (group.Key == OrphanReach.Test)
+            {
+                int files = group.Select(static r => r.Result.CallSite.FilePath).Distinct(StringComparer.Ordinal).Count();
+                builder.AppendLine($"  in tests: {group.Count()} call(s) in {files} file(s), not listed");
+                continue;
+            }
+
+            builder.AppendLine($"  {HeadingOf(group.Key)} ({group.Count()}):");
             hidden += Math.Max(0, group.Count() - CrossStackListCap);
-            foreach (var result in group.OrderBy(r => r.CallSite.Fqn, StringComparer.Ordinal).Take(CrossStackListCap))
+            foreach (var (reach, result, way) in group.Take(CrossStackListCap))
             {
                 string conflict = result.ConflictingVerbEndpoints.Count > 0
                     ? $" — no {VerbOfCallSite(result.CallSite)} registered; " + string.Join(", ", result.ConflictingVerbEndpoints.Select(e => e.Fqn)) + " exists"
-                    : result.AmbiguityReason is { } reason ? $" — {reason}" : string.Empty;
-                builder.AppendLine($"    {CallSiteIdentity.PlaceOf(result.CallSite)} ({result.CallSite.Name}){conflict}");
-                if (await ReachOfAsync(result.CallSite, cancellationToken).ConfigureAwait(false) is { } reach)
+                    : result.AmbiguityReason is { } reason ? $" — {reason}"
+                    : result.Outcome == CallSiteLinkOutcome.UnknownVerb ? " — the verb is known only at run time" : string.Empty;
+                bool inRow = reach == OrphanReach.Nothing && way is not null;
+                builder.AppendLine($"    {CallSiteIdentity.PlaceOf(result.CallSite)} ({result.CallSite.Name}){conflict}{(inRow ? $" — {way}" : string.Empty)}");
+                if (!inRow && way is not null)
                 {
-                    builder.AppendLine($"      {reach}");
+                    builder.AppendLine($"      {way}");
                 }
             }
         }
 
         if (hidden > 0)
         {
-            builder.AppendLine($"  ...and {hidden} more — at most {CrossStackListCap} are listed per category; list_frontend_callsites pages through every call site.");
+            builder.AppendLine($"  ...and {hidden} more — at most {CrossStackListCap} are listed per group; list_frontend_callsites pages through every call site.");
+        }
+    }
+
+    private static string HeadingOf(OrphanReach reach) => reach switch
+    {
+        OrphanReach.Page => "a page gets to them",
+        OrphanReach.RuntimeBase => "the address starts with a value known only at run time, so it may be another server",
+        OrphanReach.Nothing => "nothing uses them",
+        _ => "no page is known to get to them",
+    };
+
+    private static void AppendServedByFrontend(StringBuilder builder, IReadOnlyList<CallSiteLinkResult> results)
+    {
+        var served = results.Where(static r => r.Outcome == CallSiteLinkOutcome.ServedByFrontend).ToList();
+        if (served.Count == 0)
+        {
+            return;
         }
 
-        AppendFactoryCallsWithoutEndpoint(builder, unused);
-        await AppendUnresolvedRegistrationsAsync(builder, cancellationToken, "are not in the graph, so a call to one of them is in this list").ConfigureAwait(false);
-        await AppendLinkerStalenessNoteAsync(builder, cancellationToken).ConfigureAwait(false);
-        await AppendRouteConventionNoteAsync(builder, cancellationToken).ConfigureAwait(false);
-        await AppendUnresolvedPointerNoteAsync(builder, cancellationToken).ConfigureAwait(false);
-        return builder.ToString().TrimEnd();
+        int files = served.Count(static r => r.ServedBy!.StartsWith("public/", StringComparison.Ordinal));
+        string by = string.Join(", ", new[] { ("route.ts", served.Count - files), ("public/", files) }.Where(static k => k.Item2 > 0).Select(static k => $"{k.Item1} {k.Item2}"));
+        builder.AppendLine($"note: {served.Count} more {(served.Count == 1 ? "call is" : "calls are")} answered by the frontend itself ({by}), not by an endpoint.");
     }
 
     /// <summary>
@@ -322,6 +406,7 @@ public sealed partial class SlnmapQueries
                     $"-> {result.Endpoints.Count} endpoints: " + string.Join(", ", result.Endpoints.Select(e => e.Fqn)) + $" ({ambiguity})",
                 CallSiteLinkOutcome.SetEdge => $"-> {result.Endpoints.Count} endpoints: " + string.Join(", ", result.Endpoints.Select(e => e.Fqn)),
                 CallSiteLinkOutcome.AmbiguousHost => $"[AmbiguousHost] {result.AmbiguityReason}",
+                CallSiteLinkOutcome.ServedByFrontend => $"-> {result.ServedBy} (the frontend itself)",
                 _ => $"[{result.Outcome}]",
             };
             // v0.13.0: "carry its host visibly" — an absolute-URL call site shows its host
@@ -348,31 +433,27 @@ public sealed partial class SlnmapQueries
 
     /// <summary>
     /// Whether a page gets to an HTTP call: "in orderApi.cancel; used by OrderDialog; pages: src/app/orders/page.tsx" is a
-    /// failure a user can see, "nothing uses orderApi.cancel" is dead code. Null when the graph does not say.
+    /// failure a user can see, "nothing uses orderApi.cancel" is dead code.
     /// </summary>
-    private async Task<string?> ReachOfAsync(SymbolNode call, CancellationToken cancellationToken)
+    private async Task<(OrphanReach Reach, string? Way)> ReachOfAsync(SymbolNode call, Func<SymbolNode, bool> isTest, CancellationToken cancellationToken)
     {
-        var isTest = await TestCodeFilterAsync(cancellationToken).ConfigureAwait(false);
-        if (isTest(call))
-        {
-            return "in a test";
-        }
-
         var held = await _store.GetEdgesAsync(call.Id, EdgeDirection.Incoming, RelationshipKind.Uses, cancellationToken).ConfigureAwait(false);
         var holder = (await _store.GetNodesByIdsAsync(held.Select(static e => e.SourceId), cancellationToken).ConfigureAwait(false))
             .OrderBy(static n => n.Fqn, StringComparer.Ordinal).FirstOrDefault(static n => n.Kind != NodeKind.FrontendModule);
         if (holder is null)
         {
-            return null;
+            return (OrphanReach.NotKnown, null);
         }
 
         if (RouteHandlerFile().IsMatch(holder.Fqn))
         {
-            return $"in {ShortName(holder)}, a route handler: the framework calls it";
+            return (OrphanReach.NotKnown, $"in {ShortName(holder)}, a route handler: the framework calls it");
         }
 
         string way = await UsersAndPagesAsync(holder, isTest, cancellationToken).ConfigureAwait(false);
-        return way.Length > 0 ? $"in {ShortName(holder)}{way}" : $"nothing uses {ShortName(holder)}";
+        return way.Length == 0
+            ? (OrphanReach.Nothing, $"nothing uses {ShortName(holder)}")
+            : (way.Contains("pages: ", StringComparison.Ordinal) ? OrphanReach.Page : OrphanReach.NotKnown, $"in {ShortName(holder)}{way}");
     }
 
     /// <summary>"src/app/api/files/route.ts#GET": Next.js calls the function, so no code of the project does.</summary>

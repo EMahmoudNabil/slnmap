@@ -4,8 +4,25 @@ All notable changes to Slnmap are documented here. Versions follow [SemVer](http
 
 ## Unreleased
 
+### Added
+
+- **A name is found the way it is at hand.** Every tool that takes a symbol now also takes it in another case (`iorder.total`), as a
+  signature copied from the code (`Repo.Get(int id, string? name = null)`), with `::`, and as a place: `src/Repo.cs:42`,
+  `Repo.cs:42`, `Repo.cs#L42`, `Repo.cs(42)` or the path alone. The case that is written still counts first, and when several symbols
+  fit they are listed, as before.
+- **`find_symbol` takes several words**, in any order: `cancel order` finds `OrderStore.CancelAsync`. It takes a path too, and lists
+  what the file declares.
+
 ### Changed
 
+- **`find_orphan_calls` starts with the calls a page gets to.** Then come those with a base address known only at run time and those
+  nothing uses; calls in tests are one line. The reason (`no-match`, `verb-mismatch`, ...) is counted in the first line and is still a filter.
+- **A call that the frontend answers itself is no orphan**: a route handler of a Next.js app (`app/api/session/route.ts` with a `GET`;
+  not a catch-all, which hands on what it gets) or a file in `public/`. `list_frontend_callsites` names what answers it, `slnmap link`
+  counts them, and `slnmap check` does not report them, so such an entry in a baseline or an ignore list can go.
+- **`find_unused_symbols` starts with types and methods**, and gives the properties as a number unless `kind` asks for them: most are
+  read by name.
+- `find_symbol` lists a symbol whose own name matches before one that has the text only in its namespace.
 - **Answers that need many small reads come up to twelve times faster.** Each read opened the database again, with an empty
   cache, up to hundreds of times for one answer. An answer now keeps one connection until it is given. On a large private solution
   (131,000 nodes, 713,000 edges): `explain` of an endpoint 1.2 s to 0.3 s, `get_type_hierarchy` of a base class 2.6 s to 0.2 s,

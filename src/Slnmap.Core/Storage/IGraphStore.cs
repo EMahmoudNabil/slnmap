@@ -103,6 +103,14 @@ public partial interface IGraphStore : IAsyncDisposable
             .Where(n => string.Equals(n.Name, name, StringComparison.Ordinal))];
 
     /// <summary>
+    /// The same whatever the case of its letters, for a name that <see cref="GetNodesByNameAsync"/> does not find: it
+    /// may read every node, so it is no replacement for it.
+    /// </summary>
+    async Task<IReadOnlyList<SymbolNode>> GetNodesByNameInAnyCaseAsync(string name, CancellationToken cancellationToken = default) =>
+        [.. (await FindNodesAsync($"%{name}%", int.MaxValue, 0, cancellationToken).ConfigureAwait(false))
+            .Where(n => string.Equals(n.Name, name, StringComparison.OrdinalIgnoreCase))];
+
+    /// <summary>
     /// How many edges (every kind except <see cref="RelationshipKind.Contains"/>) run from one
     /// container to another, where <paramref name="containerOf"/> names a node's container — its
     /// project, its namespace — or null to leave the node out. Edges inside one container are not
@@ -138,8 +146,8 @@ public partial interface IGraphStore : IAsyncDisposable
 
     /// <summary>
     /// Finds up to <paramref name="limit"/> nodes whose name or fully qualified name matches
-    /// <paramref name="pattern"/> (SQL LIKE semantics, <c>%</c> and <c>_</c> wildcards), shortest
-    /// FQN first, then by FQN, then by id — a stable order, so <paramref name="offset"/> (the number
+    /// <paramref name="pattern"/> (SQL LIKE semantics, <c>%</c> and <c>_</c> wildcards): those whose own
+    /// name matches first, then shortest FQN, then by FQN, then by id — a stable order, so <paramref name="offset"/> (the number
     /// of matches to skip) pages through it.
     /// </summary>
     Task<IReadOnlyList<SymbolNode>> FindNodesAsync(

@@ -35,7 +35,7 @@ public static class McpServerHost
         "the code itself, whole, with line numbers: ask it first and do not open those files again. The lists are " +
         "complete and rows show the line of code, so do not search for the same thing again or open a file only to " +
         "see that line. Files you edit meanwhile are taken into account: line numbers are those of the files now, and " +
-        "a note lists the changed lines that name the symbol. A unique short name works (Repo.Get). The graph has no text: use text search for labels, " +
+        "a note lists the changed lines that name the symbol. A unique short name works (Repo.Get), and so does a place (src/Repo.cs:42). The graph has no text: use text search for labels, " +
         "messages and configuration.";
 
     /// <param name="fullOutput">

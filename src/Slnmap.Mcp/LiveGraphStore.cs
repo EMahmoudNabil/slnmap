@@ -67,6 +67,9 @@ public sealed class LiveGraphStore : IGraphStore
     public async Task<IReadOnlyList<SymbolNode>> GetNodesByNameAsync(string name, CancellationToken cancellationToken = default) =>
         Nodes(await _graph.GetNodesByNameAsync(name, cancellationToken).ConfigureAwait(false));
 
+    public async Task<IReadOnlyList<SymbolNode>> GetNodesByNameInAnyCaseAsync(string name, CancellationToken cancellationToken = default) =>
+        Nodes(await _graph.GetNodesByNameInAnyCaseAsync(name, cancellationToken).ConfigureAwait(false));
+
     public async Task<IReadOnlyList<SymbolNode>> GetNodesByIdsAsync(IEnumerable<string> ids, CancellationToken cancellationToken = default) =>
         Nodes(await _graph.GetNodesByIdsAsync(ids, cancellationToken).ConfigureAwait(false));
 

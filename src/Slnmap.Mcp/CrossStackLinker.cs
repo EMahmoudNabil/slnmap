@@ -50,6 +50,12 @@ public enum CallSiteLinkOutcome
     /// endpoint, disclosed via <see cref="CallSiteLinkResult.AmbiguityReason"/> instead.
     /// </summary>
     AmbiguousHost,
+
+    /// <summary>
+    /// No endpoint, and none is missing: the frontend answers the call itself, with a route handler or a file
+    /// (<see cref="CallSiteLinkResult.ServedBy"/>).
+    /// </summary>
+    ServedByFrontend,
 }
 
 /// <summary>
@@ -83,6 +89,8 @@ public enum CallSiteLinkOutcome
 /// path — the base may have been a host, a base path, or both, so this is an inferred link.
 /// <paramref name="ViaProxy"/> is the route of the frontend the call was looked up through
 /// (<see cref="ProxyRoute.From"/>): the user said where it leads, the code of the call does not.
+/// <paramref name="ServedBy"/> is what of the frontend answers the call, for
+/// <see cref="CallSiteLinkOutcome.ServedByFrontend"/> only.
 /// </summary>
 public sealed record CallSiteLinkResult(
     SymbolNode CallSite,
@@ -94,7 +102,8 @@ public sealed record CallSiteLinkResult(
     bool ViaPrefixStripped = false,
     bool ViaTokenTransformerTolerance = false,
     bool ViaDynamicBase = false,
-    string? ViaProxy = null)
+    string? ViaProxy = null,
+    string? ServedBy = null)
 {
     /// <summary>
     /// The text every listing appends to a link that was inferred rather than literal — one
@@ -151,7 +160,8 @@ public static class CrossStackLinker
         CodeGraph graph,
         string basePathPrefix = DefaultBasePathPrefix,
         IReadOnlyDictionary<string, IReadOnlySet<int>>? tokenTolerance = null,
-        IReadOnlyList<ProxyRoute>? proxies = null)
+        IReadOnlyList<ProxyRoute>? proxies = null,
+        FrontendServed? served = null)
     {
         ArgumentNullException.ThrowIfNull(graph);
         ArgumentNullException.ThrowIfNull(basePathPrefix);
@@ -176,7 +186,25 @@ public static class CrossStackLinker
         var longestFirst = (proxies ?? []).OrderByDescending(static p => p.From.Length).ToList();
         return callSites
             .Select(callSite => LinkOne(callSite, endpoints, basePathPrefix, tokenTolerance, longestFirst))
+            .Select(result => AnsweredByFrontend(result, served ?? FrontendServed.Nothing))
             .ToList();
+    }
+
+    /// <summary>
+    /// A call without an endpoint may be one the frontend answers. The path is taken as it is written: with the base
+    /// path that a client adds to it, it goes to the backend.
+    /// </summary>
+    private static CallSiteLinkResult AnsweredByFrontend(CallSiteLinkResult result, FrontendServed served)
+    {
+        if (result.Outcome is not (CallSiteLinkOutcome.NoSkeletonMatch or CallSiteLinkOutcome.VerbMismatch) || result.Host is not null)
+        {
+            return result;
+        }
+
+        bool dynamicBase = TrySplitDynamicBase(result.CallSite.Name, out string path);
+        return served.AnswerTo(result.CallSite, VerbOf(result.CallSite.Fqn), path) is { } answer
+            ? new CallSiteLinkResult(result.CallSite, CallSiteLinkOutcome.ServedByFrontend, [], [], ViaDynamicBase: dynamicBase, ServedBy: answer)
+            : result;
     }
 
     /// <summary>One way to read a call's path: its skeleton, and what its own holes accept (null: anything).</summary>

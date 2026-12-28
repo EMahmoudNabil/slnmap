@@ -110,7 +110,14 @@ public sealed partial class SlnmapQueries
         int pageSize = kindFilter is null ? FindLimit : FindLimitWithKind;
         int total;
         List<SymbolNode> page;
-        if (kindFilter is null)
+        string[] words = query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (words.Length > 1)
+        {
+            var all = await NodesWithWordsAsync(words, kindFilter, cancellationToken).ConfigureAwait(false);
+            total = all.Count;
+            page = all.Skip(offset).Take(pageSize).ToList();
+        }
+        else if (kindFilter is null)
         {
             // Counted in the store (not by loading every match), so a one-letter query on a large
             // graph still reports its exact total cheaply.
@@ -129,10 +136,20 @@ public sealed partial class SlnmapQueries
             var all = ofKind
                 .Where(n => n.Name.Contains(query, StringComparison.OrdinalIgnoreCase)
                     || n.Fqn.Contains(query, StringComparison.OrdinalIgnoreCase))
-                .OrderBy(n => n.Fqn.Length)
+                .OrderByDescending(n => n.Name.Contains(query, StringComparison.OrdinalIgnoreCase))
+                .ThenBy(n => n.Fqn.Length)
                 .ThenBy(n => n.Fqn, StringComparer.Ordinal)
                 .ThenBy(n => n.Id, StringComparer.Ordinal)
                 .ToList();
+            total = all.Count;
+            page = all.Skip(offset).Take(pageSize).ToList();
+        }
+
+        if (total == 0 && await PlaceOfAsync(query, cancellationToken).ConfigureAwait(false) is { Files: [var file] } place)
+        {
+            var declared = await DeclaredInAsync(file, cancellationToken).ConfigureAwait(false);
+            var all = (place.Line is { } line ? new[] { AtLine(declared, file, line) }.OfType<SymbolNode>() : declared)
+                .Where(n => kindFilter is null || n.Kind == kindFilter).ToList();
             total = all.Count;
             page = all.Skip(offset).Take(pageSize).ToList();
         }
@@ -1425,12 +1442,28 @@ public sealed partial class SlnmapQueries
         return (matches[0], note);
     }
 
+    /// <summary>
+    /// The nodes with every one of <paramref name="words"/>, in any order and case: "cancel order" is
+    /// <c>OrderStore.CancelAsync</c>. Those with all of them in their own name come first.
+    /// </summary>
+    private async Task<IReadOnlyList<SymbolNode>> NodesWithWordsAsync(IReadOnlyList<string> words, NodeKind? kind, CancellationToken cancellationToken)
+    {
+        string longest = words.MaxBy(static w => w.Length)!;
+        return [.. (await _store.FindNodesAsync($"%{longest}%", int.MaxValue, cancellationToken: cancellationToken).ConfigureAwait(false))
+            .Where(n => (kind is null || n.Kind == kind) && words.All(w => n.Fqn.Contains(w, StringComparison.OrdinalIgnoreCase)))
+            .OrderByDescending(n => words.All(w => n.Name.Contains(w, StringComparison.OrdinalIgnoreCase)))
+            .ThenBy(static n => n.Fqn.Length).ThenBy(static n => n.Fqn, StringComparer.Ordinal).ThenBy(static n => n.Id, StringComparer.Ordinal)];
+    }
+
     private async Task<string> NotFoundAsync(string fqn, CancellationToken cancellationToken)
     {
         string seed = LastSegment(fqn);
+        string[] words = fqn.Contains('(', StringComparison.Ordinal) ? [] : fqn.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         var near = string.IsNullOrEmpty(seed)
             ? []
-            : await _store.FindNodesAsync($"%{seed}%", SuggestionCap, cancellationToken: cancellationToken).ConfigureAwait(false);
+            : words.Length > 1
+                ? [.. (await NodesWithWordsAsync(words, null, cancellationToken).ConfigureAwait(false)).Take(SuggestionCap)]
+                : await _store.FindNodesAsync($"%{seed}%", SuggestionCap, cancellationToken: cancellationToken).ConfigureAwait(false);
         if (near.Count == 0)
         {
             return $"No symbol with FQN '{fqn}'. Use find_symbol to search by name.";

@@ -393,6 +393,9 @@ public sealed partial class SqliteGraphStore : IGraphStore
     public Task<IReadOnlyList<SymbolNode>> GetNodesByNameAsync(string name, CancellationToken cancellationToken = default) =>
         GetNodesByColumnAsync("name", name, cancellationToken);
 
+    public Task<IReadOnlyList<SymbolNode>> GetNodesByNameInAnyCaseAsync(string name, CancellationToken cancellationToken = default) =>
+        GetNodesByColumnAsync("name COLLATE NOCASE", name, cancellationToken);
+
     /// <param name="column">A column name written in this class, never user input.</param>
     private async Task<IReadOnlyList<SymbolNode>> GetNodesByColumnAsync(string column, string value, CancellationToken cancellationToken)
     {
@@ -490,14 +493,14 @@ public sealed partial class SqliteGraphStore : IGraphStore
               SELECT id, kind, name, fqn, file, span_start, span_end, accessibility, member_flags
               FROM nodes
               WHERE name LIKE $pattern OR fqn LIKE $pattern
-              ORDER BY length(fqn), fqn, id
+              ORDER BY name LIKE $pattern DESC, length(fqn), fqn, id
               LIMIT $limit OFFSET $offset;
               """
             : """
               SELECT id, kind, name, fqn, file, span_start, span_end
               FROM nodes
               WHERE name LIKE $pattern OR fqn LIKE $pattern
-              ORDER BY length(fqn), fqn, id
+              ORDER BY name LIKE $pattern DESC, length(fqn), fqn, id
               LIMIT $limit OFFSET $offset;
               """;
         command.Parameters.AddWithValue("$pattern", pattern);

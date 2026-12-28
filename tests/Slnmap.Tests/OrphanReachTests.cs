@@ -40,8 +40,7 @@ public sealed class OrphanReachTests
 
         int cancelRow = Array.IndexOf(rows, "    POST src/orders/api.ts:3:9 (/orders/{*}/cancel)");
         Assert.Equal("      in orderApi.cancel; used by src/orders/Dialog.tsx#Dialog; pages: src/app/orders/page.tsx", rows[cancelRow + 1]);
-        int mergeRow = Array.IndexOf(rows, "    POST src/orders/api.ts:7:9 (/orders/merge)");
-        Assert.Equal("      nothing uses orderApi.merge", rows[mergeRow + 1]);
+        Assert.Contains("    POST src/orders/api.ts:7:9 (/orders/merge) — nothing uses orderApi.merge", rows);
         int handlerRow = Array.IndexOf(rows, "    GET src/app/api/icons/route.ts:2:9 (/icons)");
         Assert.EndsWith("a route handler: the framework calls it", rows[handlerRow + 1], StringComparison.Ordinal);
     }

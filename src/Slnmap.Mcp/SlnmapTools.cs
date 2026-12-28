@@ -20,13 +20,13 @@ public static class SlnmapTools
 
     [McpServerTool(Name = "find_symbol")]
     [Description(
-        "Search symbols by part of a name (case-insensitive), 20 per call, 50 with a kind filter. Finds C# " +
+        "Search symbols by part of a name, by several words of it (`cancel order`) or by a file's path, 20 per call, 50 with a kind filter. Finds C# " +
         "symbols, endpoints, and what the frontend declares (kinds FrontendComponent, FrontendHook, " +
         "FrontendFunction, FrontendType, FrontendValue, FrontendModule). Only needed when the name is unknown: the other tools take a unique short name. " +
         "Example: {\"query\": \"IShape\", \"kind\": \"Interface\"}")]
     public static Task<string> FindSymbol(
         IGraphStore store,
-        [Description("Text matched against symbol name and FQN (case-insensitive substring).")] string query,
+        [Description("Part of the name or FQN, in any case; or words, all of which it has.")] string query,
         [Description("Optional kind filter: Namespace, Class, Interface, Struct, Record, Enum, EnumMember, Delegate, Method, Constructor, Property, Field, Event, Endpoint, FrontendModule, FrontendComponent, FrontendHook, FrontendFunction, FrontendType, FrontendValue, UnresolvedReference.")] string? kind = null,
         [Description("Zero-based position to start listing from; the previous page's output names it. Default 0.")] int offset = 0,
         CancellationToken cancellationToken = default)
@@ -178,7 +178,7 @@ public static class SlnmapTools
         "Public/internal types and members nothing in the solution references, 50 per call, with the " +
         "exact total. Zero static references is not dead code (reflection, serialization, DI-only, " +
         "framework-invoked, external consumers), and the answer leads with that. Overrides, interface " +
-        "implementations, entry points, test projects and generated files are excluded and counted. " +
+        "implementations, entry points, test projects and generated files are excluded and counted; properties are a number without kind Property. " +
         "Example: {\"scope\": \"all\", \"kind\": \"Method\"}")]
     public static Task<string> FindUnusedSymbols(
         IGraphStore store,
@@ -276,9 +276,10 @@ public static class SlnmapTools
     [McpServerTool(Name = "find_orphan_calls")]
     [Description(
         "Frontend HTTP call sites (from `slnmap analyze-ts`) with no matching C# endpoint, computed " +
-        "live and grouped by reason: 'no-match' (no such path at any verb), 'verb-mismatch' (the route " +
+        "live: first those a page gets to, with the way there, then those nothing uses. " +
+        "Categories: 'no-match' (no such path at any verb), 'verb-mismatch' (the route " +
         "exists under another verb, which is named), 'verb-unknown' (the verb could not be read). " +
-        "Optionally one category. Example: {\"category\": \"verb-mismatch\"}")]
+        "Example: {\"category\": \"verb-mismatch\"}")]
     public static Task<string> FindOrphanCalls(
         IGraphStore store,
         [Description("Optional category filter: 'no-match', 'verb-mismatch', or 'verb-unknown'.")] string? category = null,
