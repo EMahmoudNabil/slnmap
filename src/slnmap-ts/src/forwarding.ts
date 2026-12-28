@@ -24,6 +24,8 @@ export interface ForwardedSite {
   url: UrlFoldResult;
   /** Every parameter between this call and the HTTP call, for reading the verb of a `fetch`. */
   bound: Bound;
+  /** `call` does not send the request: it makes an object that has the request as a member. */
+  fromFactory: boolean;
 }
 
 export interface Forwarding {
@@ -35,6 +37,11 @@ export interface Forwarding {
 /** Whether a fold produced a path with at least one written segment: `{*}/{*}` says nothing. */
 export function namesAPath(url: UrlFoldResult): boolean {
   return url.ok && /\w/.test(url.value.split('?')[0]!);
+}
+
+/** Whether it is also known what the path hangs on: `{*}/connections` could be under any prefix. */
+export function isRooted(url: UrlFoldResult): boolean {
+  return namesAPath(url) && url.ok && !url.value.startsWith('{*}');
 }
 
 interface Uses {
@@ -57,12 +64,58 @@ export class UrlForwarding {
    * or when no caller in the project settles it: the HTTP call then stays the one (unresolved) record.
    */
   trace(url: ts.Expression): Forwarding | undefined {
-    const forwarding = this.expand(url, [url], [], MAX_LEVELS);
+    const forwarding = this.expand(url, [url], [], MAX_LEVELS, url);
     return forwarding?.sites.some((site) => namesAPath(site.url)) ? forwarding : undefined;
   }
 
-  /** `chain` holds what each call passes, outermost call first. */
-  private expand(url: ts.Expression, expressions: ts.Expression[], chain: Bound[], levels: number): Forwarding | undefined {
+  /**
+   * v0.7.0: the calls that decide what `${base}/connections` hangs on. The path is written at the HTTP
+   * call and only its beginning comes through a parameter, most often that of a factory:
+   * `createOrderService('/Orders')` makes every call of the service, and each call of the factory is a set of
+   * call sites of its own. `undefined` when no caller names the beginning.
+   */
+  traceBase(url: ts.Expression): Forwarding | undefined {
+    const base = this.beginningOf(url);
+    const forwarding = base && this.expand(url, [base], [], MAX_LEVELS, url);
+    return forwarding?.sites.some((site) => isRooted(site.url)) ? forwarding : undefined;
+  }
+
+  /**
+   * The beginnings `${BASE_OF[source]}/services` can have: the values of a `const` object that is written
+   * out. `undefined` when it is no such lookup, or when one of the values is not a constant.
+   */
+  basesInTable(url: ts.Expression): string[] | undefined {
+    const base = this.beginningOf(url);
+    if (!base || !ts.isElementAccessExpression(base) || !ts.isIdentifier(base.expression)) {
+      return undefined;
+    }
+    const initializer = constInitializer(base.expression, this.checker);
+    const table = initializer && unwrap(initializer);
+    if (!table || !ts.isObjectLiteralExpression(table) || table.properties.length === 0) {
+      return undefined;
+    }
+    const values = table.properties.map((property) => {
+      const value = ts.isPropertyAssignment(property) ? foldUrlArgument(property.initializer, this.checker) : undefined;
+      return value?.ok && value.value.startsWith('/') && !value.value.includes('{*}') ? value.value : undefined;
+    });
+    return values.every((value) => value !== undefined) ? [...new Set(values)] : undefined;
+  }
+
+  /** `base` in `${base}/orders` and in `base + '/orders'`, also when the URL is a `const` made before the call. */
+  private beginningOf(url: ts.Expression, hops = 4): ts.Expression | undefined {
+    const e = unwrap(url);
+    if (ts.isTemplateExpression(e)) {
+      return e.head.text === '' ? unwrap(e.templateSpans[0]!.expression) : undefined;
+    }
+    if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      return this.beginningOf(e.left, hops) ?? unwrap(e.left);
+    }
+    const initializer = ts.isIdentifier(e) && hops > 0 ? constInitializer(e, this.checker) : undefined;
+    return initializer && this.beginningOf(initializer, hops - 1);
+  }
+
+  /** `chain` holds what each call passes, outermost call first; `at` is where the request is, or the last call towards it. */
+  private expand(url: ts.Expression, expressions: ts.Expression[], chain: Bound[], levels: number, at: ts.Node, made = false): Forwarding | undefined {
     if (levels <= 0) {
       return undefined;
     }
@@ -72,13 +125,16 @@ export class UrlForwarding {
         continue;
       }
       const sites: ForwardedSite[] = [];
+      const fromFactory = made || isMemberMadeBy(fn, at);
       for (const call of calls) {
         const bound = this.bind(fn, call);
         const all = [bound, ...chain];
         const folded = foldUrlArgument(url, this.checker, this.substitutions(all));
         const passed = [...parameters].map((parameter) => bound.get(parameter)).filter((value) => value != null);
-        const site = { call, url: namesAPath(folded) ? folded : notReadable(passed), bound: new Map(all.flatMap((level) => [...level])) };
-        const outer = namesAPath(folded) ? undefined : this.expand(url, passed, all, levels - 1);
+        const site = { call, url: namesAPath(folded) ? folded : notReadable(passed), bound: new Map(all.flatMap((level) => [...level])), fromFactory };
+        const further = isRooted(folded) ? undefined : this.expand(url, passed, all, levels - 1, call, fromFactory);
+        // `{*}/file` is a better answer than callers further out who say nothing either.
+        const outer = !namesAPath(folded) || further?.sites.some((s) => isRooted(s.url)) ? further : undefined;
         if (outer) {
           sites.push(...outer.sites);
         }
@@ -178,7 +234,7 @@ export class UrlForwarding {
           const access = ts.isPropertyAccessExpression(node.parent) && node.parent.name === node ? node.parent : node;
           if (ts.isCallExpression(access.parent) && access.parent.expression === access) {
             uses.calls.push(access.parent);
-          } else if (!isDeclarationName(node)) {
+          } else if (!isDeclarationName(node) && !ts.isTypeQueryNode(access.parent)) {
             uses.values.push(node);
           }
         }
@@ -360,6 +416,18 @@ function nameOf(fn: FunctionNode): ts.Identifier | ts.PrivateIdentifier | undefi
       ? holder.name
       : undefined;
   return name && (ts.isIdentifier(name) || ts.isPrivateIdentifier(name)) ? name : undefined;
+}
+
+/** Whether `node` is inside a member of an object literal that `fn` writes: `list` in `return { list: () => api.get(…) }`. */
+function isMemberMadeBy(fn: FunctionNode, node: ts.Node): boolean {
+  let within = false;
+  for (let e: ts.Node = node; e !== fn && e.parent; e = e.parent) {
+    within ||= ts.isFunctionLike(e);
+    if (within && ts.isObjectLiteralElementLike(e) && ts.isObjectLiteralExpression(e.parent)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isDefaultExport(fn: FunctionNode): boolean {

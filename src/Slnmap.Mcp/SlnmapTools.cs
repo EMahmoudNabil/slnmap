@@ -83,9 +83,10 @@ public static class SlnmapTools
     public static Task<string> Explain(
         IGraphStore store,
         [Description("A route, with its verb when several share it; the start of a route with /*; or the name of a symbol.")] string target,
+        [Description("false: the outline without the code (attributes stay), about half the length or less. Enough to find what a change touches; get_symbol_source then shows the one piece to read.")] bool code = true,
         CancellationToken cancellationToken = default,
         AnswerStyle? style = null)
-        => new SlnmapQueries(store, style).ExplainAsync(target, cancellationToken);
+        => new SlnmapQueries(store, style).ExplainAsync(target, code, cancellationToken);
 
     [McpServerTool(Name = "get_architecture_overview")]
     [Description(

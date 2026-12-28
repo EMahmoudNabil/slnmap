@@ -24,7 +24,8 @@ public sealed record TsArtifactCallSite(
     [property: JsonPropertyName("line")] int Line,
     [property: JsonPropertyName("column")] int Column,
     [property: JsonPropertyName("spanStart")] int SpanStart,
-    [property: JsonPropertyName("spanEnd")] int SpanEnd);
+    [property: JsonPropertyName("spanEnd")] int SpanEnd,
+    [property: JsonPropertyName("fromFactory")] bool FromFactory = false);
 
 public sealed record TsArtifactStats(
     [property: JsonPropertyName("resolvedCount")] int ResolvedCount,
@@ -429,10 +430,15 @@ public static class TsArtifactFacts
     /// (survives the frontend root moving to a different path on a different machine) while
     /// navigation data is machine-accurate — the same split the Roslyn side already has between
     /// its symbol-based <c>fqn</c> and its absolute <c>file</c> column.
+    /// One call of a factory makes every call of the service it returns, all at one place: those carry
+    /// their URL behind the place (<see cref="CallSiteIdentity"/>).
     /// </summary>
     public static IReadOnlyList<SymbolNode> BuildNodes(TsArtifact artifact, string frontendRoot)
     {
         var nodes = new List<SymbolNode>(artifact.CallSites!.Count);
+        var shared = artifact.CallSites.Where(static s => s.Kind == "FrontendCallSite")
+            .GroupBy(static s => (s.Verb, s.File, s.Line, s.Column)).Where(static g => g.Select(static s => s.Template).Distinct(StringComparer.Ordinal).Skip(1).Any())
+            .Select(static g => g.Key).ToHashSet();
         foreach (var site in artifact.CallSites)
         {
             string relativeFile = site.File!;
@@ -444,9 +450,10 @@ public static class TsArtifactFacts
                 ? SymbolNode.Create(
                     NodeKind.FrontendCallSite,
                     name: site.Template!,
-                    fqn: $"{site.Verb} {location}",
+                    fqn: CallSiteIdentity.Of(site.Verb, location, site.Template, shared.Contains((site.Verb, site.File, site.Line, site.Column))),
                     filePath: absoluteFile,
-                    span: span)
+                    span: span,
+                    memberFlags: site.FromFactory ? CallSiteIdentity.FromFactory : null)
                 : SymbolNode.Create(
                     NodeKind.UnresolvedCallSite,
                     name: $"{site.Category}: {site.Reason}",

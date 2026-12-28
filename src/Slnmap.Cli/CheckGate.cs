@@ -122,6 +122,8 @@ internal static class CheckGate
             orphans = CrossStackLinker.Link(linkable, basePath, tolerance)
                 .Where(static r => r.Outcome is CallSiteLinkOutcome.NoSkeletonMatch or CallSiteLinkOutcome.VerbMismatch
                     or CallSiteLinkOutcome.UnknownVerb or CallSiteLinkOutcome.AmbiguousHost)
+                // Made by a factory: there to be sent, and possibly a member that no page uses.
+                .Where(static r => !CallSiteIdentity.IsFromFactory(r.CallSite))
                 .Select(ToOrphan)
                 .OrderBy(static o => o.Key, StringComparer.Ordinal)
                 .ThenBy(static o => o.Line)
@@ -147,7 +149,7 @@ internal static class CheckGate
     {
         ArgumentNullException.ThrowIfNull(result);
 
-        string fqn = result.CallSite.Fqn;
+        string fqn = CallSiteIdentity.PlaceOf(result.CallSite);
         int space = fqn.IndexOf(' ', StringComparison.Ordinal);
         string verb = space > 0 ? fqn[..space] : fqn;
         string location = space > 0 ? fqn[(space + 1)..] : string.Empty;

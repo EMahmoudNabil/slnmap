@@ -311,3 +311,112 @@ export const file = (id: number) => api.get(orders.fileUrl(id));`,
     ['a.ts:4 GET ?'],
   );
 });
+
+/* ------------------------------------------------------ the beginning of the URL (0.7.0) */
+
+const FACTORY = `import api from './client';
+export function createCalls<T>(base: string) {
+  return {
+    async list() { return api.get<T[]>(\`\${base}/items\`); },
+    async one(id: number) { return api.get<T>(\`\${base}/items/\${id}\`); },
+    async add(body: T) { return api.post(\`\${base}/items\`, body); },
+  };
+}
+export function createService<T>(base: string) {
+  return { ...createCalls<T>(base), async sync(id: number) { await api.post(\`\${base}/items/\${id}/sync\`); } };
+}
+export type Service = ReturnType<typeof createService>;`;
+
+test('a factory that gets the beginning of its URLs: each call of it is every call of the service', () => {
+  assert.deepEqual(
+    sites({
+      'src/a.ts': FACTORY,
+      'src/b.ts': `import { createService } from './a';
+const BASE = '/Orders';
+export const orders = { ...createService<number>(BASE), extra: 1 };`,
+      'src/c.ts': `import { createCalls } from './a';
+export const carts = createCalls<string>('/Carts');`,
+    }),
+    [
+      'b.ts:3 GET /Orders/items', 'b.ts:3 POST /Orders/items', 'b.ts:3 GET /Orders/items/{*}', 'b.ts:3 POST /Orders/items/{*}/sync',
+      'c.ts:2 GET /Carts/items', 'c.ts:2 POST /Carts/items', 'c.ts:2 GET /Carts/items/{*}',
+    ],
+  );
+});
+
+test('what a factory makes is marked, what a helper sends is not', () => {
+  const root = createTempProject({
+    'src/client.ts': CLIENT,
+    'src/a.ts': FACTORY,
+    'src/b.ts': `import { createService } from './a';
+import { download } from './c';
+export const orders = createService<number>('/Orders');
+export const logo = () => download('/Logo', 'x');`,
+    'src/c.ts': DOWNLOAD,
+  });
+  roots.push(root);
+  const made = extract({ projectRoot: root }).callSites.map((s) => (s.kind === 'FrontendCallSite' ? `${s.template} ${s.fromFactory ?? false}` : '?'));
+  assert.deepEqual(made, ['/Orders/items true', '/Orders/items true', '/Orders/items/{*} true', '/Orders/items/{*}/sync true', '/Logo false']);
+});
+
+test('a caller that has no constant for the beginning keeps the hole, where it is called', () => {
+  assert.deepEqual(
+    sites({
+      'src/a.ts': `import api from './client';
+export const check = (route: string) => api.post(\`\${route}/check\`);`,
+      'src/b.ts': `import { check } from './a';
+export const orders = () => check('/Orders/import');
+export const any = (page: { route: string }) => check(page.route);`,
+    }),
+    ['b.ts:2 POST /Orders/import/check', 'b.ts:3 POST {*}/check'],
+  );
+});
+
+test('a beginning nobody names stays one call site, as written', () => {
+  const helper = `import api from './client';
+export const check = (route: string) => api.post(\`\${route}/check\`);`;
+  assert.deepEqual(sites({ 'src/a.ts': helper }), ['a.ts:2 POST {*}/check']);
+  assert.deepEqual(
+    sites({ 'src/a.ts': helper, 'src/b.ts': `import { check } from './a';\nexport const any = (page: { route: string }) => check(page.route);` }),
+    ['a.ts:2 POST {*}/check'],
+  );
+});
+
+test('a factory that is also passed around keeps the record at the HTTP call', () => {
+  assert.deepEqual(
+    sites({
+      'src/a.ts': `import api from './client';
+export const make = (base: string) => ({ list: () => api.get(\`\${base}/items\`) });`,
+      'src/b.ts': `import { make } from './a';
+export const orders = make('/Orders');
+export const makers = [make];`,
+    }),
+    ['a.ts:2 GET {*}/items', 'b.ts:2 GET /Orders/items'],
+  );
+});
+
+test('a beginning looked up in a constant table is every value of the table', () => {
+  assert.deepEqual(
+    sites({
+      'src/a.ts': `import api from './client';
+type Source = 'azure' | 'gcp';
+const BASE_OF: Record<Source, string> = { azure: '/Azure', gcp: '/Gcp' };
+export const options = (source: Source) => api.get(\`\${BASE_OF[source]}/options\`);
+const FROM: Record<string, string> = { a: '/A', b: location.pathname };
+export const other = (key: string) => api.get(\`\${FROM[key]}/options\`);`,
+    }),
+    ['a.ts:4 GET /Azure/options', 'a.ts:4 GET /Gcp/options', 'a.ts:6 GET {*}/options'],
+  );
+});
+
+test('a URL that a helper gets with an open beginning is followed on to who names it', () => {
+  assert.deepEqual(
+    sites({
+      'src/a.ts': DOWNLOAD,
+      'src/b.ts': `import { download } from './a';
+export const file = (base: string, id: number) => download(\`\${base}/\${id}/file\`, 'x');
+export const order = () => file('/Orders', 1);`,
+    }),
+    ['b.ts:3 GET /Orders/1/file'],
+  );
+});

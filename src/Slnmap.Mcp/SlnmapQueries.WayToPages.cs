@@ -258,7 +258,7 @@ public sealed partial class SlnmapQueries
     }
 
     /// <summary>"POST src/orders/service.ts:12:5".</summary>
-    [GeneratedRegex(@"^\w+ (?<file>.+?):\d+:\d+$")]
+    [GeneratedRegex(@"^\w+ (?<file>.+?):\d+:\d+(?: .+)?$")]
     private static partial Regex CallPlace();
 
     /// <summary>The name a line gives to the function it opens: "async save(", "save: async (", "export const save = guarded(", "function save(".</summary>
