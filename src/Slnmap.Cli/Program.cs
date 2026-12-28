@@ -258,6 +258,26 @@ var noStructureOption = new Option<bool>("--no-structure")
         "Structure already in the graph is left as it is.",
 };
 
+// A limit is there for a process that hangs. How long an extraction takes depends on the machine as much as on the project:
+// the same frontend took one minute on an idle machine and more than five on a busy one.
+var timeoutOption = new Option<double>("--timeout")
+{
+    HelpName = "minutes",
+    Description = "Minutes the extractor may take before it is stopped. Give a busy or slow machine more.",
+    DefaultValueFactory = _ => 15,
+    CustomParser = static result =>
+    {
+        string given = result.Tokens is [var token] ? token.Value : string.Empty;
+        if (double.TryParse(given, NumberStyles.Float, CultureInfo.InvariantCulture, out double minutes) && minutes is > 0 and <= 1440)
+        {
+            return minutes;
+        }
+
+        result.AddError($"--timeout needs a number of minutes above 0 and up to 1440, not '{given}'.");
+        return default;
+    },
+};
+
 var analyzeTsCommand = new Command(
     "analyze-ts",
     "Analyze a frontend project (via slnmap-ts) — HTTP call sites, plus the module import, hook and component-render structure — and merge it into the code graph.")
@@ -267,6 +287,7 @@ var analyzeTsCommand = new Command(
     excludeOption,
     excludeTestsOption,
     noStructureOption,
+    timeoutOption,
     dbOption,
     verboseOption,
 };
@@ -283,6 +304,7 @@ analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
         parseResult.GetValue(tsconfigOption) ?? Path.Combine(frontendRoot, "tsconfig.json"));
     bool excludeTests = parseResult.GetValue(excludeTestsOption);
     bool noStructure = parseResult.GetValue(noStructureOption);
+    double minutes = parseResult.GetValue(timeoutOption);
     var userExcludeGlobs = TsArtifactFacts.ExcludeGlobs(parseResult.GetValue(excludeOption), excludeTests: false);
     var excludeGlobs = TsArtifactFacts.ExcludeGlobs(userExcludeGlobs, excludeTests);
 
@@ -324,8 +346,22 @@ analyzeTsCommand.SetAction(async (parseResult, cancellationToken) =>
     {
         // Step 3: extraction. Absolute paths throughout (§7.4's lesson — never rely on a shared
         // CWD between this process and the spawned one).
-        var (exitCode, stdout, stderr) = await RunSlnmapTsExtractAsync(frontendRoot, tsconfig, tempArtifact, excludeGlobs, noStructure, cancellationToken)
-            .ConfigureAwait(false);
+        var (exitCode, stdout, stderr, stopped) = await RunSlnmapTsExtractAsync(
+            frontendRoot, tsconfig, tempArtifact, excludeGlobs, noStructure, TimeSpan.FromMinutes(minutes), cancellationToken).ConfigureAwait(false);
+        if (stopped)
+        {
+            Console.Error.WriteLine(Palette.Err.Error($"slnmap-ts was stopped: no result after {minutes.ToString(CultureInfo.InvariantCulture)} minutes."));
+            Console.Error.WriteLine(Palette.Err.Label(
+                "On a busy machine it needs more time: pass --timeout <minutes>. --exclude-tests and --no-structure make it shorter. The database is as it was."));
+            if (!string.IsNullOrWhiteSpace(stderr))
+            {
+                Console.Error.WriteLine(Palette.Err.Label("What it had written until then:"));
+                Console.Error.WriteLine(stderr);
+            }
+
+            return 1;
+        }
+
         if (exitCode != 0)
         {
             Console.Error.WriteLine(Palette.Err.Error("slnmap-ts extraction failed."));
@@ -1813,8 +1849,8 @@ static async Task<bool> IsNodeAvailableAsync(CancellationToken cancellationToken
 /// BEFORE either is spawned, rather than by catching a "not found" exception from
 /// <see cref="Process.Start(ProcessStartInfo)"/> — see that method's own remarks for why.
 /// </summary>
-static async Task<(int ExitCode, string Stdout, string Stderr)> RunSlnmapTsExtractAsync(
-    string frontendRoot, string tsconfig, string outPath, IReadOnlyList<string> excludeGlobs, bool noStructure, CancellationToken cancellationToken)
+static async Task<(int ExitCode, string Stdout, string Stderr, bool Stopped)> RunSlnmapTsExtractAsync(
+    string frontendRoot, string tsconfig, string outPath, IReadOnlyList<string> excludeGlobs, bool noStructure, TimeSpan timeout, CancellationToken cancellationToken)
 {
     // One `--exclude <glob>` pair per glob, and none at all when nothing is excluded — an
     // extractor that predates the option rejects it as unknown, so it is never sent unasked.
@@ -1829,16 +1865,16 @@ static async Task<(int ExitCode, string Stdout, string Stderr)> RunSlnmapTsExtra
 
     if (ResolveOnPath("slnmap-ts") is { } directPath)
     {
-        return await RunProcessAsync(directPath, extractArgs, TimeSpan.FromMinutes(5), cancellationToken).ConfigureAwait(false);
+        return await RunProcessAsync(directPath, extractArgs, timeout, cancellationToken).ConfigureAwait(false);
     }
 
     if (ResolveOnPath("npx") is not { } npxPath)
     {
-        return (1, string.Empty, "Neither 'slnmap-ts' nor 'npx' could be found on PATH.");
+        return (1, string.Empty, "Neither 'slnmap-ts' nor 'npx' could be found on PATH.", false);
     }
 
     string[] npxArgs = ["--yes", $"--package=slnmap-ts@{PinnedSlnmapTsVersion()}", "slnmap-ts", .. extractArgs];
-    return await RunProcessAsync(npxPath, npxArgs, TimeSpan.FromMinutes(5), cancellationToken).ConfigureAwait(false);
+    return await RunProcessAsync(npxPath, npxArgs, timeout, cancellationToken).ConfigureAwait(false);
 }
 
 /// <summary>
@@ -1888,8 +1924,8 @@ static string? ResolveOnPath(string name)
 }
 
 /// <summary>Starts an already-resolved executable and returns its exit code + captured output,
-/// killing it and returning a synthetic timeout result if it runs past <paramref name="timeout"/>.</summary>
-static async Task<(int ExitCode, string Stdout, string Stderr)> RunProcessAsync(
+/// killing it if it runs past <paramref name="timeout"/>: Stopped is true then, and the output is what it had written.</summary>
+static async Task<(int ExitCode, string Stdout, string Stderr, bool Stopped)> RunProcessAsync(
     string fileName, IReadOnlyList<string> args, TimeSpan timeout, CancellationToken cancellationToken)
 {
     var psi = new ProcessStartInfo(fileName) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
@@ -1911,12 +1947,15 @@ static async Task<(int ExitCode, string Stdout, string Stderr)> RunProcessAsync(
     catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
     {
         process.Kill(entireProcessTree: true);
-        return (1, string.Empty, $"'{fileName}' timed out after {timeout}.");
+        // The pipes close with the processes; a child that got away would keep them open, and is not waited for.
+        var output = Task.WhenAll(stdoutTask, stderrTask);
+        bool closed = await Task.WhenAny(output, Task.Delay(TimeSpan.FromSeconds(5), cancellationToken)).ConfigureAwait(false) == output;
+        return closed && output.IsCompletedSuccessfully ? (1, output.Result[0], output.Result[1], true) : (1, string.Empty, string.Empty, true);
     }
 
     string stdout = await stdoutTask.ConfigureAwait(false);
     string stderr = await stderrTask.ConfigureAwait(false);
-    return (process.ExitCode, stdout, stderr);
+    return (process.ExitCode, stdout, stderr, false);
 }
 
 /// <summary>
