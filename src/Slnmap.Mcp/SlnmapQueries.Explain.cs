@@ -502,10 +502,7 @@ public sealed partial class SlnmapQueries
 
         foreach (var externalBase in await _store.GetExternalBasesAsync(typeId, cancellationToken).ConfigureAwait(false))
         {
-            string written = externalBase.ConstructedFqn ?? externalBase.BaseFqn;
-            string? requestFqn = FirstTypeArgumentOfHandler(written)
-                ?? (written.StartsWith(ValidatorBase, StringComparison.Ordinal) ? written[ValidatorBase.Length..^1] : null);
-            if (requestFqn is not null)
+            if (RequestNamedByBase(externalBase) is { } requestFqn)
             {
                 return (await _store.GetNodesByIdsAsync(RequestKinds.Select(kind => SymbolNode.CreateId(kind, requestFqn)), cancellationToken).ConfigureAwait(false)).FirstOrDefault();
             }

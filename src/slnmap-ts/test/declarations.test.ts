@@ -117,6 +117,33 @@ test('a module loaded on demand is followed like an import', () => {
   assert.deepEqual(usesFrom(s, 'src/lazy.ts#later'), ['src/orders.ts#deleteOrder', 'src/orders.ts#orderApi', 'src/orders.ts#orderApi.archive']);
 });
 
+test('a module loaded through a helper, or several at once, is followed too', () => {
+  const s = structureOf({
+    'src/helper.ts': [
+      "const load = () => import('./orders');",
+      "async function loadWith(flag: boolean) { return flag ? import('./orders') : load(); }",
+      'export async function one() { const { getOrder } = await load(); return getOrder(1); }',
+      'export async function two() { const { deleteOrder: del } = await loadWith(true); return del(1); }',
+      "export async function many() { const [{ orderApi }, { other }] = await Promise.all([import('./orders'), import('./other')]); return [orderApi.archive(1), other]; }",
+      'export async function held() { const orders = await load(); const { NOTE_MIN } = orders; return NOTE_MIN; }',
+      "export async function whole() { const orders = await import('./orders'); return orders.getOrder(1); }",
+    ].join('\n'),
+    'src/other.ts': 'export const other = 1;',
+  });
+  assert.deepEqual(usesFrom(s, 'src/helper.ts#one').filter((u) => u.startsWith('src/orders')), ['src/orders.ts#getOrder']);
+  assert.deepEqual(usesFrom(s, 'src/helper.ts#two').filter((u) => u.startsWith('src/orders')), ['src/orders.ts#deleteOrder']);
+  assert.deepEqual(usesFrom(s, 'src/helper.ts#many'), ['src/orders.ts#orderApi', 'src/orders.ts#orderApi.archive', 'src/other.ts#other']);
+  assert.deepEqual(usesFrom(s, 'src/helper.ts#held').filter((u) => u.startsWith('src/orders')), ['src/orders.ts#NOTE_MIN']);
+  assert.deepEqual(usesFrom(s, 'src/helper.ts#whole'), ['src/orders.ts#getOrder']);
+});
+
+test('a name taken out of an ordinary object is not a use of an export', () => {
+  const s = structureOf({
+    'src/plain.ts': "const make = () => ({ getOrder: () => 1 });\nexport async function plain() { const { getOrder } = await Promise.resolve(make()); return getOrder(); }",
+  });
+  assert.deepEqual(usesFrom(s, 'src/plain.ts#plain').filter((u) => u.startsWith('src/orders')), []);
+});
+
 test('a local variable or a property of the same name is not a use', () => {
   const s = structureOf({
     'src/b.ts': "import { getOrder } from './orders';\nexport function shadow(getOrder: () => void) { getOrder(); }\nexport const labels = { getOrder: 'x' };\nexport const keep = getOrder;",

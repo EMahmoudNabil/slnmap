@@ -34,7 +34,7 @@ export) containing JSX, a class extending `Component`/`PureComponent`, optionall
 or called but not detected (HOC result, hook built by a factory such as a store) is promoted on
 demand. A JSX tag or `use*` call attributes to the nearest enclosing detected symbol, else to its
 module. `lazy()`/`dynamic()` wrappers and `const { X } = await import('./x')` are followed to the
-exported declaration.
+exported declaration, also when a helper returns the module or `Promise.all` loads several.
 
 ## Graph (C#)
 

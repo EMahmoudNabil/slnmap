@@ -204,6 +204,24 @@ public sealed class GraphUpdaterTests(GraphUpdaterTests.Solution fixture) : ICla
     }
 
     [Fact]
+    public async Task ParametersOfARecord_InAnotherOrder_ReachTheArgumentsOfItsCallers()
+    {
+        fixture.Edit("FixtureLib/Parcel.cs", static _ => "namespace Fixture.Lib;\npublic record Parcel(int Weight, int Height)\n{\n    public const int Max = 9;\n}\n");
+        fixture.Edit("FixtureLib/ParcelUser.cs", static _ => "namespace Fixture.Lib;\npublic class ParcelUser\n{\n    public Parcel Make() => new(1, Height: 2);\n    public Parcel First() => new Parcel(1, 2);\n    public int Limit() => Parcel.Max;\n}\n");
+        fixture.Edit("FixtureLib/HeavyParcel.cs", static _ => "namespace Fixture.Lib;\npublic record HeavyParcel(int Kilos) : Parcel(Kilos, 1);\n");
+        await fixture.UpdateAndCompareAsync();
+
+        fixture.Edit("FixtureLib/Parcel.cs", static t => t.Replace("int Weight, int Height", "int Height, int Weight", StringComparison.Ordinal));
+        await fixture.UpdateAndCompareAsync();
+
+        fixture.Edit("FixtureLib/Parcel.cs", static t => t.Replace("const int Max = 9", "static readonly Parcel Max = new(9, 9)", StringComparison.Ordinal));
+        await fixture.UpdateAndCompareAsync();
+
+        fixture.Edit("FixtureLib/Parcel.cs", static t => t.Replace("(int Height, int Weight)\n{", "\n{\n    public int Height { get; init; }", StringComparison.Ordinal));
+        await fixture.UpdateAndCompareAsync();
+    }
+
+    [Fact]
     public async Task BaseListEdit_ReachesTheUsersOfDerivedTypes()
     {
         fixture.Edit("FixtureLib/Tree.cs", static _ => "namespace Fixture.Lib;\npublic class Root { public virtual void Run() { } }\npublic class Middle : Root { }\npublic class Leaf : Middle { public override void Run() { } }\n");

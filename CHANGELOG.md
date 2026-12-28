@@ -15,6 +15,17 @@ All notable changes to Slnmap are documented here. Versions follow [SemVer](http
 
 ### Fixed
 
+- **`find_usages` of a record's property names the calls that pass it to the constructor.** For `record CloseOrder(int Id, bool Urgent)`,
+  `new CloseOrder(id, true)` sets `Urgent` without writing its name, so only the code that reads it was listed. Every argument is now
+  a use of its property, tagged `[writes]`, at the line of the argument; `explain` and `impact_analysis` have it too. A parameter
+  that a call leaves out is not a use. Needs the graph to be built again.
+- **`impact_analysis` no longer takes a member that only names a request for one that sends it.** `ImportOrders.MaxRows` or
+  `ImportOrders.ParseNumber(text)` in another handler led to that handler's endpoints. The analyzer now tells such a mention apart from
+  creating the request, taking it or passing it on (needs the graph to be built again). Nor does it go on from a request to who uses
+  its handler or its validator class: both name the request in their base list, and neither sends it.
+- **slnmap-ts follows a module that is loaded through a helper.** `const load = () => import('../route')` and then
+  `const { GET } = await load()`, several modules in one `Promise.all`, and `const route = await import('../route')` with `route.GET()`
+  are uses of `GET` like any other, which matters most in tests.
 - **An analysis no longer fails because somebody reads the graph at the moment it ends.** Windows does not replace a file that is
   open, so `analyze` threw its result away when a running server was answering just then. It waits for the answer now, up to 30 seconds.
 

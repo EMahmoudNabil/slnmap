@@ -334,6 +334,27 @@ public sealed class ExplainSliceTests : IDisposable
     }
 
     [Fact]
+    public async Task WhoSendsARequest_IsNotNamedAsSimilarToItsHandler()
+    {
+        // The endpoint passes every value of the request, and the handler reads every one: they use the same things.
+        var graph = FileGraph();
+        foreach (int i in Enumerable.Range(0, 12))
+        {
+            var value = SymbolNode.Create(NodeKind.Property, $"Value{i}", $"App.DeleteFile.Value{i}", AppFile, new SourceSpan(0, 1));
+            graph.AddNode(value);
+            foreach (string user in (string[])["App.FileEndpoints.Delete(App.DeleteFile)", "App.DeleteFileHandler.Handle(App.DeleteFile)"])
+            {
+                Build.Edge(graph, graph.Nodes.Single(n => n.Fqn == user), value, RelationshipKind.References);
+            }
+        }
+
+        await using var test = await TestGraph.CreateAsync(graph);
+
+        Assert.DoesNotContain("Does much the same", await test.Queries.ExplainAsync("DELETE /api/files/{id}"), StringComparison.Ordinal);
+        Assert.DoesNotContain("Does much the same", await test.Queries.ExplainAsync("DeleteFileHandler.Handle"), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task TwoClassesThatDecideIt_AreBothNamed()
     {
         var graph = FileGraph();

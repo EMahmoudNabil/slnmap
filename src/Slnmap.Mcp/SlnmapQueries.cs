@@ -22,6 +22,7 @@ public sealed partial class SlnmapQueries
     private const int DependencyCap = 50;
     private const int ImpactListCap = 100;
     private const int ImpactTraversalCap = 10_000;
+    private const int TraversalStarts = 5_000; // each is a parameter of the query, and SQLite takes 32,766
     private const int ImpactDepth = 5;
     private const int FrontendImpactDepth = 30; // a shared component is often 8-11 renders away from its page
     private const int ImpactCallsFollowed = 100;
@@ -818,7 +819,7 @@ public sealed partial class SlnmapQueries
         // The legend follows the list and its paging footer, and only on a page that shows the tag.
         if (anyImplicit)
         {
-            builder.AppendLine("[implicit] = the member never writes the name (var, or a target-typed new()); the line is where it reaches the type.");
+            builder.AppendLine("[implicit] = the member never writes the name (var, a target-typed new(), an argument at its position); the line is where it reaches it.");
         }
 
         if (throughContracts > 0 && offset == 0)
@@ -1252,8 +1253,6 @@ public sealed partial class SlnmapQueries
     /// For every mediator handler among the targets and the impacted symbols, adds its request type and what
     /// sends that request. The request type is the first type argument of the handler's external base
     /// (<c>Mediator.IRequestHandler&lt;TRequest, TResponse&gt;</c>), so no naming convention is assumed.
-    /// Over-reports in one rare case: a member that only uses a static member or constant declared on the request
-    /// type is taken for a sender, because the graph has the same reference edge for both.
     /// </summary>
     private async Task<int> FollowMediatorRequestsAsync(
         IReadOnlyList<SymbolNode> targets,
@@ -1301,7 +1300,7 @@ public sealed partial class SlnmapQueries
                 impacted.TryAdd(request.Id, new ReachableNode(request, sameDepth.Key));
             }
 
-            foreach (var sender in await _store.TraverseAsync(sameDepth.Select(static r => r.Id).ToList(), EdgeDirection.Incoming, RequestSenderDepth, ImpactTraversalCap, cancellationToken).ConfigureAwait(false))
+            foreach (var sender in await SendersOfAsync([.. sameDepth], cancellationToken).ConfigureAwait(false))
             {
                 if (!ownIds.Contains(sender.Node.Id))
                 {
@@ -1311,6 +1310,44 @@ public sealed partial class SlnmapQueries
         }
 
         return requests.Count;
+    }
+
+    /// <summary>
+    /// What creates these requests, takes them or passes them on, and what uses that. Not who names one only for a
+    /// constant of it, nor its handler and its validator, which name it in their base list: who uses those sends nothing.
+    /// </summary>
+    private async Task<IReadOnlyList<ReachableNode>> SendersOfAsync(IReadOnlyList<SymbolNode> requests, CancellationToken cancellationToken)
+    {
+        var fqnOf = requests.ToDictionary(static r => r.Id, static r => r.Fqn, StringComparer.Ordinal);
+        var users = new HashSet<(string User, string Request)>();
+        foreach (var kind in (RelationshipKind[])[RelationshipKind.References, RelationshipKind.Inherits, RelationshipKind.Implements])
+        {
+            users.UnionWith((await _store.GetEdgesAsync(fqnOf.Keys, EdgeDirection.Incoming, kind, cancellationToken).ConfigureAwait(false)).Select(static e => (e.SourceId, e.TargetId)));
+        }
+
+        users.ExceptWith((await _store.GetEdgesAsync(fqnOf.Keys, EdgeDirection.Incoming, RelationshipKind.NamesOnly, cancellationToken).ConfigureAwait(false))
+            .Select(static e => (e.SourceId, e.TargetId)));
+        var nodes = (await _store.GetNodesByIdsAsync(users.Select(static u => u.User), cancellationToken).ConfigureAwait(false)).ToDictionary(static n => n.Id, StringComparer.Ordinal);
+        var takenBy = (await _store.GetExternalBasesAsync([.. nodes.Values.Where(static n => n.Kind == NodeKind.Class).Select(static n => n.Id)], cancellationToken).ConfigureAwait(false))
+            .Select(static b => (b.TypeId, Request: RequestNamedByBase(b))).ToHashSet();
+        string[] direct = [.. users.Where(u => nodes.ContainsKey(u.User) && !fqnOf.ContainsKey(u.User) && !takenBy.Contains((u.User, fqnOf[u.Request])))
+            .Select(static u => u.User).Distinct(StringComparer.Ordinal)];
+
+        var senders = direct.Select(id => new ReachableNode(nodes[id], 1)).ToList();
+        foreach (string[] some in direct.Chunk(TraversalStarts))
+        {
+            senders.AddRange((await _store.TraverseAsync(some, EdgeDirection.Incoming, RequestSenderDepth - 1, ImpactTraversalCap, cancellationToken).ConfigureAwait(false))
+                .Where(r => !fqnOf.ContainsKey(r.Node.Id)).Select(static r => r with { Depth = r.Depth + 1 }));
+        }
+
+        return [.. senders.OrderBy(static s => s.Depth)];
+    }
+
+    /// <summary>The request a type handles or validates, by this base of it: <c>App.CreateOrder</c> of <c>AbstractValidator&lt;App.CreateOrder&gt;</c>.</summary>
+    private static string? RequestNamedByBase(ExternalBase externalBase)
+    {
+        string written = externalBase.ConstructedFqn ?? externalBase.BaseFqn;
+        return FirstTypeArgumentOfHandler(written) ?? (written.StartsWith(ValidatorBase, StringComparison.Ordinal) ? written[ValidatorBase.Length..^1] : null);
     }
 
     private static string? FirstTypeArgumentOfHandler(string baseFqn)

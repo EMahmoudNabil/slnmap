@@ -86,6 +86,49 @@ public sealed class ImpactThroughIndirectionTests
     }
 
     [Fact]
+    public async Task MemberThatNamesTheRequestForAConstant_SendsNothing()
+    {
+        // CreateOrderHandler : CreateOrder <- PreviewHandler.Check, for CreateOrder.MaxLines only <- POST /api/preview
+        var graph = new CodeGraph();
+        var (handler, _) = HandlerWithEndpoint(graph);
+        var (_, previewHandle) = HandlerWithEndpoint(graph, request: "App.Preview", route: "POST /api/preview", controller: "App.Previews");
+        Build.Edge(graph, previewHandle, Find(graph, "App.CreateOrder"), RelationshipKind.References);
+        Build.Edge(graph, previewHandle, Find(graph, "App.CreateOrder"), RelationshipKind.NamesOnly);
+
+        string result = await Impact(graph, handler.Fqn);
+
+        Assert.Contains("[Endpoint] POST /api/orders", result, StringComparison.Ordinal);
+        Assert.DoesNotContain("/api/preview", result, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("App.CreateOrderHandler", null)]
+    [InlineData("App.CreateOrderValidator", "FluentValidation.AbstractValidator")]
+    public async Task WhatHandlesOrValidatesARequest_DoesNotSendIt(string type, string? externalBase)
+    {
+        // Helper.Compute <- CreateOrderHandler.Handle : CreateOrder <- the type itself, in its base list <- PreviewHandler.Handle, for a limit it holds
+        var graph = new CodeGraph();
+        var (_, handle) = HandlerWithEndpoint(graph);
+        var helper = Method(graph, "App.Helper", "App.Helper.Compute()");
+        Build.Edge(graph, handle, helper, RelationshipKind.Calls);
+        var (_, previewHandle) = HandlerWithEndpoint(graph, request: "App.Preview", route: "POST /api/preview", controller: "App.Previews");
+        if (externalBase is not null)
+        {
+            var validator = SymbolNode.Create(NodeKind.Class, "CreateOrderValidator", type, Dir + "CreateOrderValidator.cs", new SourceSpan(0, 1), memberFlags: "external-base");
+            graph.AddNode(validator);
+            graph.AddExternalBase(new ExternalBase(validator.Id, externalBase + "<T>", "FluentValidation", null, ExternalBaseKinds.BaseClass, validator.FilePath!, 0) { ConstructedFqn = externalBase + "<App.CreateOrder>" });
+        }
+
+        Build.Edge(graph, Find(graph, type), Find(graph, "App.CreateOrder"), RelationshipKind.References);
+        Build.Edge(graph, previewHandle, Find(graph, type), RelationshipKind.References);
+
+        string result = await Impact(graph, helper.Fqn);
+
+        Assert.Contains("[Endpoint] POST /api/orders", result, StringComparison.Ordinal);
+        Assert.DoesNotContain("/api/preview", result, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task AnotherGenericBase_IsNotTakenForAHandler()
     {
         var graph = new CodeGraph();

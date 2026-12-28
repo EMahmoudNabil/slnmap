@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Slnmap.Core.Analysis;
 using Slnmap.Core.Graph;
@@ -59,6 +60,9 @@ internal sealed partial class DocumentWalker
     private readonly List<ExternalBase> _externalBases = [];
     private readonly Dictionary<(string Caller, string Target), ExternalCall> _externalCalls = [];
     private readonly Dictionary<IMethodSymbol, string> _externalTargetFqns = new(SymbolEqualityComparer.Default);
+
+    /// <summary>For each member and type it names: false as soon as one mention is more than the way to a member of the type.</summary>
+    private readonly Dictionary<(string Source, string Type), bool> _namesOnly = [];
     private readonly string _projectName;
     private readonly string? _routePrefix;
 
@@ -176,12 +180,32 @@ internal sealed partial class DocumentWalker
                 case BaseObjectCreationExpressionSyntax creation:
                     HandleObjectCreation(creation);
                     break;
+                case PrimaryConstructorBaseTypeSyntax or ConstructorInitializerSyntax:
+                    if (ResolveSymbol(node) is IMethodSymbol called && GetEnclosingMemberNode(ArgumentsOf(node)!) is { } caller)
+                    {
+                        AddPropertiesSetByArguments(caller, called, ArgumentsOf(node));
+                    }
+
+                    break;
                 case SimpleNameSyntax name:
                     HandleNameReference(name);
                     break;
             }
         }
+
+        foreach (var ((source, type), _) in _namesOnly.Where(static m => m.Value))
+        {
+            _edges.Add(new RelationshipEdge(source, type, RelationshipKind.NamesOnly));
+        }
     }
+
+    private static ArgumentListSyntax? ArgumentsOf(SyntaxNode call) => call switch
+    {
+        BaseObjectCreationExpressionSyntax creation => creation.ArgumentList,
+        PrimaryConstructorBaseTypeSyntax @base => @base.ArgumentList,
+        ConstructorInitializerSyntax initializer => initializer.ArgumentList,
+        _ => null,
+    };
 
     /// <summary>Notes that a type has parts in other files than this one: what one of them says can depend on the others.</summary>
     private void RecordOtherParts(INamedTypeSymbol type, SymbolNode node, SyntaxTree here)
@@ -713,8 +737,89 @@ internal sealed partial class DocumentWalker
                 Location = At(creation),
                 IsImplicit = creation is ImplicitObjectCreationExpressionSyntax,
             });
+            _namesOnly[(source.Id, target.Id)] = false;
+            AddPropertiesSetByArguments(source, constructor, creation.ArgumentList);
         }
     }
+
+    /// <summary>
+    /// <c>new Order(id, true)</c> on <c>record Order(int Id, bool Urgent)</c> sets <c>Urgent</c> without writing its
+    /// name: a write and a reference, at the argument. A parameter that is left out sets nothing the caller decided.
+    /// </summary>
+    private void AddPropertiesSetByArguments(SymbolNode source, IMethodSymbol constructor, ArgumentListSyntax? arguments)
+    {
+        if (arguments is not { Arguments.Count: > 0 } || !constructor.ContainingType.IsRecord
+            || !constructor.DeclaringSyntaxReferences.Any(r => r.GetSyntax(_cancellationToken) is TypeDeclarationSyntax))
+        {
+            return;
+        }
+
+        for (int i = 0; i < arguments.Arguments.Count; i++)
+        {
+            var argument = arguments.Arguments[i];
+            string? named = argument.NameColon?.Name.Identifier.ValueText;
+            var parameter = named is not null
+                ? constructor.Parameters.FirstOrDefault(p => p.Name == named)
+                : constructor.Parameters.ElementAtOrDefault(Math.Min(i, constructor.Parameters.Length - 1));
+            var property = parameter is null
+                ? null
+                : constructor.ContainingType.GetMembers(parameter.Name).OfType<IPropertySymbol>()
+                    .FirstOrDefault(p => p.DeclaringSyntaxReferences.Any(r => r.GetSyntax(_cancellationToken) is ParameterSyntax));
+            if (GetOrCreateNode(property) is not { } target)
+            {
+                continue;
+            }
+
+            foreach (var kind in new[] { RelationshipKind.References, RelationshipKind.Writes })
+            {
+                _edges.Add(new RelationshipEdge(source.Id, target.Id, kind) { Location = At(argument), IsImplicit = named is null });
+            }
+        }
+    }
+
+    /// <summary>
+    /// Whether this mention of a type leads only to something declared in it that is not one of it: <c>Order.MaxLines</c>,
+    /// <c>Order.Parse(text)</c>, <c>nameof(Order)</c>; but not <c>Order.Empty</c>, which is an order.
+    /// </summary>
+    private bool LeadsOnlyToAMember(SimpleNameSyntax name, INamedTypeSymbol type)
+    {
+        ExpressionSyntax whole = name;
+        while (whole.Parent is MemberAccessExpressionSyntax or QualifiedNameSyntax or AliasQualifiedNameSyntax
+            && whole.Parent.ChildNodes().Last() == whole)
+        {
+            whole = (ExpressionSyntax)whole.Parent;
+        }
+
+        if (whole.Parent is MemberAccessExpressionSyntax access && access.Expression == whole)
+        {
+            var member = _model.GetSymbolInfo(access, _cancellationToken).Symbol;
+            return member switch
+            {
+                IMethodSymbol method => !Mentions(method.ReturnType, type),
+                IPropertySymbol property => IsInNameOf(access) || !Mentions(property.Type, type),
+                IFieldSymbol field => IsInNameOf(access) || !Mentions(field.Type, type),
+                INamedTypeSymbol => true,
+                _ => IsInNameOf(access),
+            };
+        }
+
+        return IsInNameOf(whole);
+
+        static bool IsInNameOf(ExpressionSyntax expression) =>
+            expression.Parent is ArgumentSyntax { Parent: ArgumentListSyntax { Parent: InvocationExpressionSyntax { Expression: IdentifierNameSyntax { Identifier.ValueText: "nameof" } } } };
+
+        static bool Mentions(ITypeSymbol inside, INamedTypeSymbol type) => inside switch
+        {
+            IArrayTypeSymbol array => Mentions(array.ElementType, type),
+            INamedTypeSymbol named => SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, type.OriginalDefinition)
+                || named.TypeArguments.Any(a => Mentions(a, type)),
+            _ => false,
+        };
+    }
+
+    /// <summary>A partial method is written in two places, and each of them says only what it names itself.</summary>
+    private static bool IsInPartialMethod(SyntaxNode syntax) =>
+        syntax.FirstAncestorOrSelf<MethodDeclarationSyntax>()?.Modifiers.Any(SyntaxKind.PartialKeyword) == true;
 
     private void HandleNameReference(SimpleNameSyntax name)
     {
@@ -774,6 +879,13 @@ internal sealed partial class DocumentWalker
                     Location = At(name),
                     IsImplicit = name is IdentifierNameSyntax { IsVar: true } && symbol is INamedTypeSymbol { Name: not "var" },
                 });
+                if (symbol is INamedTypeSymbol { TypeKind: TypeKind.Class or TypeKind.Struct, IsStatic: false } type
+                    && source.Kind is NodeKind.Method or NodeKind.Constructor or NodeKind.Property or NodeKind.Field or NodeKind.Event)
+                {
+                    var mention = (source.Id, target.Id);
+                    _namesOnly[mention] = _namesOnly.GetValueOrDefault(mention, true) && LeadsOnlyToAMember(name, type) && !IsInPartialMethod(name);
+                }
+
                 if (IsWritten(name, symbol))
                 {
                     _edges.Add(new RelationshipEdge(source.Id, target.Id, RelationshipKind.Writes) { Location = At(name) });

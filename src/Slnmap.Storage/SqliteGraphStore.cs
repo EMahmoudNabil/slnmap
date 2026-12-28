@@ -545,9 +545,10 @@ public sealed partial class SqliteGraphStore : IGraphStore
         var counts = new Dictionary<(string From, string To), int>();
         await using (var command = connection.CreateCommand())
         {
-            command.CommandText = "SELECT source_id, target_id FROM edges WHERE kind <> $contains AND kind <> $writes;";
+            command.CommandText = "SELECT source_id, target_id FROM edges WHERE kind NOT IN ($contains, $writes, $names);";
             command.Parameters.AddWithValue("$contains", nameof(RelationshipKind.Contains));
             command.Parameters.AddWithValue("$writes", nameof(RelationshipKind.Writes)); // each is counted as a reference
+            command.Parameters.AddWithValue("$names", nameof(RelationshipKind.NamesOnly)); // and so is this
             await using var edges = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             while (await edges.ReadAsync(cancellationToken).ConfigureAwait(false))
             {

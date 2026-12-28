@@ -103,7 +103,7 @@ public static class SlnmapTools
         "Where a symbol is used, in C# and in the frontend (components, hooks, functions, types, constants): " +
         "every member that uses it, with file and line, 50 per call, with the exact total. Members that " +
         "change a property, field or DbSet come first, tagged [writes]. Callers that hold the interface or base member count too, tagged [via interface] or [via " +
-        "base]. Other tags: [inherits], [implements], [implicit] (var or new(), the name is not written); " +
+        "base]. Other tags: [inherits], [implements], [implicit] (var, new() or an argument, the name is not written); " +
         "in React [renders], [uses-hook], [imports], [re-exports]. For a property, mapping sites that may " +
         "read it by name are listed apart. Name: a unique short name (`Repo.Get`, `Order`) or the full one; " +
         "otherwise the candidates are listed. Example: {\"fqn\": \"Fixture.Lib.IShape.Area()\"}")]
