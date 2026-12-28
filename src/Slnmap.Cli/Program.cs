@@ -1819,7 +1819,7 @@ static string CurrentVersion() =>
 /// two today (they live in different toolchains); a version bump on one side without the other
 /// is a real drift risk worth a manual note in the release checklist.
 /// </summary>
-static string PinnedSlnmapTsVersion() => "0.8.0";
+static string PinnedSlnmapTsVersion() => "0.9.0";
 
 /// <summary>What --proxy was given, in reading order; its validator has refused what is no pair.</summary>
 static IReadOnlyList<ProxyRoute> ProxiesOf(string[]? given) => [.. (given ?? []).Select(ProxyRoute.TryParse).OfType<ProxyRoute>()];

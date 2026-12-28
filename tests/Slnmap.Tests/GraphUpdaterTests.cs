@@ -277,6 +277,63 @@ public sealed class GraphUpdaterTests(GraphUpdaterTests.Solution fixture) : ICla
         Assert.Null(update.Patch);
     }
 
+    private const string Patterns = "FixtureLib/Patterns.cs";
+    private const string PatternsCode =
+        "namespace Fixture.Lib;\npublic static partial class Patterns\n{\n    [System.Text.RegularExpressions.GeneratedRegex(\"a+\")]\n    private static partial System.Text.RegularExpressions.Regex A();\n}\n";
+
+    /// <summary>After a merge of hundreds of files the answer is mostly no, and it was said only when all of them had been read.</summary>
+    [Fact]
+    public async Task WhatAGeneratorReads_IsSaidBeforeAnyFileIsRead()
+    {
+        fixture.Edit(Shapes, static t => t + "\npublic class OneMore\n{\n}\n");
+        fixture.Edit(Patterns, static _ => PatternsCode);
+        var calls = new List<string>();
+
+        var update = await GraphUpdater.ComputeAsync(CallsOf.Record(fixture.Store, calls), AnalysisOptions.Default);
+
+        Assert.Contains("a source generator may write something else", update.NeedsAnalysis, StringComparison.Ordinal);
+        Assert.DoesNotContain(nameof(IGraphStore.GetNodesInFilesAsync), calls);
+    }
+
+    [Fact]
+    public async Task AFileWhoseOtherPartIsGenerated_NeedsAnAnalysis_UnlessOnlyABodyChanged()
+    {
+        fixture.Edit(Patterns, static _ => PatternsCode.Replace("}\n", "    public static int Count()\n    {\n        return 1;\n    }\n}\n", StringComparison.Ordinal));
+        await fixture.AnalyzeAgainAsync();
+        Assert.Single(await fixture.Store.GetDisclosuresAsync(DisclosureKinds.PartialType), static p => Path.GetFileName(p.FilePath) == "Patterns.cs");
+
+        fixture.Edit(Patterns, static t => t.Replace("return 1;", "return 2;", StringComparison.Ordinal));
+        Assert.Null((await GraphUpdater.ComputeAsync(fixture.Store, AnalysisOptions.Default)).NeedsAnalysis);
+
+        fixture.Edit(Patterns, static t => t.Replace("int Count()", "long Count()", StringComparison.Ordinal));
+        Assert.Contains("a source generator may write something else", (await fixture.UpdateAsync()).NeedsAnalysis, StringComparison.Ordinal);
+    }
+
+    /// <summary>A store that writes down what it is asked.</summary>
+    public class CallsOf : System.Reflection.DispatchProxy
+    {
+        private IUpdatableGraphStore _store = null!;
+        private List<string> _calls = null!;
+
+        public static IUpdatableGraphStore Record(IUpdatableGraphStore store, List<string> calls)
+        {
+            var proxy = Create<IUpdatableGraphStore, CallsOf>();
+            ((CallsOf)(object)proxy)._store = store;
+            ((CallsOf)(object)proxy)._calls = calls;
+            return proxy;
+        }
+
+        protected override object? Invoke(System.Reflection.MethodInfo? targetMethod, object?[]? args)
+        {
+            lock (_calls)
+            {
+                _calls.Add(targetMethod!.Name);
+            }
+
+            return targetMethod.Invoke(_store, args);
+        }
+    }
+
     [Fact]
     public async Task PatchForAnotherGraph_IsNotWritten()
     {
@@ -336,6 +393,14 @@ public sealed class GraphUpdaterTests(GraphUpdaterTests.Solution fixture) : ICla
 
             Store = new SqliteGraphStore(Path.Combine(_root, "graph.db"));
             await Store.SaveAsync(_cleanSnapshot.Graph, _cleanSnapshot.Files, new Dictionary<string, string> { [MetaKeys.LastAnalyzed] = "first" });
+            await Store.SaveProjectsAsync(_cleanSnapshot.Projects!);
+        }
+
+        /// <summary>Stores a new analysis of the files as they are now, with what the source generators write for them.</summary>
+        public async Task AnalyzeAgainAsync()
+        {
+            var now = await SolutionAnalysisEngine.AnalyzeAsync(SolutionNow(), previous: null, warningSink: null, progress: null, CancellationToken.None);
+            await Store.SaveAsync(now.Graph, now.Files, new Dictionary<string, string> { [MetaKeys.LastAnalyzed] = "again" });
             await Store.SaveProjectsAsync(_cleanSnapshot.Projects!);
         }
 

@@ -2,7 +2,11 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
-## Unreleased
+## 0.26.0
+
+Right answers at the first call, in half the time and with less text. Ships with slnmap-ts 0.9.0. No graph schema change, but two of the
+fixes are in how the graph is built: run `slnmap analyze`, `analyze-ts` and `link` once. A script that calls a tool other than the six
+for daily work starts the server with `--full` or `--tools all`.
 
 ### Added
 
@@ -43,6 +47,8 @@ All notable changes to Slnmap are documented here. Versions follow [SemVer](http
   `find_orphan_calls` 1.6 s to 0.5 s. The answers are the same, character for character.
 - `find_unused_symbols`, `get_architecture_overview`, `find_circular_dependencies` and `get_project_dependencies` read less and, where
   they can, at the same time.
+- **`slnmap update` says within seconds that only `analyze` can do it.** After a merge of 692 files it read all of them first and
+  refused after 41 seconds, because a source generator reads one of them. It looks at those files first: 2.5 seconds.
 
 ### Fixed
 
