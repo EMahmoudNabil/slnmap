@@ -8,7 +8,7 @@
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>slnmap</ToolCommandName>
     <PackageId>Slnmap</PackageId>
-    <Version>0.25.0</Version>
+    <Version>0.25.1</Version>
     <RollForward>Major</RollForward>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageIcon>icon.png</PackageIcon>
@@ -16,19 +16,7 @@
     <Copyright>Copyright (c) 2026 the Slnmap authors. All rights reserved.</Copyright>
     <PackageProjectUrl>https://slnmap.dev</PackageProjectUrl>
     <PackageTags>dotnet;roslyn;mcp;ai;code-analysis;claude-code;knowledge-graph</PackageTags>
-    <PackageReleaseNotes>0.25.0 - a frontend call is linked to the endpoint it means. No graph schema change; run slnmap analyze-ts
-and link once more to get the new answers. Ships with slnmap-ts 0.8.0.
-
-Added: slnmap link --proxy "/bff=/api" for a route the frontend serves itself and hands on to the backend.
-The tools take fqn, symbol, name, target and query for each other.
-
-Fixed: a URL filled with a number is not linked to the literal routes beside {id}. A function that a hook
-returns is used by who takes it, not by every user of the hook. A Next.js layout counts as a page. explain
-of a literal route answers for it. Clients loaded with import() or known by their type are recognised.
-
-Changed: msw mocks are not requests. slnmap check can find orphans in tests that it did not see before.
-
-Source: https://github.com/EMahmoudNabil/slnmap</PackageReleaseNotes>
+    <PackageReleaseNotes>0.25.1 - analyze-ts gives the extractor 15 minutes instead of five, and --timeout sets another limit; on Windows, an extractor that is stopped is really stopped. No graph schema change. Full notes: https://github.com/EMahmoudNabil/slnmap/blob/main/CHANGELOG.md</PackageReleaseNotes>
   </PropertyGroup>
 
   <ItemGroup>
