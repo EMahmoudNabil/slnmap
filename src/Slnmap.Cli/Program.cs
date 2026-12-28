@@ -1935,6 +1935,7 @@ static async Task<(int ExitCode, string Stdout, string Stderr, bool Stopped)> Ru
     }
 
     using var process = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start '{fileName}'.");
+    using var group = Slnmap.Cli.ProcessGroup.Of(process);
 
     var stdoutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
     var stderrTask = process.StandardError.ReadToEndAsync(cancellationToken);
@@ -1947,6 +1948,7 @@ static async Task<(int ExitCode, string Stdout, string Stderr, bool Stopped)> Ru
     catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
     {
         process.Kill(entireProcessTree: true);
+        group.Dispose();
         // The pipes close with the processes; a child that got away would keep them open, and is not waited for.
         var output = Task.WhenAll(stdoutTask, stderrTask);
         bool closed = await Task.WhenAny(output, Task.Delay(TimeSpan.FromSeconds(5), cancellationToken)).ConfigureAwait(false) == output;
