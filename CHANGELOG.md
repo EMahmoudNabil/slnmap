@@ -2,7 +2,10 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
-## Unreleased
+## 0.25.1
+
+`analyze-ts` on a busy machine: it gets the time it needs, and a run that is stopped leaves nothing behind. Ships with the same
+slnmap-ts 0.8.0. No graph schema change, and the answers are those of 0.25.0.
 
 ### Added
 
