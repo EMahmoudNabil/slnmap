@@ -37,6 +37,20 @@ var basePathOption = new Option<string>("--base-path")
     DefaultValueFactory = _ => CrossStackLinker.DefaultBasePathPrefix,
 };
 
+var proxyOption = new Option<string[]>("--proxy")
+{
+    Description = "A route the frontend serves itself and hands on to the backend, as \"<its route>=<the backend's>\": with " +
+        "\"/bff=/api\" a call of /bff/orders is the endpoint /api/orders. Repeatable. 'slnmap check' uses the ones of the last 'slnmap link' unless given its own.",
+};
+proxyOption.Validators.Add(static result =>
+{
+    foreach (string wrong in result.Tokens.Select(static t => t.Value).Where(static v => ProxyRoute.TryParse(v) is null))
+    {
+        result.AddError($"--proxy needs a pair of routes such as \"/bff=/api\", not '{wrong}'." +
+            (wrong.Contains(':', StringComparison.Ordinal) ? " Git Bash makes a file path of a leading slash: leave the slashes out there (\"bff=api\")." : string.Empty));
+    }
+});
+
 var routePrefixOption = new Option<string?>("--route-prefix")
 {
     Description = "A route prefix your app adds to every attribute-routed controller at startup in a way " +
@@ -560,12 +574,14 @@ var linkCommand = new Command(
     dbOption,
     verboseOption,
     basePathOption,
+    proxyOption,
 };
 linkCommand.SetAction(async (parseResult, cancellationToken) =>
 {
     string db = parseResult.GetRequiredValue(dbOption);
     bool verbose = parseResult.GetValue(verboseOption);
     string basePath = parseResult.GetRequiredValue(basePathOption);
+    var proxies = ProxiesOf(parseResult.GetValue(proxyOption));
 
     await using var store = new SqliteGraphStore(db);
     if (!File.Exists(store.DatabasePath))
@@ -604,7 +620,7 @@ linkCommand.SetAction(async (parseResult, cancellationToken) =>
         return 1;
     }
 
-    var results = await RelinkAsync(store, endpoints, callSites, basePath, cancellationToken).ConfigureAwait(false);
+    var results = await RelinkAsync(store, endpoints, callSites, basePath, proxies, cancellationToken).ConfigureAwait(false);
     stopwatch.Stop();
 
     var byOutcome = results.ToLookup(r => r.Outcome);
@@ -628,6 +644,7 @@ linkCommand.SetAction(async (parseResult, cancellationToken) =>
     int viaTokenTolerance = results.Count(static r => r.ViaTokenTransformerTolerance);
     // v0.15.0: linked by the remainder after an unresolved leading hole — also inferred.
     int viaDynamicBase = results.Count(static r => r.ViaDynamicBase);
+    int viaProxy = results.Count(static r => r.ViaProxy is not null && r.Endpoints.Count > 0);
 
     var pal = Palette.Out;
     string prefixAmbiguousSuffix = prefixAmbiguous > 0
@@ -641,6 +658,9 @@ linkCommand.SetAction(async (parseResult, cancellationToken) =>
         : string.Empty;
     viaPrefixStrippedSuffix += viaDynamicBase > 0
         ? pal.Label(", ") + pal.Warn(viaDynamicBase.ToString(CultureInfo.InvariantCulture)) + pal.Label(" via dynamic-base path")
+        : string.Empty;
+    viaPrefixStrippedSuffix += viaProxy > 0
+        ? pal.Label(", ") + pal.Warn(viaProxy.ToString(CultureInfo.InvariantCulture)) + pal.Label(" via proxy route")
         : string.Empty;
     Console.WriteLine(
         pal.Label("Linked:    ")
@@ -767,7 +787,9 @@ updateCommand.SetAction(async (parseResult, cancellationToken) =>
                         store,
                         await store.GetNodesByKindAsync(NodeKind.Endpoint, cancellationToken).ConfigureAwait(false),
                         await store.GetNodesByKindAsync(NodeKind.FrontendCallSite, cancellationToken).ConfigureAwait(false),
-                        existing.GetValueOrDefault(MetaKeys.LinkerBasePathPrefix) ?? CrossStackLinker.DefaultBasePathPrefix, cancellationToken).ConfigureAwait(false);
+                        existing.GetValueOrDefault(MetaKeys.LinkerBasePathPrefix) ?? CrossStackLinker.DefaultBasePathPrefix,
+                        ProxyRoute.FromStored(existing.GetValueOrDefault(MetaKeys.LinkerProxyRoutes)),
+                        cancellationToken).ConfigureAwait(false);
                 }
 
                 var pal = Palette.Out;
@@ -1287,6 +1309,7 @@ var checkCommand = new Command(
     updateBaselineOption,
     failOnOption,
     checkBasePathOption,
+    proxyOption,
 };
 checkCommand.SetAction(async (parseResult, cancellationToken) =>
 {
@@ -1294,6 +1317,7 @@ checkCommand.SetAction(async (parseResult, cancellationToken) =>
     string baselinePath = Path.GetFullPath(parseResult.GetRequiredValue(baselineOption));
     bool updateBaseline = parseResult.GetValue(updateBaselineOption);
     string? basePath = parseResult.GetValue(checkBasePathOption);
+    var proxies = ProxiesOf(parseResult.GetValue(proxyOption));
     var failOn = Slnmap.Cli.CheckGate.ParseFailOn(parseResult.GetRequiredValue(failOnOption), out string? failOnError);
     if (failOn is null)
     {
@@ -1338,7 +1362,7 @@ checkCommand.SetAction(async (parseResult, cancellationToken) =>
         return 2;
     }
 
-    var findings = Slnmap.Cli.CheckGate.Compute(graph, meta, basePath);
+    var findings = Slnmap.Cli.CheckGate.Compute(graph, meta, basePath, proxies.Count > 0 ? proxies : null);
     var pal = Palette.Out;
     int orphanCount = findings.Orphans?.Count ?? 0;
 
@@ -1597,11 +1621,11 @@ static FileStream? OnlyOneAtATime(string path)
 /// there — is replaced by the set computed from the current node sets. Cheap at real scale (a
 /// few hundred thousand in-memory string comparisons), so there is no reason to attempt
 /// incremental edge maintenance and inherit its staleness bug surface. The store applies it in
-/// place in one transaction; the rest of the graph is neither read nor rewritten. Both of
+/// place in one transaction; the rest of the graph is neither read nor rewritten. All of
 /// link's meta keys have a value on every run, so it never removes one.
 /// </summary>
 static async Task<IReadOnlyList<CallSiteLinkResult>> RelinkAsync(
-    SqliteGraphStore store, IReadOnlyList<SymbolNode> endpoints, IReadOnlyList<SymbolNode> callSites, string basePath, CancellationToken cancellationToken)
+    SqliteGraphStore store, IReadOnlyList<SymbolNode> endpoints, IReadOnlyList<SymbolNode> callSites, string basePath, IReadOnlyList<ProxyRoute> proxies, CancellationToken cancellationToken)
 {
     var linkInput = new CodeGraph();
     foreach (var node in endpoints.Concat(callSites))
@@ -1613,11 +1637,12 @@ static async Task<IReadOnlyList<CallSiteLinkResult>> RelinkAsync(
     var tokenTolerance = CrossStackLinker.BuildTokenTolerance(
         await store.GetDisclosuresAsync(DisclosureKinds.RouteConvention, cancellationToken).ConfigureAwait(false),
         await store.GetDisclosuresAsync(DisclosureKinds.TokenSegments, cancellationToken).ConfigureAwait(false));
-    var results = CrossStackLinker.Link(linkInput, basePath, tokenTolerance);
+    var results = CrossStackLinker.Link(linkInput, basePath, tokenTolerance, proxies);
     var meta = new Dictionary<string, string>(StringComparer.Ordinal)
     {
         [MetaKeys.LinkerLastRun] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
         [MetaKeys.LinkerBasePathPrefix] = basePath,
+        [MetaKeys.LinkerProxyRoutes] = ProxyRoute.ToStored(proxies),
     };
     await store.ReplaceEdgesAsync(RelationshipKind.CallsEndpoint, CrossStackLinker.ToEdges(results), meta, cancellationToken: cancellationToken)
         .ConfigureAwait(false);
@@ -1741,7 +1766,10 @@ static string CurrentVersion() =>
 /// two today (they live in different toolchains); a version bump on one side without the other
 /// is a real drift risk worth a manual note in the release checklist.
 /// </summary>
-static string PinnedSlnmapTsVersion() => "0.7.0";
+static string PinnedSlnmapTsVersion() => "0.8.0";
+
+/// <summary>What --proxy was given, in reading order; its validator has refused what is no pair.</summary>
+static IReadOnlyList<ProxyRoute> ProxiesOf(string[]? given) => [.. (given ?? []).Select(ProxyRoute.TryParse).OfType<ProxyRoute>()];
 
 /// <summary>An empty path is usually a script variable that was never set: say so, instead of failing inside Path.</summary>
 static void RejectEmptyPath(System.CommandLine.Parsing.SymbolResult result)

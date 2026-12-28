@@ -55,7 +55,7 @@ public sealed partial class SlnmapQueries
         var tokenTolerance = CrossStackLinker.BuildTokenTolerance(
             await _store.GetDisclosuresAsync(DisclosureKinds.RouteConvention, cancellationToken).ConfigureAwait(false),
             await _store.GetDisclosuresAsync(DisclosureKinds.TokenSegments, cancellationToken).ConfigureAwait(false));
-        return CrossStackLinker.Link(graph, basePathPrefix, tokenTolerance);
+        return CrossStackLinker.Link(graph, basePathPrefix, tokenTolerance, ProxyRoute.FromStored(meta.GetValueOrDefault(MetaKeys.LinkerProxyRoutes)));
     }
 
     /// <summary>
@@ -86,11 +86,15 @@ public sealed partial class SlnmapQueries
         }
 
         // Only an absolute-URL call site can link via a stripped prefix, only a dynamic-base one
-        // via its remainder, and only a registered token transformer enables the tolerant match:
-        // with none of these, every link is literal and there is nothing to relink.
+        // via its remainder, only one that a proxy route serves through that route, and only a
+        // registered token transformer enables the tolerant match: with none of these, every link
+        // is literal and there is nothing to relink.
+        var meta = await _store.GetMetaAsync(cancellationToken).ConfigureAwait(false);
+        var proxies = ProxyRoute.FromStored(meta.GetValueOrDefault(MetaKeys.LinkerProxyRoutes));
         bool anyInferrable = callSites.Any(c =>
             RouteTemplate.TrySplitAbsoluteUrl(c.Name, out _, out _) == RouteTemplate.AbsoluteUrlSplitResult.Clean
-            || CrossStackLinker.TrySplitDynamicBase(c.Name, out _));
+            || CrossStackLinker.TrySplitDynamicBase(c.Name, out _)
+            || proxies.Any(p => p.Apply(c.Name) is not null));
         if (!anyInferrable
             && CrossStackLinker.BuildTokenTolerance(
                 await _store.GetDisclosuresAsync(DisclosureKinds.RouteConvention, cancellationToken).ConfigureAwait(false), []) is null)

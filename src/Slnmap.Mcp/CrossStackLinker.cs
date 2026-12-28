@@ -81,6 +81,8 @@ public enum CallSiteLinkOutcome
 /// with an unresolved hole (<c>{*}/api/SellerPortal</c>, from <c>`${apiUrl}/api/SellerPortal`</c>
 /// where <c>apiUrl</c> is computed at runtime) and the remainder linked as if it were the whole
 /// path — the base may have been a host, a base path, or both, so this is an inferred link.
+/// <paramref name="ViaProxy"/> is the route of the frontend the call was looked up through
+/// (<see cref="ProxyRoute.From"/>): the user said where it leads, the code of the call does not.
 /// </summary>
 public sealed record CallSiteLinkResult(
     SymbolNode CallSite,
@@ -91,7 +93,8 @@ public sealed record CallSiteLinkResult(
     string? Host = null,
     bool ViaPrefixStripped = false,
     bool ViaTokenTransformerTolerance = false,
-    bool ViaDynamicBase = false)
+    bool ViaDynamicBase = false,
+    string? ViaProxy = null)
 {
     /// <summary>
     /// The text every listing appends to a link that was inferred rather than literal — one
@@ -100,7 +103,8 @@ public sealed record CallSiteLinkResult(
     public string InferredMarker =>
         (ViaPrefixStripped ? " via prefix-stripped path" : string.Empty)
         + (ViaTokenTransformerTolerance ? " via token-transformer-tolerant match" : string.Empty)
-        + (ViaDynamicBase ? " via dynamic-base path" : string.Empty);
+        + (ViaDynamicBase ? " via dynamic-base path" : string.Empty)
+        + (ViaProxy is not null ? $" via proxy route {ViaProxy}" : string.Empty);
 }
 
 /// <summary>
@@ -146,7 +150,8 @@ public static class CrossStackLinker
     public static IReadOnlyList<CallSiteLinkResult> Link(
         CodeGraph graph,
         string basePathPrefix = DefaultBasePathPrefix,
-        IReadOnlyDictionary<string, IReadOnlySet<int>>? tokenTolerance = null)
+        IReadOnlyDictionary<string, IReadOnlySet<int>>? tokenTolerance = null,
+        IReadOnlyList<ProxyRoute>? proxies = null)
     {
         ArgumentNullException.ThrowIfNull(graph);
         ArgumentNullException.ThrowIfNull(basePathPrefix);
@@ -168,9 +173,30 @@ public static class CrossStackLinker
             .Where(n => n.Kind == NodeKind.Endpoint)
             .Select(n => new PreparedEndpoint(n, VerbOf(n.Fqn), RouteTemplate.Normalize(n.Name), RouteConstraints.Parse(n.Name)))
             .ToList();
+        var longestFirst = (proxies ?? []).OrderByDescending(static p => p.From.Length).ToList();
         return callSites
-            .Select(callSite => LinkOne(callSite, endpoints, basePathPrefix, tokenTolerance))
+            .Select(callSite => LinkOne(callSite, endpoints, basePathPrefix, tokenTolerance, longestFirst))
             .ToList();
+    }
+
+    /// <summary>One way to read a call's path: its skeleton, and what its own holes accept (null: anything).</summary>
+    private sealed record Candidate(string Skeleton, RouteConstraints? Holes)
+    {
+        public static Candidate Of(string path) => new(RouteTemplate.Normalize(path), RouteConstraints.Parse(path));
+    }
+
+    /// <summary>The path the backend gets, and the route of the frontend that hands it on, when there is one.</summary>
+    private static (string Path, string? Via) Through(IReadOnlyList<ProxyRoute> proxies, string path)
+    {
+        foreach (var proxy in proxies)
+        {
+            if (proxy.Apply(path) is { } handedOn)
+            {
+                return (handedOn, proxy.From);
+            }
+        }
+
+        return (path, null);
     }
 
     /// <summary>An endpoint with its verb, normalized route template and inline route constraints (null: none) precomputed.</summary>
@@ -232,7 +258,8 @@ public static class CrossStackLinker
         SymbolNode callSite,
         IReadOnlyList<PreparedEndpoint> endpoints,
         string basePathPrefix,
-        IReadOnlyDictionary<string, IReadOnlySet<int>>? tokenTolerance)
+        IReadOnlyDictionary<string, IReadOnlySet<int>>? tokenTolerance,
+        IReadOnlyList<ProxyRoute> proxies)
     {
         string verb = VerbOf(callSite.Fqn);
         if (verb == UnknownVerb)
@@ -247,7 +274,8 @@ public static class CrossStackLinker
         // regardless of match outcome (CallSiteLinkResult.Host's own doc comment) so a call site
         // that genuinely hits a different, external API still links by path but stays visibly
         // external, never silently treated as if it were this backend's own host.
-        var split = RouteTemplate.TrySplitAbsoluteUrl(callSite.Name, out string? host, out string pathOnly);
+        string written = CallSiteIdentity.PathOf(callSite);
+        var split = RouteTemplate.TrySplitAbsoluteUrl(written, out string? host, out string pathOnly);
         if (split == RouteTemplate.AbsoluteUrlSplitResult.Ambiguous)
         {
             return new CallSiteLinkResult(
@@ -257,7 +285,8 @@ public static class CrossStackLinker
 
         if (split == RouteTemplate.AbsoluteUrlSplitResult.Clean)
         {
-            return LinkAbsoluteUrl(callSite, verb, host!, pathOnly, endpoints, basePathPrefix, tokenTolerance);
+            var (absolute, viaAbsolute) = Through(proxies, pathOnly);
+            return LinkAbsoluteUrl(callSite, verb, host!, absolute, endpoints, basePathPrefix, tokenTolerance) with { ViaProxy = viaAbsolute };
         }
 
         // v0.20.0: `${path}/${route}` names no endpoint. It used to get an edge to every two-segment
@@ -274,13 +303,10 @@ public static class CrossStackLinker
         // `{*}/api/SellerPortal`. The hole is the base (a host, a base path, or both — unknown),
         // so the remainder is linked exactly like a relative call site and any link made this way
         // is marked inferred. Found on a production frontend, where it was an orphan.
-        if (TrySplitDynamicBase(callSite.Name, out string remainder))
-        {
-            var viaBase = LinkRelative(callSite, verb, remainder, endpoints, basePathPrefix, tokenTolerance);
-            return viaBase.Endpoints.Count > 0 ? viaBase with { ViaDynamicBase = true } : viaBase;
-        }
-
-        return LinkRelative(callSite, verb, callSite.Name, endpoints, basePathPrefix, tokenTolerance);
+        bool dynamicBase = TrySplitDynamicBase(written, out string remainder);
+        var (path, via) = Through(proxies, dynamicBase ? remainder : written);
+        var result = LinkRelative(callSite, verb, path, endpoints, basePathPrefix, tokenTolerance) with { ViaProxy = via };
+        return dynamicBase && result.Endpoints.Count > 0 ? result with { ViaDynamicBase = true } : result;
     }
 
     /// <summary>
@@ -316,12 +342,12 @@ public static class CrossStackLinker
         string basePathPrefix,
         IReadOnlyDictionary<string, IReadOnlySet<int>>? tokenTolerance)
     {
-        string rawSkeleton = RouteTemplate.Normalize(path);
-        string prefixedSkeleton = RouteTemplate.Normalize(basePathPrefix + path);
-        bool singleCandidate = rawSkeleton == prefixedSkeleton;
+        var raw = Candidate.Of(path);
+        var prefixed = Candidate.Of(basePathPrefix + path);
+        bool singleCandidate = raw.Skeleton == prefixed.Skeleton;
 
-        var rawMatches = MatchSameVerb(endpoints, verb, rawSkeleton);
-        var prefixedMatches = singleCandidate ? rawMatches : MatchSameVerb(endpoints, verb, prefixedSkeleton);
+        var rawMatches = MatchSameVerb(endpoints, verb, raw);
+        var prefixedMatches = singleCandidate ? rawMatches : MatchSameVerb(endpoints, verb, prefixed);
         if (!singleCandidate)
         {
             (rawMatches, prefixedMatches) = YieldCatchAllOnly(rawMatches, prefixedMatches);
@@ -341,26 +367,26 @@ public static class CrossStackLinker
 
         if (rawMatches.Count > 0)
         {
-            return ResolveForSkeleton(callSite, rawSkeleton, rawMatches);
+            return ResolveForSkeleton(callSite, raw.Skeleton, rawMatches);
         }
 
         if (prefixedMatches.Count > 0)
         {
-            return ResolveForSkeleton(callSite, prefixedSkeleton, prefixedMatches);
+            return ResolveForSkeleton(callSite, prefixed.Skeleton, prefixedMatches);
         }
 
         if (TryLinkWithTokenTolerance(
                 callSite, verb, endpoints, tokenTolerance, basePathPrefix,
-                rawSkeleton, singleCandidate ? null : prefixedSkeleton, secondIsStripped: false) is { } tolerant)
+                raw, singleCandidate ? null : prefixed, secondIsStripped: false) is { } tolerant)
         {
             return tolerant;
         }
 
-        var otherVerbMatches = MatchAnyVerb(endpoints, rawSkeleton);
+        var otherVerbMatches = MatchAnyVerb(endpoints, raw);
         if (!singleCandidate)
         {
             otherVerbMatches = otherVerbMatches
-                .Concat(MatchAnyVerb(endpoints, prefixedSkeleton))
+                .Concat(MatchAnyVerb(endpoints, prefixed))
                 .GroupBy(e => e.Id, StringComparer.Ordinal)
                 .Select(g => g.First())
                 .OrderBy(e => e.Id, StringComparer.Ordinal)
@@ -399,16 +425,16 @@ public static class CrossStackLinker
         string basePathPrefix,
         IReadOnlyDictionary<string, IReadOnlySet<int>>? tokenTolerance)
     {
-        string asAuthoredSkeleton = RouteTemplate.Normalize(pathOnly);
-        var asAuthoredMatches = MatchSameVerb(endpoints, verb, asAuthoredSkeleton);
+        var asAuthored = Candidate.Of(pathOnly);
+        var asAuthoredMatches = MatchSameVerb(endpoints, verb, asAuthored);
 
-        string? strippedSkeleton = TryStripBasePathPrefix(asAuthoredSkeleton, basePathPrefix);
-        var strippedMatches = strippedSkeleton is not null
-            ? MatchSameVerb(endpoints, verb, strippedSkeleton)
+        var stripped = TryStripBasePathPrefix(asAuthored, basePathPrefix);
+        var strippedMatches = stripped is not null
+            ? MatchSameVerb(endpoints, verb, stripped)
             : [];
         (asAuthoredMatches, strippedMatches) = YieldCatchAllOnly(asAuthoredMatches, strippedMatches);
 
-        if (strippedSkeleton is not null && asAuthoredMatches.Count > 0 && strippedMatches.Count > 0)
+        if (stripped is not null && asAuthoredMatches.Count > 0 && strippedMatches.Count > 0)
         {
             var combined = asAuthoredMatches.Concat(strippedMatches)
                 .GroupBy(e => e.Id, StringComparer.Ordinal)
@@ -423,28 +449,28 @@ public static class CrossStackLinker
 
         if (asAuthoredMatches.Count > 0)
         {
-            return ResolveForSkeleton(callSite, asAuthoredSkeleton, asAuthoredMatches) with { Host = host };
+            return ResolveForSkeleton(callSite, asAuthored.Skeleton, asAuthoredMatches) with { Host = host };
         }
 
         if (strippedMatches.Count > 0)
         {
             // Sequential fallback: only reached because asAuthoredMatches was empty above — never
             // preferred over an as-authored match, always visibly marked as inferred.
-            return ResolveForSkeleton(callSite, strippedSkeleton!, strippedMatches) with { Host = host, ViaPrefixStripped = true };
+            return ResolveForSkeleton(callSite, stripped!.Skeleton, strippedMatches) with { Host = host, ViaPrefixStripped = true };
         }
 
         if (TryLinkWithTokenTolerance(
                 callSite, verb, endpoints, tokenTolerance, basePathPrefix,
-                asAuthoredSkeleton, strippedSkeleton, secondIsStripped: true) is { } tolerant)
+                asAuthored, stripped, secondIsStripped: true) is { } tolerant)
         {
             return tolerant with { Host = host };
         }
 
-        var otherVerbMatches = MatchAnyVerb(endpoints, asAuthoredSkeleton);
-        if (strippedSkeleton is not null)
+        var otherVerbMatches = MatchAnyVerb(endpoints, asAuthored);
+        if (stripped is not null)
         {
             otherVerbMatches = otherVerbMatches
-                .Concat(MatchAnyVerb(endpoints, strippedSkeleton))
+                .Concat(MatchAnyVerb(endpoints, stripped))
                 .GroupBy(e => e.Id, StringComparer.Ordinal)
                 .Select(g => g.First())
                 .OrderBy(e => e.Id, StringComparer.Ordinal)
@@ -456,13 +482,13 @@ public static class CrossStackLinker
     }
 
     /// <summary>
-    /// Segment-aware: returns <paramref name="skeleton"/> with the normalized
+    /// Segment-aware: returns <paramref name="path"/> with the normalized
     /// <paramref name="basePathPrefix"/> removed from its front, or null when the prefix is empty
-    /// (disables the fallback entirely) or <paramref name="skeleton"/> doesn't start with it at a
+    /// (disables the fallback entirely) or <paramref name="path"/> doesn't start with it at a
     /// segment boundary — never a partial-word match (e.g. "apiary" must not strip as "api" +
     /// "ary"). Root-only skeleton (`skeleton == normalizedPrefix` exactly) strips to "".
     /// </summary>
-    private static string? TryStripBasePathPrefix(string skeleton, string basePathPrefix)
+    private static Candidate? TryStripBasePathPrefix(Candidate path, string basePathPrefix)
     {
         string normalizedPrefix = RouteTemplate.Normalize(basePathPrefix);
         if (normalizedPrefix.Length == 0)
@@ -470,13 +496,15 @@ public static class CrossStackLinker
             return null;
         }
 
-        if (skeleton == normalizedPrefix)
+        if (path.Skeleton == normalizedPrefix)
         {
-            return string.Empty;
+            return new Candidate(string.Empty, null);
         }
 
         string withSlash = normalizedPrefix + "/";
-        return skeleton.StartsWith(withSlash, StringComparison.Ordinal) ? skeleton[withSlash.Length..] : null;
+        return path.Skeleton.StartsWith(withSlash, StringComparison.Ordinal)
+            ? new Candidate(path.Skeleton[withSlash.Length..], path.Holes?.WithoutFirst(withSlash.Count(static c => c == '/')))
+            : null;
     }
 
     /// <summary>
@@ -494,8 +522,8 @@ public static class CrossStackLinker
         IReadOnlyList<PreparedEndpoint> endpoints,
         IReadOnlyDictionary<string, IReadOnlySet<int>>? tokenTolerance,
         string basePathPrefix,
-        string firstSkeleton,
-        string? secondSkeleton,
+        Candidate firstPath,
+        Candidate? secondPath,
         bool secondIsStripped)
     {
         if (tokenTolerance is null || tokenTolerance.Count == 0)
@@ -503,8 +531,8 @@ public static class CrossStackLinker
             return null;
         }
 
-        var first = MatchSameVerbTolerant(endpoints, verb, firstSkeleton, tokenTolerance);
-        var second = secondSkeleton is null ? [] : MatchSameVerbTolerant(endpoints, verb, secondSkeleton, tokenTolerance);
+        var first = MatchSameVerbTolerant(endpoints, verb, firstPath, tokenTolerance);
+        var second = secondPath is null ? [] : MatchSameVerbTolerant(endpoints, verb, secondPath, tokenTolerance);
         (first, second) = YieldCatchAllOnly(first, second);
         if (first.Count > 0 && second.Count > 0)
         {
@@ -522,12 +550,12 @@ public static class CrossStackLinker
 
         if (first.Count > 0)
         {
-            return ResolveForSkeleton(callSite, firstSkeleton, first) with { ViaTokenTransformerTolerance = true };
+            return ResolveForSkeleton(callSite, firstPath.Skeleton, first) with { ViaTokenTransformerTolerance = true };
         }
 
         if (second.Count > 0)
         {
-            return ResolveForSkeleton(callSite, secondSkeleton!, second) with
+            return ResolveForSkeleton(callSite, secondPath!.Skeleton, second) with
             {
                 ViaTokenTransformerTolerance = true,
                 ViaPrefixStripped = secondIsStripped,
@@ -540,26 +568,26 @@ public static class CrossStackLinker
     private static List<SymbolNode> MatchSameVerbTolerant(
         IReadOnlyList<PreparedEndpoint> endpoints,
         string verb,
-        string skeleton,
+        Candidate path,
         IReadOnlyDictionary<string, IReadOnlySet<int>> tokenTolerance) =>
         endpoints
             .Where(e => e.Verb == verb
                 && tokenTolerance.TryGetValue(e.Node.Id, out var segments)
-                && RouteTemplate.MatchesWithTokenTolerance(e.Template, skeleton, segments, e.Constraints))
+                && RouteTemplate.MatchesWithTokenTolerance(e.Template, path.Skeleton, segments, e.Constraints, path.Holes))
             .Select(e => e.Node)
             .OrderBy(e => e.Id, StringComparer.Ordinal)
             .ToList();
 
-    private static List<SymbolNode> MatchSameVerb(IReadOnlyList<PreparedEndpoint> endpoints, string verb, string skeleton) =>
+    private static List<SymbolNode> MatchSameVerb(IReadOnlyList<PreparedEndpoint> endpoints, string verb, Candidate path) =>
         endpoints
-            .Where(e => e.Verb == verb && RouteTemplate.Matches(e.Template, skeleton, e.Constraints))
+            .Where(e => e.Verb == verb && RouteTemplate.Matches(e.Template, path.Skeleton, e.Constraints, path.Holes))
             .Select(e => e.Node)
             .OrderBy(e => e.Id, StringComparer.Ordinal)
             .ToList();
 
-    private static List<SymbolNode> MatchAnyVerb(IReadOnlyList<PreparedEndpoint> endpoints, string skeleton) =>
+    private static List<SymbolNode> MatchAnyVerb(IReadOnlyList<PreparedEndpoint> endpoints, Candidate path) =>
         endpoints
-            .Where(e => RouteTemplate.Matches(e.Template, skeleton, e.Constraints))
+            .Where(e => RouteTemplate.Matches(e.Template, path.Skeleton, e.Constraints, path.Holes))
             .Select(e => e.Node)
             .OrderBy(e => e.Id, StringComparer.Ordinal)
             .ToList();

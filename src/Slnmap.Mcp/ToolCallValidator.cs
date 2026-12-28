@@ -13,6 +13,31 @@ namespace Slnmap.Mcp;
 /// </summary>
 public static class ToolCallValidator
 {
+    /// <summary>What the tools call the thing they are asked about: "fqn" in one, "target" or "query" in another.</summary>
+    private static readonly string[] SubjectNames = ["fqn", "symbol", "name", "target", "query"];
+
+    /// <summary>
+    /// Takes one of <see cref="SubjectNames"/> for the one this tool requires: <c>{"symbol": "Order"}</c> can only mean the
+    /// <c>fqn</c> of find_usages. Nothing is guessed: every other name, a second one and one next to the right one are left
+    /// to <see cref="Validate"/>, which refuses them.
+    /// </summary>
+    public static void AcceptSubjectNames(JsonElement inputSchema, IDictionary<string, JsonElement>? arguments)
+    {
+        if (arguments is null
+            || inputSchema.ValueKind != JsonValueKind.Object
+            || !inputSchema.TryGetProperty("properties", out var properties)
+            || !inputSchema.TryGetProperty("required", out var required)
+            || required.EnumerateArray().Select(static r => r.GetString()!).Where(SubjectNames.Contains).ToList() is not [var wanted]
+            || arguments.ContainsKey(wanted)
+            || arguments.Keys.Where(k => SubjectNames.Contains(k) && !properties.TryGetProperty(k, out _)).ToList() is not [var given])
+        {
+            return;
+        }
+
+        arguments[wanted] = arguments[given];
+        arguments.Remove(given);
+    }
+
     /// <summary>
     /// Validates <paramref name="arguments"/> against <paramref name="inputSchema"/>
     /// (a standard {"type":"object","properties":{...},"required":[...]} schema).

@@ -117,6 +117,12 @@ internal sealed class RouteConstraints
     public bool IsVerifiedConstrained(int segmentIndex, string value) =>
         _fullyChecked.Contains(segmentIndex) && IsPlainLiteral(value) && Accepts(segmentIndex, value);
 
+    /// <summary>The constraints of the same path without its first <paramref name="segments"/> segments.</summary>
+    public RouteConstraints WithoutFirst(int segments) => new(
+        _bySegment.Where(s => s.Key >= segments).ToDictionary(s => s.Key - segments, static s => s.Value),
+        [.. _fullyChecked.Where(i => i >= segments).Select(i => i - segments)],
+        _complex.Where(s => s.Key >= segments).ToDictionary(s => s.Key - segments, static s => s.Value));
+
     private static bool IsRequired(string constraint) => constraint.Equals("required", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>

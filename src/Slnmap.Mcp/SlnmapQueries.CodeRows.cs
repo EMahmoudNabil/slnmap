@@ -380,6 +380,9 @@ public sealed partial class SlnmapQueries
         return names.Count == 0 ? string.Empty : " > " + string.Join(" > ", names);
     }
 
+    private const string EveryPageUnderIt = " (every page under it)";
+
+    /// <summary>The page a node is in, or the layout, which is on every page of its folder.</summary>
     private static string? RoutePageOf(SymbolNode node)
     {
         if (node.Kind is not (NodeKind.FrontendComponent or NodeKind.FrontendFunction or NodeKind.FrontendModule))
@@ -388,7 +391,7 @@ public sealed partial class SlnmapQueries
         }
 
         string file = node.Fqn.Split('#')[0];
-        return NextRoutePage().IsMatch(file) ? file : null;
+        return NextRoutePage().IsMatch(file) ? file : NextRouteLayout().IsMatch(file) ? file + EveryPageUnderIt : null;
     }
 
     /// <summary>Where each direct user refers to one of the changing symbols, by user id.</summary>
