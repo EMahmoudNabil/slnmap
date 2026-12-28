@@ -2,6 +2,18 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
+## Unreleased
+
+### Added
+
+- **`slnmap analyze-ts --timeout <minutes>`**: how long the extractor may take before it is stopped.
+
+### Fixed
+
+- **A busy machine no longer fails `analyze-ts` after five minutes.** The limit was fixed at five, and a large private frontend that
+  takes one minute on an idle machine passed it on a busy one. It is 15 minutes now. When it is reached, the message says so, names
+  the option and shows what npm or the extractor had written until then, which was thrown away before.
+
 ## 0.25.0
 
 A frontend call is linked to the endpoint it means: through a route the frontend serves itself, and by the type of what its

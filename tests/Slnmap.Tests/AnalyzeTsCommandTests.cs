@@ -78,6 +78,46 @@ public sealed class AnalyzeTsCommandTests
     }
 
     [Fact]
+    public void AnExtractorThatDoesNotFinish_IsStopped_AndTheAnswerSaysHowToGiveItLonger()
+    {
+        // A busy machine needs several times as long as an idle one, and the limit cannot tell that from a hang.
+        using var fakeExtractor = FakeSlnmapTs.HangingAfter("npm warn exec slnmap-ts will be installed");
+        string fixtureDir = Path.Combine(TestPaths.RepoRoot, "tests", "fixtures-ts", "frontend-fixture");
+        string db = TempDbPath();
+
+        var (exit, stdout, stderr) = RunCli(
+            ["analyze-ts", fixtureDir, "--db", db, "--timeout", "0.1"],
+            environment: fakeExtractor.PathPrependedEnvironment());
+
+        Assert.Equal(1, exit);
+        Assert.Contains("slnmap-ts was stopped: no result after 0.1 minutes.", stderr, StringComparison.Ordinal);
+        Assert.Contains("--timeout", stderr, StringComparison.Ordinal);
+        Assert.Contains("npm warn exec slnmap-ts will be installed", stderr, StringComparison.Ordinal);
+        Assert.False(File.Exists(db), "A run that was stopped must not touch the database.");
+        AssertNoStackTrace(stdout, stderr);
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("NaN")]
+    [InlineData("soon")]
+    [InlineData("1441")]
+    public void ATimeLimitThatIsNone_IsRefused(string minutes)
+    {
+        string fixtureDir = Path.Combine(TestPaths.RepoRoot, "tests", "fixtures-ts", "frontend-fixture");
+
+        var (exit, stdout, stderr) = RunCli("analyze-ts", fixtureDir, "--db", TempDbPath(), "--timeout", minutes);
+
+        Assert.NotEqual(0, exit);
+        Assert.Contains($"--timeout needs a number of minutes above 0 and up to 1440, not '{minutes}'.", stderr, StringComparison.Ordinal);
+        AssertNoStackTrace(stdout, stderr);
+    }
+
+    [Fact]
+    public void TheTimeLimit_IsFifteenMinutes_UnlessGiven() =>
+        Assert.Matches(@"--timeout <minutes>[^\r\n]*\[default: 15\]", RunCli("analyze-ts", "--help").Stdout);
+
+    [Fact]
     public void ASuccessfulRun_PrintsElapsedForTheWholeCommand_BeforeSaved()
     {
         string artifact = """
@@ -282,6 +322,10 @@ public sealed class FakeSlnmapTs : IDisposable
               process.stderr.write(process.env.FAKE_SLNMAP_TS_FAIL_STDERR);
               process.exit(1);
             }
+            if (process.env.FAKE_SLNMAP_TS_HANG_STDERR) {
+              process.stderr.write(process.env.FAKE_SLNMAP_TS_HANG_STDERR);
+              await new Promise((resolve) => setTimeout(resolve, 60_000));
+            }
             const outIndex = args.indexOf('--out');
             const outPath = args[outIndex + 1];
             fs.writeFileSync(outPath, process.env.FAKE_SLNMAP_TS_ARTIFACT ?? '{}');
@@ -323,7 +367,17 @@ public sealed class FakeSlnmapTs : IDisposable
         return fake;
     }
 
+    /// <summary>A fake that prints <paramref name="stderr"/> and then goes on for a minute without a result.</summary>
+    public static FakeSlnmapTs HangingAfter(string stderr)
+    {
+        var fake = WritingRawArtifact("{}");
+        fake._hangStderr = stderr;
+        return fake;
+    }
+
     private string? _failStderr;
+
+    private string? _hangStderr;
 
     private string ArgumentsFile => Path.Combine(_directory, "args.json");
 
@@ -344,6 +398,7 @@ public sealed class FakeSlnmapTs : IDisposable
             ["FAKE_SLNMAP_TS_ARTIFACT"] = _artifactContent,
             ["FAKE_SLNMAP_TS_ARGS_FILE"] = ArgumentsFile,
             ["FAKE_SLNMAP_TS_FAIL_STDERR"] = _failStderr,
+            ["FAKE_SLNMAP_TS_HANG_STDERR"] = _hangStderr,
         };
     }
 

@@ -322,7 +322,8 @@ their parents; a file's importers through any barrel) work on them as they do on
 counts for the declaration around it; `React.createElement(Foo)` / `component={Foo}` (a component
 passed, not rendered) is a `Uses` edge, not `Renders`. Like call sites, structure is dropped by the next `analyze`; re-run
 `analyze-ts`. On a large app the structure roughly doubles the extractor's time; `--exclude-tests`
-leaves test helpers out of the component list.
+leaves test helpers out of the component list. The extractor is stopped after 15 minutes; a machine that needs longer gets
+`--timeout <minutes>`.
 
 ## Cross-stack linking (`link`)
 
