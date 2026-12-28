@@ -20,6 +20,15 @@ All notable changes to Slnmap are documented here. Versions follow [SemVer](http
   on every request, and the measurements of 0.21.0 and 0.22.0 were made with these six. **If you use one of the other fourteen,
   register the server with `slnmap serve --tools all`.** The server's instructions say what they answer and how to get them.
   `slnmap serve --full`, for scripts, still offers every tool.
+- **A long `explain` is shorter.** Over 15,000 characters the methods a handler calls are shown by what they refuse, check and
+  filter instead of their code, the longest first and no more of them than it takes; `explain` with the name of one shows its code.
+  The code of the endpoint itself stays whole, so an answer can still be longer than that. On 120 endpoints of a large private
+  solution, 41 of them that long: every `throw` and every tenant condition of those 41 answers is still there, and all answers
+  together are 11% shorter. The answer for a whole feature is not shortened, and neither is one of `serve --full`.
+- "Around every request" is in every `explain` of a request, so it is now the names of the steps, without their files: 1.4% of
+  the text instead of 5.3%.
+- **`explain`, `find_usages` and `impact_analysis` are there from the start in Claude Code** (2.1.285 or later). It keeps the tools of
+  a server behind a search until one is asked for; these three ask not to be (`anthropic/alwaysLoad`). About 1,400 tokens.
 - **`find_orphan_calls` starts with the calls a page gets to.** Then come those with a base address known only at run time and those
   nothing uses; calls in tests are one line. The reason (`no-match`, `verb-mismatch`, ...) is counted in the first line and is still a filter.
 - **A call that the frontend answers itself is no orphan**: a route handler of a Next.js app (`app/api/session/route.ts` with a `GET`;

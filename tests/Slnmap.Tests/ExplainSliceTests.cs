@@ -131,7 +131,7 @@ public sealed class ExplainSliceTests : IDisposable
 
         // Nothing runs behind a declaration without a body, so it is named and not shown.
         Assert.Contains("  IDb.SaveAsync — ", result, StringComparison.Ordinal);
-        Assert.Contains("Around every request (1): AuditStep", result, StringComparison.Ordinal);
+        Assert.Contains("Around every request: AuditStep", result.Split('\n').Select(static l => l.TrimEnd('\r')));
     }
 
     [Theory]

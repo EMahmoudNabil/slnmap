@@ -131,6 +131,10 @@ internal sealed class ShapedFailureTool : DelegatingMcpServerTool
             ProtocolTool.Name,
             meta.GetValueOrDefault(MetaKeys.SolutionPath),
             meta.GetValueOrDefault(MetaKeys.FrontendGitRepoRoot));
+        if (ProtocolTool.Name == "explain")
+        {
+            first.Text = ExplainLimit.Fit(first.Text);
+        }
     }
 
     /// <summary>

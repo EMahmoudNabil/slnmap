@@ -69,7 +69,7 @@ public sealed partial class SlnmapQueries
         kept.RemoveAt(kept.Count - 1);
         if (total > 0)
         {
-            kept.Add($"An outline: {total} lines of code are left out. get_symbol_source shows one of these, explain without \"code\": false all of them.");
+            kept.Add($"An outline: {total} lines of code are left out. The place of each one is given, and explain without \"code\": false shows them.");
         }
 
         return string.Join(Environment.NewLine, kept);
@@ -349,7 +349,7 @@ public sealed partial class SlnmapQueries
         await AppendRulesOfWrittenAsync(builder, read, source, cancellationToken).ConfigureAwait(false);
         await AppendStatusesAsync(builder, read, source, cancellationToken).ConfigureAwait(false);
         await AppendConstantsAsync(builder, [request, .. built.Validators, .. handles, .. helpers], source, cancellationToken).ConfigureAwait(false);
-        if (await PipelineLineAsync(source, cancellationToken).ConfigureAwait(false) is { Length: > 0 } pipeline)
+        if (PipelineLine(await PipelineStepsAsync(cancellationToken).ConfigureAwait(false)) is { Length: > 0 } pipeline)
         {
             builder.AppendLine(pipeline);
         }
@@ -435,6 +435,8 @@ public sealed partial class SlnmapQueries
     /// <summary>One line of code in an answer: its number, at the beginning of the row.</summary>
     [GeneratedRegex(@"^\d+ \| ")]
     private static partial Regex SourceLine();
+
+    internal static bool IsSourceLine(string line) => SourceLine().IsMatch(line);
 
     /// <summary>The declaration with its attributes, without documentation comments and shared indentation.</summary>
     private static void AppendSource(StringBuilder builder, string title, SymbolNode node, LineResolver source, int maxLines)

@@ -309,6 +309,20 @@ public sealed class McpStdioErrorShapeTests : IClassFixture<AnalyzedFixtureGraph
         Assert.DoesNotContain(others, static other => (McpServerHost.Instructions + McpServerHost.MoreTools).Contains(other, StringComparison.Ordinal));
     }
 
+    /// <summary>Claude Code keeps tools behind a search until one is asked for; the three that answer most questions say that they are not to be.</summary>
+    [Fact]
+    public async Task TheMainTools_AskToBeLoadedAtOnce_AndTheOthersDoNot()
+    {
+        using var server = StartServer(_fixture.Store.DatabasePath, "--tools", "all");
+        await server.InitializeAsync();
+
+        var loaded = (await server.ToolsAsync())
+            .Where(static t => t.TryGetProperty("_meta", out var meta) && meta.TryGetProperty("anthropic/alwaysLoad", out var always) && always.GetBoolean())
+            .Select(static t => t.GetProperty("name").GetString()!);
+
+        Assert.Equal(["explain", "find_usages", "impact_analysis"], loaded.Order(StringComparer.Ordinal));
+    }
+
     private static IEnumerable<string> AllTools => Tools().Select(static t => t.Name).Order(StringComparer.Ordinal);
 
     private static IEnumerable<(string Name, List<string> Texts)> Tools() =>
@@ -351,12 +365,15 @@ public sealed class McpStdioErrorShapeTests : IClassFixture<AnalyzedFixtureGraph
         private static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(120);
         private int _nextId;
 
-        public async Task<IReadOnlyList<string>> ToolNamesAsync()
+        public async Task<IReadOnlyList<string>> ToolNamesAsync() =>
+            [.. (await ToolsAsync()).Select(static t => t.GetProperty("name").GetString()!)];
+
+        public async Task<IReadOnlyList<JsonElement>> ToolsAsync()
         {
             int id = ++_nextId;
             await SendAsync($"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/list\",\"params\":{{}}}}");
             var response = await ReadResponseAsync(id);
-            return [.. response.GetProperty("result").GetProperty("tools").EnumerateArray().Select(static t => t.GetProperty("name").GetString()!)];
+            return [.. response.GetProperty("result").GetProperty("tools").EnumerateArray()];
         }
 
         public async Task<JsonElement> InitializeAsync()

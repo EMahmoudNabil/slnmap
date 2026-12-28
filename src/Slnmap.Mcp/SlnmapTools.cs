@@ -13,6 +13,12 @@ namespace Slnmap.Mcp;
 public static class SlnmapTools
 {
     /// <summary>
+    /// Claude Code keeps the tools of a server behind a search until they are asked for. The three that answer most
+    /// questions are few enough to be there from the start; without this an agent searches the text instead.
+    /// </summary>
+    private const string AlwaysLoad = "anthropic/alwaysLoad";
+
+    /// <summary>
     /// Liveness check kept callable in-process (e.g. from tests), but intentionally NOT decorated as an
     /// MCP tool — the advertised surface is exactly the documented, read-only tools.
     /// </summary>
@@ -51,6 +57,7 @@ public static class SlnmapTools
         => new SlnmapQueries(store).GetDependenciesAsync(fqn, direction, depth, offset, cancellationToken);
 
     [McpServerTool(Name = "impact_analysis")]
+    [McpMeta(AlwaysLoad, true)]
     [Description(
         "\"What breaks if I change this symbol?\" Everything that depends on it, directly or not: the " +
         "endpoints, frontend calls and Next.js pages it reaches, then the code, nearest first. Goes through " +
@@ -68,6 +75,7 @@ public static class SlnmapTools
         => new SlnmapQueries(store, style).ImpactAnalysisAsync(fqn, offset, cancellationToken);
 
     [McpServerTool(Name = "explain")]
+    [McpMeta(AlwaysLoad, true)]
     [Description(
         "Read code by what it does instead of by file. One endpoint (\"PUT /api/sellers/{id}\", or its " +
         "command, query, handler or action): the registration, the frontend calls with the hooks, components and " +
@@ -99,6 +107,7 @@ public static class SlnmapTools
         => new SlnmapQueries(store).GetArchitectureOverviewAsync(cancellationToken);
 
     [McpServerTool(Name = "find_usages")]
+    [McpMeta(AlwaysLoad, true)]
     [Description(
         "Where a symbol is used, in C# and in the frontend (components, hooks, functions, types, constants): " +
         "every member that uses it, with file and line, 50 per call, with the exact total. Members that " +
