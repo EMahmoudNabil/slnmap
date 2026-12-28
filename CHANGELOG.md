@@ -13,6 +13,8 @@ All notable changes to Slnmap are documented here. Versions follow [SemVer](http
 - **A busy machine no longer fails `analyze-ts` after five minutes.** The limit was fixed at five, and a large private frontend that
   takes one minute on an idle machine passed it on a busy one. It is 15 minutes now. When it is reached, the message says so, names
   the option and shows what npm or the extractor had written until then, which was thrown away before.
+- **On Windows, an extractor that is stopped is really stopped.** Only npx was; the extractor it had started went on to its end, with
+  2 GB of memory on a large frontend, and left its result in the temp folder. It now also ends when slnmap itself is killed.
 
 ## 0.25.0
 

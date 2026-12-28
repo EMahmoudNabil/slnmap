@@ -97,6 +97,49 @@ public sealed class AnalyzeTsCommandTests
         AssertNoStackTrace(stdout, stderr);
     }
 
+    [Fact]
+    public void AnExtractorStartedThroughAnotherNode_IsStoppedToo()
+    {
+        // npx is a node that starts a shell that starts the extractor. On Windows the shell dies with that node, so the way from the
+        // process slnmap started to the extractor is broken when its children are looked up afterwards; it went on, with 2 GB of memory.
+        using var fakeExtractor = FakeSlnmapTs.HangingAfter("started", throughAnotherNode: true);
+        string fixtureDir = Path.Combine(TestPaths.RepoRoot, "tests", "fixtures-ts", "frontend-fixture");
+
+        var (exit, _, stderr) = RunCli(
+            ["analyze-ts", fixtureDir, "--db", TempDbPath(), "--timeout", "0.1"],
+            environment: fakeExtractor.PathPrependedEnvironment());
+
+        Assert.Equal(1, exit);
+        Assert.Contains("slnmap-ts was stopped", stderr, StringComparison.Ordinal);
+        int extractor = fakeExtractor.ProcessIdOfTheOneThatHangs();
+        try
+        {
+            Assert.True(System.Threading.SpinWait.SpinUntil(() => !IsRunning(extractor), TimeSpan.FromSeconds(10)), $"The extractor ({extractor}) is still running.");
+            // One that got away also keeps this test's pipes open, so by now it can have come to its end by itself.
+            Assert.False(fakeExtractor.TheOneThatHangsCameToItsEnd(), "The extractor went on to its end.");
+        }
+        finally
+        {
+            if (IsRunning(extractor))
+            {
+                Process.GetProcessById(extractor).Kill();
+            }
+        }
+    }
+
+    private static bool IsRunning(int processId)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(processId);
+            return !process.HasExited;
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+    }
+
     [Theory]
     [InlineData("0")]
     [InlineData("NaN")]
@@ -323,8 +366,17 @@ public sealed class FakeSlnmapTs : IDisposable
               process.exit(1);
             }
             if (process.env.FAKE_SLNMAP_TS_HANG_STDERR) {
+              if (process.env.FAKE_SLNMAP_TS_NESTED) {
+                // The way npx starts a package's command: through a shell, with its own input and output.
+                const { spawnSync } = await import('node:child_process');
+                delete process.env.FAKE_SLNMAP_TS_NESTED;
+                spawnSync(`node "${process.argv[1]}"`, { shell: true, stdio: 'inherit' });
+                process.exit(1);
+              }
+              fs.writeFileSync(process.env.FAKE_SLNMAP_TS_PID_FILE, String(process.pid));
               process.stderr.write(process.env.FAKE_SLNMAP_TS_HANG_STDERR);
-              await new Promise((resolve) => setTimeout(resolve, 60_000));
+              await new Promise((resolve) => setTimeout(resolve, 20_000));
+              fs.writeFileSync(process.env.FAKE_SLNMAP_TS_PID_FILE + '.end', '');
             }
             const outIndex = args.indexOf('--out');
             const outPath = args[outIndex + 1];
@@ -367,17 +419,27 @@ public sealed class FakeSlnmapTs : IDisposable
         return fake;
     }
 
-    /// <summary>A fake that prints <paramref name="stderr"/> and then goes on for a minute without a result.</summary>
-    public static FakeSlnmapTs HangingAfter(string stderr)
+    /// <summary>A fake that prints <paramref name="stderr"/> and then goes on for 20 seconds without a result, itself or, as
+    /// under npx, in a node of its own.</summary>
+    public static FakeSlnmapTs HangingAfter(string stderr, bool throughAnotherNode = false)
     {
         var fake = WritingRawArtifact("{}");
         fake._hangStderr = stderr;
+        fake._nested = throughAnotherNode ? "1" : null;
         return fake;
     }
+
+    public int ProcessIdOfTheOneThatHangs() => int.Parse(File.ReadAllText(ProcessIdFile), System.Globalization.CultureInfo.InvariantCulture);
+
+    public bool TheOneThatHangsCameToItsEnd() => File.Exists(ProcessIdFile + ".end");
 
     private string? _failStderr;
 
     private string? _hangStderr;
+
+    private string? _nested;
+
+    private string ProcessIdFile => Path.Combine(_directory, "pid");
 
     private string ArgumentsFile => Path.Combine(_directory, "args.json");
 
@@ -399,6 +461,8 @@ public sealed class FakeSlnmapTs : IDisposable
             ["FAKE_SLNMAP_TS_ARGS_FILE"] = ArgumentsFile,
             ["FAKE_SLNMAP_TS_FAIL_STDERR"] = _failStderr,
             ["FAKE_SLNMAP_TS_HANG_STDERR"] = _hangStderr,
+            ["FAKE_SLNMAP_TS_NESTED"] = _nested,
+            ["FAKE_SLNMAP_TS_PID_FILE"] = ProcessIdFile,
         };
     }
 
