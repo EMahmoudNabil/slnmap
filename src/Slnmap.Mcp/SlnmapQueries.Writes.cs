@@ -28,13 +28,6 @@ public sealed partial class SlnmapQueries
     /// <summary>For a property or field: every production member that changes it, with the line.</summary>
     private async Task AppendWritersAsync(StringBuilder builder, SymbolNode symbol, LineResolver source, CancellationToken cancellationToken)
     {
-        // "record Order(string Status)": the constructor sets it, and no caller writes the name.
-        if (symbol.Kind == NodeKind.Property && SourceLinesOf(symbol, source).Lines is { Count: > 0 } declared
-            && !declared.Any(static l => l.Text.Contains('{') || l.Text.Contains("=>", StringComparison.Ordinal)))
-        {
-            builder.AppendLine($"Set by every call of the constructor of {ShortNameOf(OwnerOf(symbol))}, which it is a parameter of: find_usages of that type lists them.");
-        }
-
         var writes = await WritesToAsync([symbol], cancellationToken).ConfigureAwait(false);
         if (writes.Count == 0)
         {

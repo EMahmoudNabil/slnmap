@@ -39,8 +39,8 @@ public sealed class GraphUpdater
     private IReadOnlyList<Disclosure>? _parts;
     private IReadOnlyList<Disclosure>? _copies;
     private IReadOnlyList<Disclosure>? _unresolved;
-    private readonly Dictionary<string, List<TextSpan>> _changedLines = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _onlyBodies = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, List<TextSpan>> _changedLines = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Reach> _reach = new(StringComparer.Ordinal);
     private Dictionary<string, SymbolNode> _projects = [];
     private HashSet<string> _removed = [];
 
@@ -59,6 +59,8 @@ public sealed class GraphUpdater
     }
 
     private static GraphUpdate Needs(string reason) => new(reason, null, 0, 0, false);
+
+    private static string GeneratorReason(string file) => $"a source generator may write something else for {file}";
 
     private async Task<GraphUpdate> ComputeAsync(CancellationToken cancellationToken)
     {
@@ -125,12 +127,24 @@ public sealed class GraphUpdater
             }
         }
 
+        // Before the files are read: that takes most of a minute for the hundreds of a merge, and those often have one of these.
+        if (await PartWithoutAnotherAsync([.. changed.Where(before.ContainsKey)], cancellationToken).ConfigureAwait(false) is { } part)
+        {
+            return Needs(GeneratorReason(part));
+        }
+
         foreach (string file in changed)
         {
             if (await _documents[file][0].GetSyntaxRootAsync(cancellationToken).ConfigureAwait(false) is CompilationUnitSyntax root && ProjectSnapshot.HasGlobalUsing(root))
             {
                 return Needs($"{file} has global usings and changed");
             }
+        }
+
+        await CompareLinesAsync([.. changed.Where(before.ContainsKey)], cancellationToken).ConfigureAwait(false);
+        if (await ReadByGeneratorAsync(changed, cancellationToken).ConfigureAwait(false) is { } generator)
+        {
+            return Needs(GeneratorReason(generator));
         }
 
         await ReadAsync(changed, cancellationToken).ConfigureAwait(false);
@@ -141,11 +155,6 @@ public sealed class GraphUpdater
             {
                 visible.Add(file);
             }
-        }
-
-        if (await ReadByGeneratorAsync(changed, cancellationToken).ConfigureAwait(false) is { } generator)
-        {
-            return Needs($"a source generator may write something else for {generator}");
         }
 
         // A file that was not edited can declare something else too: a type in its signatures is known now, or no longer.
@@ -224,24 +233,44 @@ public sealed class GraphUpdater
         return [.. files.SelectMany(f => _stored[f])];
     }
 
+    /// <summary>How far the changed lines of a file reach, by its text.</summary>
+    private enum Reach
+    {
+        /// <summary>Into what other files can refer to.</summary>
+        Outside,
+
+        /// <summary>Into declarations that only the file itself can refer to.</summary>
+        File,
+
+        /// <summary>Not out of the bodies of its members.</summary>
+        Bodies,
+    }
+
+    /// <summary>Finds the changed lines of files that the graph knows, and what they are part of. Nothing is compiled for it.</summary>
+    private async Task CompareLinesAsync(IReadOnlyList<string> files, CancellationToken cancellationToken)
+    {
+        files = [.. files.Where(f => !_reach.ContainsKey(f))];
+        var recorded = (await _store.GetFileLinesAsync(files, cancellationToken).ConfigureAwait(false)).ToDictionary(static r => r.Path, static r => r.Lines, StringComparer.Ordinal);
+        await Parallel.ForEachAsync(files, InParallel(cancellationToken), async (file, ct) =>
+        {
+            var document = _documents[file][0];
+            if (recorded.GetValueOrDefault(file) is not { } lines || await document.GetSyntaxRootAsync(ct).ConfigureAwait(false) is not { } root)
+            {
+                return;
+            }
+
+            var text = await document.GetTextAsync(ct).ConfigureAwait(false);
+            var map = LineMap.Create(lines, text.ToString());
+            _changedLines[file] = [.. map.Lines().Where(static l => l.IsChanged && !string.IsNullOrWhiteSpace(l.Text)).Select(static l => new TextSpan(l.Start, l.Text.Length))];
+            _reach[file] = DeclarationChanges.StayInBodies(map, root, text) ? Reach.Bodies
+                : DeclarationChanges.StayInTheFile(map, root, text) ? Reach.File : Reach.Outside;
+        }).ConfigureAwait(false);
+    }
+
     /// <summary>Whether another file can refer to something of this one that is not as it was.</summary>
     private async Task<bool> OthersCanSeeAsync(string file, CancellationToken cancellationToken)
     {
-        var recorded = await _store.GetFileLinesAsync([file], cancellationToken).ConfigureAwait(false);
-        var document = _documents[file][0];
-        if (recorded.Count == 0 || recorded[0].Lines is not { } lines || await document.GetSyntaxRootAsync(cancellationToken).ConfigureAwait(false) is not { } root)
-        {
-            return true;
-        }
-
-        var text = await document.GetTextAsync(cancellationToken).ConfigureAwait(false);
-        var map = LineMap.Create(lines, text.ToString());
-        _changedLines[file] = [.. map.Lines().Where(static l => l.IsChanged && !string.IsNullOrWhiteSpace(l.Text)).Select(static l => new TextSpan(l.Start, l.Text.Length))];
-        if (DeclarationChanges.StayInBodies(map, root, text))
-        {
-            _onlyBodies.Add(file);
-        }
-        else if (!DeclarationChanges.StayInTheFile(map, root, text))
+        if (_reach.GetValueOrDefault(file, Reach.Outside) == Reach.Outside)
         {
             return true;
         }
@@ -252,21 +281,27 @@ public sealed class GraphUpdater
     }
 
     /// <summary>
+    /// A changed file with a partial type of which nobody wrote another part, or null: a source generator did. The
+    /// graph knows those types, so only their files are looked at.
+    /// </summary>
+    private async Task<string?> PartWithoutAnotherAsync(IReadOnlyList<string> changed, CancellationToken cancellationToken)
+    {
+        var alone = (await PartsAsync(cancellationToken).ConfigureAwait(false)).GroupBy(static p => p.Detail, StringComparer.Ordinal)
+            .Where(static p => !p.Skip(1).Any()).Select(static p => p.First().FilePath).ToHashSet(StringComparer.Ordinal);
+        await CompareLinesAsync([.. changed.Where(alone.Contains)], cancellationToken).ConfigureAwait(false);
+        return changed.Where(f => _reach.GetValueOrDefault(f, Reach.Outside) != Reach.Bodies).Concat(_removed).Where(alone.Contains).Min(StringComparer.Ordinal);
+    }
+
+    /// <summary>
     /// A changed file whose declarations a source generator reads, or null. None runs here, so what it wrote is
     /// what it wrote for the last analysis.
     /// </summary>
     private async Task<string?> ReadByGeneratorAsync(HashSet<string> changed, CancellationToken cancellationToken)
     {
         var parts = (await PartsAsync(cancellationToken).ConfigureAwait(false)).ToLookup(static p => p.Detail, static p => p.FilePath, StringComparer.Ordinal);
-        foreach (string file in changed.Where(f => !_onlyBodies.Contains(f)).Concat(_removed))
+        foreach (string file in changed.Where(f => _reach.GetValueOrDefault(f, Reach.Outside) != Reach.Bodies).Concat(_removed))
         {
-            // A partial type without another part that somebody wrote.
             var before = parts.Where(p => p.Contains(file, StringComparer.Ordinal)).ToList();
-            if (before.Any(static p => p.Count() == 1))
-            {
-                return file;
-            }
-
             var now = await PartialTypesAsync(file, cancellationToken).ConfigureAwait(false);
             if (now.Any(t => t.Attributes.Any(a => IsNew(file, a.Span))))
             {

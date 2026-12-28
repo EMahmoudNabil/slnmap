@@ -202,12 +202,25 @@ public sealed partial class SlnmapQueries
             .Where(static l => l.Text.Length > 0 && !l.Text.TrimStart().StartsWith("///", StringComparison.Ordinal))]);
     }
 
-    /// <summary>What runs around every request, whichever endpoint it comes from. Empty when no such step is in this solution.</summary>
-    private async Task<string> PipelineLineAsync(LineResolver source, CancellationToken cancellationToken) =>
-        PipelineLine(await PipelineStepsAsync(cancellationToken).ConfigureAwait(false), source);
+    /// <summary>
+    /// What runs around every request, whichever endpoint it comes from. Empty when no such step is in this
+    /// solution. Every answer has it, so it is the names alone, and the word they all end with once.
+    /// </summary>
+    internal static string PipelineLine(IReadOnlyList<SymbolNode> steps)
+    {
+        if (steps.Count == 0)
+        {
+            return string.Empty;
+        }
 
-    private static string PipelineLine(IReadOnlyList<SymbolNode> steps, LineResolver source) =>
-        steps.Count == 0 ? string.Empty : $"Around every request ({steps.Count}): {string.Join("; ", steps.Select(s => $"{s.Name}{LocationSuffix(s, source)}"))}";
+        string word = steps.Count > 1 ? LastWord().Match(steps[0].Name).Value : string.Empty;
+        return word.Length > 0 && steps.All(s => s.Name.Length > word.Length && s.Name.EndsWith(word, StringComparison.Ordinal))
+            ? $"Around every request (each a ...{word}): {string.Join(", ", steps.Select(s => s.Name[..^word.Length]))}"
+            : $"Around every request: {string.Join(", ", steps.Select(static s => s.Name))}";
+    }
+
+    [GeneratedRegex("[A-Z][a-z]+$")]
+    private static partial Regex LastWord();
 
     private async Task<IReadOnlyList<SymbolNode>> PipelineStepsAsync(CancellationToken cancellationToken) =>
         _pipelineSteps ??= await ReadPipelineStepsAsync(cancellationToken).ConfigureAwait(false);
@@ -346,7 +359,7 @@ public sealed partial class SlnmapQueries
         var steps = await PipelineStepsAsync(cancellationToken).ConfigureAwait(false);
         if (steps.Count > 0)
         {
-            builder.AppendLine(PipelineLine(steps, source));
+            builder.AppendLine(PipelineLine(steps));
             await AppendAttributeChecksAsync(builder, steps, users, source, cancellationToken).ConfigureAwait(false);
         }
 

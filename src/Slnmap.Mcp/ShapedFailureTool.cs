@@ -53,6 +53,7 @@ internal sealed class ShapedFailureTool : DelegatingMcpServerTool
 
         try
         {
+            using var reads = _store?.KeepOpen();
             if (_live is not null)
             {
                 await RefreshAsync(_live, cancellationToken).ConfigureAwait(false);
@@ -130,6 +131,10 @@ internal sealed class ShapedFailureTool : DelegatingMcpServerTool
             ProtocolTool.Name,
             meta.GetValueOrDefault(MetaKeys.SolutionPath),
             meta.GetValueOrDefault(MetaKeys.FrontendGitRepoRoot));
+        if (ProtocolTool.Name == "explain")
+        {
+            first.Text = ExplainLimit.Fit(first.Text);
+        }
     }
 
     /// <summary>

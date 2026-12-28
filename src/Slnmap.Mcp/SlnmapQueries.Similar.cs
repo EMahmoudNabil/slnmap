@@ -92,14 +92,32 @@ public sealed partial class SlnmapQueries
 
         var isTest = await TestCodeFilterAsync(cancellationToken).ConfigureAwait(false);
         var theirs = await UsedByAsync(best, kinds, cancellationToken).ConfigureAwait(false);
-        return [.. (await _store.GetNodesByIdsAsync(best, cancellationToken).ConfigureAwait(false))
+        var alike = (await _store.GetNodesByIdsAsync(best, cancellationToken).ConfigureAwait(false))
 
             // One that calls the other is a part of it, and named above.
             .Where(m => CanBeSimilar(m) && m.FilePath is not null && !isTest(m) && !mine.Contains(m.Id) && !theirs[m.Id].Contains(member.Id))
             .Select(m => (Method: m, found[m.Id].Shared, All: theirs[m.Id].Count, Score: Math.Sqrt(found[m.Id].Weight / total * found[m.Id].Shared / theirs[m.Id].Count)))
             .Where(static m => m.Score >= SimilarScoreMin)
-            .OrderByDescending(static m => m.Score).ThenBy(static m => m.Method.Fqn, StringComparer.Ordinal).Take(SimilarRows)
-            .Select(static m => (m.Method, m.Shared, m.All))];
+            .OrderByDescending(static m => m.Score).ThenBy(static m => m.Method.Fqn, StringComparer.Ordinal);
+
+        // Who sends a request fills in what its handler reads: two ends of one thing.
+        string? handled = (await RequestOfAsync(member, cancellationToken).ConfigureAwait(false))?.Id;
+        var rows = new List<(SymbolNode Method, int Shared, int All)>();
+        foreach (var other in alike)
+        {
+            if (rows.Count == SimilarRows)
+            {
+                break;
+            }
+
+            bool sendsToThis = handled is not null && theirs[other.Method.Id].Contains(handled);
+            if (!sendsToThis && !(await RequestOfAsync(other.Method, cancellationToken).ConfigureAwait(false) is { } request && mine.Contains(request.Id)))
+            {
+                rows.Add((other.Method, other.Shared, other.All));
+            }
+        }
+
+        return rows;
     }
 
     private async Task<Dictionary<string, HashSet<string>>> UsedByAsync(IReadOnlyCollection<string> ids, RelationshipKind[] kinds, CancellationToken cancellationToken)

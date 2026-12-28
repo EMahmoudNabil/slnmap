@@ -59,14 +59,16 @@ public sealed partial class SlnmapQueries
         int offset,
         int pageSize,
         string noun,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<SymbolNode, bool>? first = null)
     {
         var attributor = ProjectAttributor.From(
             await _store.GetNodesByKindAsync(NodeKind.Project, cancellationToken).ConfigureAwait(false));
         var resolver = new LineResolver();
 
         var page = nodes
-            .OrderBy(n => attributor.ProjectOf(n.FilePath) ?? "~unknown", StringComparer.Ordinal)
+            .OrderByDescending(n => first?.Invoke(n) ?? true)
+            .ThenBy(n => attributor.ProjectOf(n.FilePath) ?? "~unknown", StringComparer.Ordinal)
             .ThenBy(n => n.Fqn, StringComparer.Ordinal)
             .ThenBy(n => n.Id, StringComparer.Ordinal)
             .Skip(offset)

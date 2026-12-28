@@ -13,6 +13,12 @@ namespace Slnmap.Mcp;
 public static class SlnmapTools
 {
     /// <summary>
+    /// Claude Code keeps the tools of a server behind a search until they are asked for. The three that answer most
+    /// questions are few enough to be there from the start; without this an agent searches the text instead.
+    /// </summary>
+    private const string AlwaysLoad = "anthropic/alwaysLoad";
+
+    /// <summary>
     /// Liveness check kept callable in-process (e.g. from tests), but intentionally NOT decorated as an
     /// MCP tool — the advertised surface is exactly the documented, read-only tools.
     /// </summary>
@@ -20,13 +26,13 @@ public static class SlnmapTools
 
     [McpServerTool(Name = "find_symbol")]
     [Description(
-        "Search symbols by part of a name (case-insensitive), 20 per call, 50 with a kind filter. Finds C# " +
+        "Search symbols by part of a name, by several words of it (`cancel order`) or by a file's path, 20 per call, 50 with a kind filter. Finds C# " +
         "symbols, endpoints, and what the frontend declares (kinds FrontendComponent, FrontendHook, " +
         "FrontendFunction, FrontendType, FrontendValue, FrontendModule). Only needed when the name is unknown: the other tools take a unique short name. " +
         "Example: {\"query\": \"IShape\", \"kind\": \"Interface\"}")]
     public static Task<string> FindSymbol(
         IGraphStore store,
-        [Description("Text matched against symbol name and FQN (case-insensitive substring).")] string query,
+        [Description("Part of the name or FQN, in any case; or words, all of which it has.")] string query,
         [Description("Optional kind filter: Namespace, Class, Interface, Struct, Record, Enum, EnumMember, Delegate, Method, Constructor, Property, Field, Event, Endpoint, FrontendModule, FrontendComponent, FrontendHook, FrontendFunction, FrontendType, FrontendValue, UnresolvedReference.")] string? kind = null,
         [Description("Zero-based position to start listing from; the previous page's output names it. Default 0.")] int offset = 0,
         CancellationToken cancellationToken = default)
@@ -51,6 +57,7 @@ public static class SlnmapTools
         => new SlnmapQueries(store).GetDependenciesAsync(fqn, direction, depth, offset, cancellationToken);
 
     [McpServerTool(Name = "impact_analysis")]
+    [McpMeta(AlwaysLoad, true)]
     [Description(
         "\"What breaks if I change this symbol?\" Everything that depends on it, directly or not: the " +
         "endpoints, frontend calls and Next.js pages it reaches, then the code, nearest first. Goes through " +
@@ -68,6 +75,7 @@ public static class SlnmapTools
         => new SlnmapQueries(store, style).ImpactAnalysisAsync(fqn, offset, cancellationToken);
 
     [McpServerTool(Name = "explain")]
+    [McpMeta(AlwaysLoad, true)]
     [Description(
         "Read code by what it does instead of by file. One endpoint (\"PUT /api/sellers/{id}\", or its " +
         "command, query, handler or action): the registration, the frontend calls with the hooks, components and " +
@@ -83,7 +91,7 @@ public static class SlnmapTools
     public static Task<string> Explain(
         IGraphStore store,
         [Description("A route, with its verb when several share it; the start of a route with /*; or the name of a symbol.")] string target,
-        [Description("false: the outline without the code (attributes stay), about half the length or less. Enough to find what a change touches; get_symbol_source then shows the one piece to read.")] bool code = true,
+        [Description("false: the outline without the code (attributes stay), about half the length or less. Enough to find what a change touches; every piece has its file and line, to read the one that matters.")] bool code = true,
         CancellationToken cancellationToken = default,
         AnswerStyle? style = null)
         => new SlnmapQueries(store, style).ExplainAsync(target, code, cancellationToken);
@@ -99,11 +107,12 @@ public static class SlnmapTools
         => new SlnmapQueries(store).GetArchitectureOverviewAsync(cancellationToken);
 
     [McpServerTool(Name = "find_usages")]
+    [McpMeta(AlwaysLoad, true)]
     [Description(
         "Where a symbol is used, in C# and in the frontend (components, hooks, functions, types, constants): " +
         "every member that uses it, with file and line, 50 per call, with the exact total. Members that " +
         "change a property, field or DbSet come first, tagged [writes]. Callers that hold the interface or base member count too, tagged [via interface] or [via " +
-        "base]. Other tags: [inherits], [implements], [implicit] (var or new(), the name is not written); " +
+        "base]. Other tags: [inherits], [implements], [implicit] (var, new() or an argument, the name is not written); " +
         "in React [renders], [uses-hook], [imports], [re-exports]. For a property, mapping sites that may " +
         "read it by name are listed apart. Name: a unique short name (`Repo.Get`, `Order`) or the full one; " +
         "otherwise the candidates are listed. Example: {\"fqn\": \"Fixture.Lib.IShape.Area()\"}")]
@@ -178,7 +187,7 @@ public static class SlnmapTools
         "Public/internal types and members nothing in the solution references, 50 per call, with the " +
         "exact total. Zero static references is not dead code (reflection, serialization, DI-only, " +
         "framework-invoked, external consumers), and the answer leads with that. Overrides, interface " +
-        "implementations, entry points, test projects and generated files are excluded and counted. " +
+        "implementations, entry points, test projects and generated files are excluded and counted; properties are a number without kind Property. " +
         "Example: {\"scope\": \"all\", \"kind\": \"Method\"}")]
     public static Task<string> FindUnusedSymbols(
         IGraphStore store,
@@ -276,9 +285,10 @@ public static class SlnmapTools
     [McpServerTool(Name = "find_orphan_calls")]
     [Description(
         "Frontend HTTP call sites (from `slnmap analyze-ts`) with no matching C# endpoint, computed " +
-        "live and grouped by reason: 'no-match' (no such path at any verb), 'verb-mismatch' (the route " +
+        "live: first those a page gets to, with the way there, then those nothing uses. " +
+        "Categories: 'no-match' (no such path at any verb), 'verb-mismatch' (the route " +
         "exists under another verb, which is named), 'verb-unknown' (the verb could not be read). " +
-        "Optionally one category. Example: {\"category\": \"verb-mismatch\"}")]
+        "Example: {\"category\": \"verb-mismatch\"}")]
     public static Task<string> FindOrphanCalls(
         IGraphStore store,
         [Description("Optional category filter: 'no-match', 'verb-mismatch', or 'verb-unknown'.")] string? category = null,

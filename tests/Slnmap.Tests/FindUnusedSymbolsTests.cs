@@ -143,6 +143,37 @@ public sealed class FindUnusedSymbolsTests : IDisposable
         Assert.True(output.Length <= 12_000, $"output exceeded budget: {output.Length} chars");
     }
 
+    /// <summary>
+    /// A property is mostly read by name (a response object, a bound option), so hundreds of them stood before the first
+    /// method. They are a number, unless they are asked for.
+    /// </summary>
+    [Fact]
+    public async Task TypesAndMethods_ComeFirst_AndPropertiesAreACount()
+    {
+        var graph = new CodeGraph();
+        string file = Path.Combine(_root, "Shop", "Order.cs");
+        graph.AddNode(SymbolNode.Create(NodeKind.Project, "Shop", "Shop", Path.Combine(_root, "Shop", "Shop.csproj")));
+        void Add(NodeKind kind, string name, string suffix = "") =>
+            graph.AddNode(SymbolNode.Create(kind, name, $"Shop.A.{name}{suffix}", file, new SourceSpan(0, 1), "Public"));
+        Add(NodeKind.Field, "Aardvark");
+        Add(NodeKind.Property, "Total");
+        Add(NodeKind.Property, "Tax");
+        Add(NodeKind.Method, "Recount", "()");
+        Add(NodeKind.Class, "Zebra");
+        await using var store = await SeedAsync(graph);
+        var queries = new SlnmapQueries(store);
+
+        string all = await queries.FindUnusedSymbolsAsync("all", null);
+
+        int[] places = [.. new[] { "[Method] Shop.A.Recount", "[Class] Shop.A.Zebra", "[Field] Shop.A.Aardvark" }.Select(r => all.IndexOf(r, StringComparison.Ordinal))];
+        Assert.All(places, static p => Assert.True(p > 0));
+        Assert.Equal(places.Order(), places);
+        Assert.Contains("3 public/internal types and members", all, StringComparison.Ordinal);
+        Assert.DoesNotContain("[Property]", all, StringComparison.Ordinal);
+        Assert.Contains("2 properties are not listed: most are read by name (serialization, binding, mapping). kind Property lists them.", all, StringComparison.Ordinal);
+        Assert.Contains("[Property] Shop.A.Total", await queries.FindUnusedSymbolsAsync("all", "Property"), StringComparison.Ordinal);
+    }
+
     private async Task<string> RunOnFixtureAsync(string scope, string? kind)
     {
         DotNet.Run($"restore \"{TestPaths.FixtureSolution}\"", TestPaths.RepoRoot);

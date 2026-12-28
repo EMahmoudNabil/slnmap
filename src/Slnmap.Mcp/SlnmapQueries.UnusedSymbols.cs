@@ -17,6 +17,9 @@ public sealed partial class SlnmapQueries
         NodeKind.Method, NodeKind.Property, NodeKind.Field, NodeKind.Event,
     ];
 
+    /// <summary>What the list starts with: who deletes code looks for a class or a method, not for a constant.</summary>
+    private static bool ComesFirst(SymbolNode node) => IsTypeKind(node.Kind) || node.Kind is NodeKind.Method or NodeKind.Delegate;
+
     /// <summary>
     /// Kinds a kind filter may name. Not Constructor: <c>new T()</c> is recorded as a reference to
     /// the type and constructor chaining is not an edge, so no constructor ever has an incoming
@@ -91,6 +94,7 @@ public sealed partial class SlnmapQueries
         var generatedFiles = new GeneratedFileClassifier();
         var excluded = new Dictionary<string, int>(StringComparer.Ordinal);
         int unattributed = 0;
+        int properties = 0;
         var unused = new List<SymbolNode>();
         var frameworkDerived = new List<SymbolNode>();
         foreach (var node in candidates)
@@ -123,6 +127,13 @@ public sealed partial class SlnmapQueries
                 continue;
             }
 
+            // Most properties are read by name, so without a kind they are a number: three of four rows were theirs.
+            if (node.Kind == NodeKind.Property && kinds.Length > 1)
+            {
+                properties++;
+                continue;
+            }
+
             unused.Add(node);
         }
 
@@ -141,12 +152,17 @@ public sealed partial class SlnmapQueries
         else
         {
             builder.AppendLine($"{unused.Count} public/internal {kindLabel} with no incoming references (scope={scopeLabel}){PageNote(offset, unused.Count, UnusedSymbolsCap)}:");
-            await AppendProjectGroupedPageAsync(builder, unused, offset, UnusedSymbolsCap, "symbol(s)", cancellationToken).ConfigureAwait(false);
+            await AppendProjectGroupedPageAsync(builder, unused, offset, UnusedSymbolsCap, "symbol(s)", cancellationToken, ComesFirst).ConfigureAwait(false);
         }
 
         if (offset > 0)
         {
             return builder.ToString().TrimEnd(); // the sections below came with the first page
+        }
+
+        if (properties > 0)
+        {
+            builder.AppendLine($"{properties} properties are not listed: most are read by name (serialization, binding, mapping). kind Property lists them.");
         }
 
         if (frameworkDerived.Count > 0)

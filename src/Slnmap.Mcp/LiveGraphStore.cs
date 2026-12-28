@@ -67,6 +67,9 @@ public sealed class LiveGraphStore : IGraphStore
     public async Task<IReadOnlyList<SymbolNode>> GetNodesByNameAsync(string name, CancellationToken cancellationToken = default) =>
         Nodes(await _graph.GetNodesByNameAsync(name, cancellationToken).ConfigureAwait(false));
 
+    public async Task<IReadOnlyList<SymbolNode>> GetNodesByNameInAnyCaseAsync(string name, CancellationToken cancellationToken = default) =>
+        Nodes(await _graph.GetNodesByNameInAnyCaseAsync(name, cancellationToken).ConfigureAwait(false));
+
     public async Task<IReadOnlyList<SymbolNode>> GetNodesByIdsAsync(IEnumerable<string> ids, CancellationToken cancellationToken = default) =>
         Nodes(await _graph.GetNodesByIdsAsync(ids, cancellationToken).ConfigureAwait(false));
 
@@ -126,6 +129,8 @@ public sealed class LiveGraphStore : IGraphStore
         Facts(await _graph.GetMappingPairsFromTypeAsync(sourceTypeId, cancellationToken).ConfigureAwait(false), static f => (f.FilePath, f.SpanStart), static (f, at) => f with { SpanStart = at });
 
     // What follows names no place in a file, or belongs to a writer.
+    public IDisposable KeepOpen() => _graph.KeepOpen();
+
     public Task InitializeAsync(CancellationToken cancellationToken = default) => _graph.InitializeAsync(cancellationToken);
 
     public Task SaveAsync(CodeGraph graph, IEnumerable<FileRecord> files, IReadOnlyDictionary<string, string> meta, CancellationToken cancellationToken = default) =>

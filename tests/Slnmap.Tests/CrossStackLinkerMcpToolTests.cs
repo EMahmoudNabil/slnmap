@@ -97,8 +97,7 @@ public sealed class CrossStackLinkerMcpToolTests : IClassFixture<LinkedCrossStac
     {
         string result = await _queries.FindOrphanCallsAsync(null);
 
-        Assert.Contains("no-match (1):", result, StringComparison.Ordinal);
-        Assert.Contains("verb-mismatch (1):", result, StringComparison.Ordinal);
+        Assert.Contains("(no-match 1, verb-mismatch 1):", result, StringComparison.Ordinal);
         Assert.Contains("/sellers/reports/export/csv", result, StringComparison.Ordinal);
     }
 

@@ -204,6 +204,24 @@ public sealed class GraphUpdaterTests(GraphUpdaterTests.Solution fixture) : ICla
     }
 
     [Fact]
+    public async Task ParametersOfARecord_InAnotherOrder_ReachTheArgumentsOfItsCallers()
+    {
+        fixture.Edit("FixtureLib/Parcel.cs", static _ => "namespace Fixture.Lib;\npublic record Parcel(int Weight, int Height)\n{\n    public const int Max = 9;\n}\n");
+        fixture.Edit("FixtureLib/ParcelUser.cs", static _ => "namespace Fixture.Lib;\npublic class ParcelUser\n{\n    public Parcel Make() => new(1, Height: 2);\n    public Parcel First() => new Parcel(1, 2);\n    public int Limit() => Parcel.Max;\n}\n");
+        fixture.Edit("FixtureLib/HeavyParcel.cs", static _ => "namespace Fixture.Lib;\npublic record HeavyParcel(int Kilos) : Parcel(Kilos, 1);\n");
+        await fixture.UpdateAndCompareAsync();
+
+        fixture.Edit("FixtureLib/Parcel.cs", static t => t.Replace("int Weight, int Height", "int Height, int Weight", StringComparison.Ordinal));
+        await fixture.UpdateAndCompareAsync();
+
+        fixture.Edit("FixtureLib/Parcel.cs", static t => t.Replace("const int Max = 9", "static readonly Parcel Max = new(9, 9)", StringComparison.Ordinal));
+        await fixture.UpdateAndCompareAsync();
+
+        fixture.Edit("FixtureLib/Parcel.cs", static t => t.Replace("(int Height, int Weight)\n{", "\n{\n    public int Height { get; init; }", StringComparison.Ordinal));
+        await fixture.UpdateAndCompareAsync();
+    }
+
+    [Fact]
     public async Task BaseListEdit_ReachesTheUsersOfDerivedTypes()
     {
         fixture.Edit("FixtureLib/Tree.cs", static _ => "namespace Fixture.Lib;\npublic class Root { public virtual void Run() { } }\npublic class Middle : Root { }\npublic class Leaf : Middle { public override void Run() { } }\n");
@@ -257,6 +275,63 @@ public sealed class GraphUpdaterTests(GraphUpdaterTests.Solution fixture) : ICla
 
         Assert.Contains(reason, update.NeedsAnalysis, StringComparison.Ordinal);
         Assert.Null(update.Patch);
+    }
+
+    private const string Patterns = "FixtureLib/Patterns.cs";
+    private const string PatternsCode =
+        "namespace Fixture.Lib;\npublic static partial class Patterns\n{\n    [System.Text.RegularExpressions.GeneratedRegex(\"a+\")]\n    private static partial System.Text.RegularExpressions.Regex A();\n}\n";
+
+    /// <summary>After a merge of hundreds of files the answer is mostly no, and it was said only when all of them had been read.</summary>
+    [Fact]
+    public async Task WhatAGeneratorReads_IsSaidBeforeAnyFileIsRead()
+    {
+        fixture.Edit(Shapes, static t => t + "\npublic class OneMore\n{\n}\n");
+        fixture.Edit(Patterns, static _ => PatternsCode);
+        var calls = new List<string>();
+
+        var update = await GraphUpdater.ComputeAsync(CallsOf.Record(fixture.Store, calls), AnalysisOptions.Default);
+
+        Assert.Contains("a source generator may write something else", update.NeedsAnalysis, StringComparison.Ordinal);
+        Assert.DoesNotContain(nameof(IGraphStore.GetNodesInFilesAsync), calls);
+    }
+
+    [Fact]
+    public async Task AFileWhoseOtherPartIsGenerated_NeedsAnAnalysis_UnlessOnlyABodyChanged()
+    {
+        fixture.Edit(Patterns, static _ => PatternsCode.Replace("}\n", "    public static int Count()\n    {\n        return 1;\n    }\n}\n", StringComparison.Ordinal));
+        await fixture.AnalyzeAgainAsync();
+        Assert.Single(await fixture.Store.GetDisclosuresAsync(DisclosureKinds.PartialType), static p => Path.GetFileName(p.FilePath) == "Patterns.cs");
+
+        fixture.Edit(Patterns, static t => t.Replace("return 1;", "return 2;", StringComparison.Ordinal));
+        Assert.Null((await GraphUpdater.ComputeAsync(fixture.Store, AnalysisOptions.Default)).NeedsAnalysis);
+
+        fixture.Edit(Patterns, static t => t.Replace("int Count()", "long Count()", StringComparison.Ordinal));
+        Assert.Contains("a source generator may write something else", (await fixture.UpdateAsync()).NeedsAnalysis, StringComparison.Ordinal);
+    }
+
+    /// <summary>A store that writes down what it is asked.</summary>
+    public class CallsOf : System.Reflection.DispatchProxy
+    {
+        private IUpdatableGraphStore _store = null!;
+        private List<string> _calls = null!;
+
+        public static IUpdatableGraphStore Record(IUpdatableGraphStore store, List<string> calls)
+        {
+            var proxy = Create<IUpdatableGraphStore, CallsOf>();
+            ((CallsOf)(object)proxy)._store = store;
+            ((CallsOf)(object)proxy)._calls = calls;
+            return proxy;
+        }
+
+        protected override object? Invoke(System.Reflection.MethodInfo? targetMethod, object?[]? args)
+        {
+            lock (_calls)
+            {
+                _calls.Add(targetMethod!.Name);
+            }
+
+            return targetMethod.Invoke(_store, args);
+        }
     }
 
     [Fact]
@@ -318,6 +393,14 @@ public sealed class GraphUpdaterTests(GraphUpdaterTests.Solution fixture) : ICla
 
             Store = new SqliteGraphStore(Path.Combine(_root, "graph.db"));
             await Store.SaveAsync(_cleanSnapshot.Graph, _cleanSnapshot.Files, new Dictionary<string, string> { [MetaKeys.LastAnalyzed] = "first" });
+            await Store.SaveProjectsAsync(_cleanSnapshot.Projects!);
+        }
+
+        /// <summary>Stores a new analysis of the files as they are now, with what the source generators write for them.</summary>
+        public async Task AnalyzeAgainAsync()
+        {
+            var now = await SolutionAnalysisEngine.AnalyzeAsync(SolutionNow(), previous: null, warningSink: null, progress: null, CancellationToken.None);
+            await Store.SaveAsync(now.Graph, now.Files, new Dictionary<string, string> { [MetaKeys.LastAnalyzed] = "again" });
             await Store.SaveProjectsAsync(_cleanSnapshot.Projects!);
         }
 

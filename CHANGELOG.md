@@ -2,6 +2,70 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
+## 0.26.0
+
+Right answers at the first call, in half the time and with less text. Ships with slnmap-ts 0.9.0. No graph schema change, but two of the
+fixes are in how the graph is built: run `slnmap analyze`, `analyze-ts` and `link` once. A script that calls a tool other than the six
+for daily work starts the server with `--full` or `--tools all`.
+
+### Added
+
+- **A name is found the way it is at hand.** Every tool that takes a symbol now also takes it in another case (`iorder.total`), as a
+  signature copied from the code (`Repo.Get(int id, string? name = null)`), with `::`, and as a place: `src/Repo.cs:42`,
+  `Repo.cs:42`, `Repo.cs#L42`, `Repo.cs(42)` or the path alone. The case that is written still counts first, and when several symbols
+  fit they are listed, as before.
+- **`find_symbol` takes several words**, in any order: `cancel order` finds `OrderStore.CancelAsync`. It takes a path too, and lists
+  what the file declares.
+
+### Changed
+
+- **`slnmap serve` offers the six tools for daily work by default** (`find_symbol`, `find_usages`, `impact_analysis`,
+  `find_implementations`, `find_endpoint`, `explain`), what `--tools core` did before. An agent pays for every tool definition
+  on every request, and the measurements of 0.21.0 and 0.22.0 were made with these six. **If you use one of the other fourteen,
+  register the server with `slnmap serve --tools all`.** The server's instructions say what they answer and how to get them.
+  `slnmap serve --full`, for scripts, still offers every tool.
+- **A long `explain` is shorter.** Over 15,000 characters the methods a handler calls are shown by what they refuse, check and
+  filter instead of their code, the longest first and no more of them than it takes; `explain` with the name of one shows its code.
+  The code of the endpoint itself stays whole, so an answer can still be longer than that. On 120 endpoints of a large private
+  solution, 41 of them that long: every `throw` and every tenant condition of those 41 answers is still there, and all answers
+  together are 11% shorter. The answer for a whole feature is not shortened, and neither is one of `serve --full`.
+- "Around every request" is in every `explain` of a request, so it is now the names of the steps, without their files: 1.4% of
+  the text instead of 5.3%.
+- **`explain`, `find_usages` and `impact_analysis` are there from the start in Claude Code** (2.1.285 or later). It keeps the tools of
+  a server behind a search until one is asked for; these three ask not to be (`anthropic/alwaysLoad`). About 1,400 tokens.
+- **`find_orphan_calls` starts with the calls a page gets to.** Then come those with a base address known only at run time and those
+  nothing uses; calls in tests are one line. The reason (`no-match`, `verb-mismatch`, ...) is counted in the first line and is still a filter.
+- **A call that the frontend answers itself is no orphan**: a route handler of a Next.js app (`app/api/session/route.ts` with a `GET`;
+  not a catch-all, which hands on what it gets) or a file in `public/`. `list_frontend_callsites` names what answers it, `slnmap link`
+  counts them, and `slnmap check` does not report them, so such an entry in a baseline or an ignore list can go.
+- **`find_unused_symbols` starts with types and methods**, and gives the properties as a number unless `kind` asks for them: most are
+  read by name.
+- `find_symbol` lists a symbol whose own name matches before one that has the text only in its namespace.
+- **Answers that need many small reads come up to twelve times faster.** Each read opened the database again, with an empty
+  cache, up to hundreds of times for one answer. An answer now keeps one connection until it is given. On a large private solution
+  (131,000 nodes, 713,000 edges): `explain` of an endpoint 1.2 s to 0.3 s, `get_type_hierarchy` of a base class 2.6 s to 0.2 s,
+  `find_orphan_calls` 1.6 s to 0.5 s. The answers are the same, character for character.
+- `find_unused_symbols`, `get_architecture_overview`, `find_circular_dependencies` and `get_project_dependencies` read less and, where
+  they can, at the same time.
+- **`slnmap update` says within seconds that only `analyze` can do it.** After a merge of 692 files it read all of them first and
+  refused after 41 seconds, because a source generator reads one of them. It looks at those files first: 2.5 seconds.
+
+### Fixed
+
+- **`find_usages` of a record's property names the calls that pass it to the constructor.** For `record CloseOrder(int Id, bool Urgent)`,
+  `new CloseOrder(id, true)` sets `Urgent` without writing its name, so only the code that reads it was listed. Every argument is now
+  a use of its property, tagged `[writes]`, at the line of the argument; `explain` and `impact_analysis` have it too. A parameter
+  that a call leaves out is not a use. Needs the graph to be built again.
+- **`impact_analysis` no longer takes a member that only names a request for one that sends it.** `ImportOrders.MaxRows` or
+  `ImportOrders.ParseNumber(text)` in another handler led to that handler's endpoints. The analyzer now tells such a mention apart from
+  creating the request, taking it or passing it on (needs the graph to be built again). Nor does it go on from a request to who uses
+  its handler or its validator class: both name the request in their base list, and neither sends it.
+- **slnmap-ts follows a module that is loaded through a helper.** `const load = () => import('../route')` and then
+  `const { GET } = await load()`, several modules in one `Promise.all`, and `const route = await import('../route')` with `route.GET()`
+  are uses of `GET` like any other, which matters most in tests.
+- **An analysis no longer fails because somebody reads the graph at the moment it ends.** Windows does not replace a file that is
+  open, so `analyze` threw its result away when a running server was answering just then. It waits for the answer now, up to 30 seconds.
+
 ## 0.25.1
 
 `analyze-ts` on a busy machine: it gets the time it needs, and a run that is stopped leaves nothing behind. Ships with the same

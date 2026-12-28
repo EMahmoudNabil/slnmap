@@ -772,3 +772,20 @@ export function foldUrlArgument(
   }
   return { ok: true, value: result.value, resolutionTier: ts.isStringLiteralLike(e) ? 'literal' : 'const-resolved' };
 }
+
+/**
+ * What `{ save }` takes out of a module that is loaded on demand, however the module got here:
+ * `await import('./orders')`, a helper that returns it, one of several in `Promise.all`.
+ */
+export function exportTakenOut(checker: ts.TypeChecker, element: ts.BindingElement): ts.Symbol | undefined {
+  const name = element.propertyName ?? element.name;
+  if (!ts.isObjectBindingPattern(element.parent) || !ts.isIdentifier(name) || element.dotDotDotToken) {
+    return undefined;
+  }
+  return holdsModule(checker, element.parent) ? checker.getTypeAtLocation(element.parent).getProperty(name.text) : undefined;
+}
+
+/** `const orders = await import('./orders')`: what `node` holds is a module, not a value of one. */
+export function holdsModule(checker: ts.TypeChecker, node: ts.Node): boolean {
+  return ((checker.getTypeAtLocation(node).symbol?.flags ?? 0) & ts.SymbolFlags.ValueModule) !== 0;
+}

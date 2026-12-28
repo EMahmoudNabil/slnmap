@@ -76,13 +76,14 @@ public sealed class PropertyWriteTests : IClassFixture<AnalyzedFixtureSolution>
     }
 
     [Fact]
-    public async Task Explain_OfAPositionalRecordProperty_SaysThatTheConstructorSetsIt()
+    public async Task Explain_OfAPositionalRecordProperty_NamesWhoPassesTheArgument()
     {
         await using var test = await TestGraph.CreateAsync(_graph);
 
-        string answer = await test.Queries.ExplainAsync("TicketKey.Number");
+        Assert.Contains("PropertyWriters.Renumber", await test.Queries.ExplainAsync("TicketKey.Number"), StringComparison.Ordinal);
 
-        Assert.Contains("Set by every call of the constructor of TicketKey", answer, StringComparison.Ordinal);
-        Assert.Contains("PropertyWriters.Renumber", answer, StringComparison.Ordinal);
+        string urgent = await test.Queries.ExplainAsync("StockTransfer.Urgent");
+        Assert.Contains("Changed by (3), tests left out", urgent, StringComparison.Ordinal);
+        Assert.Contains("StockTransfers.ByPosition", urgent, StringComparison.Ordinal);
     }
 }

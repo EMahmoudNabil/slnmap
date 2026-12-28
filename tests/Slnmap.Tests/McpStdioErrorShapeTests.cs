@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Reflection;
 using System.Text.Json;
 using Slnmap.Mcp;
 using Xunit;
@@ -78,7 +79,7 @@ public sealed class McpStdioErrorShapeTests : IClassFixture<AnalyzedFixtureGraph
     [Fact]
     public async Task UnknownParameterOnOptionalOnlyTool_IsNoLongerSilentlyIgnored()
     {
-        using var server = StartServer(_fixture.Store.DatabasePath);
+        using var server = StartServer(_fixture.Store.DatabasePath, "--tools", "all");
         await server.InitializeAsync();
 
         // Used to return the FULL unfiltered map as if the filter had applied — the field story's
@@ -271,15 +272,66 @@ public sealed class McpStdioErrorShapeTests : IClassFixture<AnalyzedFixtureGraph
     [Fact]
     public async Task CoreTools_AreTheOnlyOnesOffered_AndTheServerSaysWhenToUseThem()
     {
-        using var core = StartServer(_fixture.Store.DatabasePath, "--tools", "core");
+        using var core = StartServer(_fixture.Store.DatabasePath);
         var initialized = await core.InitializeAsync();
-        Assert.Equal(McpServerHost.Instructions, initialized.GetProperty("result").GetProperty("instructions").GetString());
+        Assert.Equal(McpServerHost.Instructions + McpServerHost.MoreTools, initialized.GetProperty("result").GetProperty("instructions").GetString());
         Assert.Equal(McpServerHost.CoreTools.Order(StringComparer.Ordinal), (await core.ToolNamesAsync()).Order(StringComparer.Ordinal));
 
-        using var all = StartServer(_fixture.Store.DatabasePath);
-        await all.InitializeAsync();
-        Assert.True((await all.ToolNamesAsync()).Count > McpServerHost.CoreTools.Count);
+        using var all = StartServer(_fixture.Store.DatabasePath, "--tools", "all");
+        initialized = await all.InitializeAsync();
+        Assert.Equal(McpServerHost.Instructions, initialized.GetProperty("result").GetProperty("instructions").GetString());
+        Assert.Equal(AllTools, (await all.ToolNamesAsync()).Order(StringComparer.Ordinal));
     }
+
+    [Theory]
+    [InlineData(true, "--full")]
+    [InlineData(true, "--full", "--tools", "all")]
+    [InlineData(false, "--full", "--tools", "core")]
+    [InlineData(false, "--tools", "core")]
+    public async Task Scripts_ThatReadFullAnswers_KeepEveryTool_UnlessTheyAskForTheSix(bool every, params string[] options)
+    {
+        using var server = StartServer(_fixture.Store.DatabasePath, options);
+        await server.InitializeAsync();
+        Assert.Equal(every ? AllTools : McpServerHost.CoreTools.Order(StringComparer.Ordinal), (await server.ToolNamesAsync()).Order(StringComparer.Ordinal));
+    }
+
+    /// <summary>An agent that has only the six must not be sent to one of the others without being told where it is.</summary>
+    [Fact]
+    public void WhatTheSixSayAboutThemselves_NamesNoToolThatIsNotOffered()
+    {
+        var others = AllTools.Except(McpServerHost.CoreTools).ToList();
+        Assert.Equal(14, others.Count);
+        foreach (var tool in Tools().Where(static t => McpServerHost.CoreTools.Contains(t.Name)))
+        {
+            Assert.DoesNotContain(others, other => tool.Texts.Any(text => text.Contains(other, StringComparison.Ordinal)));
+        }
+
+        Assert.DoesNotContain(others, static other => (McpServerHost.Instructions + McpServerHost.MoreTools).Contains(other, StringComparison.Ordinal));
+    }
+
+    /// <summary>Claude Code keeps tools behind a search until one is asked for; the three that answer most questions say that they are not to be.</summary>
+    [Fact]
+    public async Task TheMainTools_AskToBeLoadedAtOnce_AndTheOthersDoNot()
+    {
+        using var server = StartServer(_fixture.Store.DatabasePath, "--tools", "all");
+        await server.InitializeAsync();
+
+        var loaded = (await server.ToolsAsync())
+            .Where(static t => t.TryGetProperty("_meta", out var meta) && meta.TryGetProperty("anthropic/alwaysLoad", out var always) && always.GetBoolean())
+            .Select(static t => t.GetProperty("name").GetString()!);
+
+        Assert.Equal(["explain", "find_usages", "impact_analysis"], loaded.Order(StringComparer.Ordinal));
+    }
+
+    private static IEnumerable<string> AllTools => Tools().Select(static t => t.Name).Order(StringComparer.Ordinal);
+
+    private static IEnumerable<(string Name, List<string> Texts)> Tools() =>
+        from method in typeof(McpServerHost).Assembly.GetTypes().SelectMany(static t => t.GetMethods())
+        let tool = method.GetCustomAttribute<ModelContextProtocol.Server.McpServerToolAttribute>()
+        where tool is not null
+        select (tool.Name!, method.GetParameters().Select(static p => p.GetCustomAttribute<System.ComponentModel.DescriptionAttribute>())
+            .Append(method.GetCustomAttribute<System.ComponentModel.DescriptionAttribute>())
+            .Select(static d => d?.Description ?? string.Empty).ToList());
 
     private static StdioServer StartServer(string databasePath, params string[] more)
     {
@@ -313,12 +365,15 @@ public sealed class McpStdioErrorShapeTests : IClassFixture<AnalyzedFixtureGraph
         private static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(120);
         private int _nextId;
 
-        public async Task<IReadOnlyList<string>> ToolNamesAsync()
+        public async Task<IReadOnlyList<string>> ToolNamesAsync() =>
+            [.. (await ToolsAsync()).Select(static t => t.GetProperty("name").GetString()!)];
+
+        public async Task<IReadOnlyList<JsonElement>> ToolsAsync()
         {
             int id = ++_nextId;
             await SendAsync($"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/list\",\"params\":{{}}}}");
             var response = await ReadResponseAsync(id);
-            return [.. response.GetProperty("result").GetProperty("tools").EnumerateArray().Select(static t => t.GetProperty("name").GetString()!)];
+            return [.. response.GetProperty("result").GetProperty("tools").EnumerateArray()];
         }
 
         public async Task<JsonElement> InitializeAsync()

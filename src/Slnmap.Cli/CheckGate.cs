@@ -120,7 +120,7 @@ internal static class CheckGate
                 ?? (meta.TryGetValue(MetaKeys.LinkerBasePathPrefix, out var stored) ? stored : CrossStackLinker.DefaultBasePathPrefix);
             var tolerance = CrossStackLinker.BuildTokenTolerance(graph.Disclosures, graph.Disclosures);
             var proxies = proxyOverride ?? ProxyRoute.FromStored(meta.GetValueOrDefault(MetaKeys.LinkerProxyRoutes));
-            orphans = CrossStackLinker.Link(linkable, basePath, tolerance, proxies)
+            orphans = CrossStackLinker.Link(linkable, basePath, tolerance, proxies, FrontendServed.Of(graph.Nodes))
                 .Where(static r => r.Outcome is CallSiteLinkOutcome.NoSkeletonMatch or CallSiteLinkOutcome.VerbMismatch
                     or CallSiteLinkOutcome.UnknownVerb or CallSiteLinkOutcome.AmbiguousHost)
                 // Made by a factory: there to be sent, and possibly a member that no page uses.

@@ -35,8 +35,13 @@ public static class McpServerHost
         "the code itself, whole, with line numbers: ask it first and do not open those files again. The lists are " +
         "complete and rows show the line of code, so do not search for the same thing again or open a file only to " +
         "see that line. Files you edit meanwhile are taken into account: line numbers are those of the files now, and " +
-        "a note lists the changed lines that name the symbol. A unique short name works (Repo.Get). The graph has no text: use text search for labels, " +
+        "a note lists the changed lines that name the symbol. A unique short name works (Repo.Get), and so does a place (src/Repo.cs:42). The graph has no text: use text search for labels, " +
         "messages and configuration.";
+
+    /// <summary>Added when only <see cref="CoreTools"/> are offered, so that a question they do not answer is not taken for one the graph cannot answer.</summary>
+    internal const string MoreTools =
+        " Tools for rarer questions (all endpoints, dependencies of a type or project, cycles, unused symbols, dependency injection, " +
+        "attributes, calls into libraries, frontend calls without an endpoint) are offered by 'slnmap serve --tools all'.";
 
     /// <param name="fullOutput">
     /// Keeps every path absolute and every parameter type fully qualified, for scripts that read the
@@ -45,7 +50,7 @@ public static class McpServerHost
     /// <param name="allTools">Offers every tool instead of <see cref="CoreTools"/>.</param>
     /// <param name="updatedDatabase">The database to keep up to date while C# files change (<c>slnmap update</c> in the background); null leaves that to the user.</param>
     public static async Task RunAsync(
-        IGraphStore store, bool fullOutput, bool allTools = true, string? updatedDatabase = null, CancellationToken cancellationToken = default)
+        IGraphStore store, bool fullOutput, bool allTools = false, string? updatedDatabase = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(store);
 
@@ -66,7 +71,7 @@ public static class McpServerHost
         builder.Services.AddSingleton(store);
         builder.Services.AddSingleton(fullOutput ? AnswerStyle.Full : AnswerStyle.WithCode);
         builder.Services
-            .AddMcpServer(options => options.ServerInstructions = Instructions)
+            .AddMcpServer(options => options.ServerInstructions = allTools ? Instructions : Instructions + MoreTools)
             .WithStdioServerTransport()
             .WithToolsFromAssembly();
 
@@ -99,7 +104,8 @@ public static class McpServerHost
 
         // stdout is reserved for the JSON-RPC protocol; this readiness note goes to stderr so a human
         // who runs `slnmap serve` by hand sees the process is listening rather than a silent hang.
-        Console.Error.WriteLine("Slnmap MCP server ready on stdio; waiting for a client...");
+        Console.Error.WriteLine("Slnmap MCP server ready on stdio; waiting for a client..." +
+            (allTools ? string.Empty : $" ({CoreTools.Count} tools for daily work; --tools all offers every one)"));
 
         await builder.Build().RunAsync(cancellationToken).ConfigureAwait(false);
         if (updates is not null)

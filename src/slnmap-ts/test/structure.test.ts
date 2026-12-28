@@ -188,6 +188,27 @@ test('lazy() / dynamic() wrappers render the component they load, default or pic
   assert.equal(s.unresolved.length, 0);
 });
 
+test('a hook or component loaded through a helper is followed to the export it loads', () => {
+  const root = createTempProject({
+    'src/useThing.ts': `export function useThing() { return 1; }`,
+    'src/Card.tsx': `export function Card() { return <div />; }`,
+    'src/check.tsx': [
+      `const load = () => import('./useThing');`,
+      `export async function check() {`,
+      `  const { useThing } = await load();`,
+      `  const [{ Card: Renamed }] = await Promise.all([import('./Card')]);`,
+      `  useThing();`,
+      `  return <Renamed />;`,
+      `}`,
+    ].join('\n'),
+  }, { jsx: 'react-jsx' });
+  cleanups.push(root);
+  const s = extract({ projectRoot: root }).structure!;
+  assert.deepEqual(edgeSet(s, 'usesHook'), ['src/check.tsx -> src/useThing.ts#useThing']);
+  assert.deepEqual(edgeSet(s, 'renders'), ['src/check.tsx -> src/Card.tsx#Card']);
+  assert.equal(s.unresolved.length, 0);
+});
+
 test('a name destructured from await import() is followed to the export it loads', () => {
   const root = createTempProject({
     'src/useThing.ts': `export function useThing() { return 1; }`,

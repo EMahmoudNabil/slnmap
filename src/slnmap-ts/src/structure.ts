@@ -2,6 +2,7 @@ import path from 'node:path';
 import ts from 'typescript';
 import { extractDeclarations } from './declarations.js';
 import type { LoadedProgram } from './program.js';
+import { exportTakenOut } from './resolve.js';
 import { calleeName, isFunctionLike, unwrapInitializer } from './syntax.js';
 import type {
   StructureEdge,
@@ -457,7 +458,8 @@ export function extractStructure(loaded: LoadedProgram): StructureSection {
   function importBindingTarget(element: ts.BindingElement): ts.Declaration | undefined {
     const literal = awaitedImportLiteral(element);
     if (!literal) {
-      return undefined;
+      const taken = exportTakenOut(checker, element);
+      return taken && resolveAlias(taken).declarations?.[0];
     }
     const exportName = element.propertyName && ts.isIdentifier(element.propertyName) ? element.propertyName.text : ts.isIdentifier(element.name) ? element.name.text : undefined;
     return exportName ? exportedDeclaration(literal.text, element.getSourceFile(), exportName) : undefined;

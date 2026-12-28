@@ -219,7 +219,7 @@ public sealed class AgentAnswerTests : IDisposable
                 "... goes on to line 90.",
                 "Constants it uses (2):",
                 "Tests that use it directly (1): SaveOrderTests.Saves",
-                "An outline: 5 lines of code are left out. get_symbol_source shows one of these, explain without \"code\": false all of them."),
+                "An outline: 5 lines of code are left out. The place of each one is given, and explain without \"code\": false shows them."),
             SlnmapQueries.Outline(answer));
     }
 

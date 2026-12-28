@@ -1,6 +1,6 @@
 import ts from 'typescript';
 import type { LoadedProgram } from './program.js';
-import { constInitializer, returnedExpressions, unwrap, type FunctionWithBody } from './resolve.js';
+import { constInitializer, exportTakenOut, holdsModule, returnedExpressions, unwrap, type FunctionWithBody } from './resolve.js';
 import { calleeName, isFunctionLike, unwrapInitializer } from './syntax.js';
 import type { StructureDeclaration, StructureDeclarationKind, StructureUse } from './types.js';
 
@@ -243,7 +243,7 @@ export function extractDeclarations(
 
   // ---- Pass B: who uses them. ----------------------------------------------------------------
   /** The declaration a symbol stands for, through `{ save }` and `save: saveOrder` of an object literal
-   * and `const { save } = await import('./orders')`. */
+   * and of a module loaded on demand. */
   function declaredOf(written: ts.Symbol | undefined, depth = 0): Declared | undefined {
     if (!written || depth > 4) {
       return undefined;
@@ -262,22 +262,11 @@ export function extractDeclarations(
           return declaredOf(checker.getSymbolAtLocation(init), depth + 1);
         }
       }
-      if (ts.isBindingElement(decl) && isLoadedOnDemand(decl)) {
-        const exportName = decl.propertyName ?? decl.name;
-        return ts.isIdentifier(exportName) ? declaredOf(checker.getTypeAtLocation(decl.parent).getProperty(exportName.text), depth + 1) : undefined;
+      if (ts.isBindingElement(decl)) {
+        return declaredOf(exportTakenOut(checker, decl), depth + 1);
       }
     }
     return undefined;
-  }
-
-  /** `const { save } = await import('./orders')`. */
-  function isLoadedOnDemand(element: ts.BindingElement): boolean {
-    const variable = element.parent.parent;
-    if (!ts.isObjectBindingPattern(element.parent) || !ts.isVariableDeclaration(variable) || !variable.initializer || !ts.isAwaitExpression(variable.initializer)) {
-      return false;
-    }
-    const call = variable.initializer.expression;
-    return ts.isCallExpression(call) && call.expression.kind === ts.SyntaxKind.ImportKeyword;
   }
 
   function addUse(from: string, to: string, node: ts.Node, sf: ts.SourceFile, memberOnly = false): void {
@@ -380,6 +369,26 @@ export function extractDeclarations(
     return ts.isVariableDeclaration(parent) && ts.isCallExpression(e) ? [] : all(); // `const files = useFiles()`: see its mentions
   }
 
+  /** The names a variable declares that stand for a module or for something a module exports. */
+  function addLoadedNames(name: ts.BindingName, names: Set<string>): void {
+    if (ts.isIdentifier(name)) {
+      if (holdsModule(checker, name)) {
+        names.add(name.text);
+      }
+      return;
+    }
+    for (const element of name.elements) {
+      if (!ts.isBindingElement(element)) {
+        continue;
+      }
+      if (ts.isIdentifier(element.name) && exportTakenOut(checker, element)) {
+        names.add(element.name.text);
+      } else {
+        addLoadedNames(element.name, names);
+      }
+    }
+  }
+
   function walk(sf: ts.SourceFile): void {
     const names = moduleNames(sf);
     namesInHooks.get(sf)?.forEach((name) => names.add(name));
@@ -394,8 +403,13 @@ export function extractDeclarations(
         return; // `export default orderService` hands it on, like `export { orderService }`
       }
       const inside = declared.get(node)?.fqn ?? owner;
-      if (ts.isBindingElement(node) && ts.isIdentifier(node.name) && isLoadedOnDemand(node)) {
-        names.add(node.name.text); // imported here, so it can be mentioned from here on
+      if (ts.isVariableDeclaration(node) && node.initializer) {
+        // Loaded here, so it can be mentioned from here on. Only what is awaited or named already is
+        // looked at: the type of every variable would take long to work out.
+        const init = unwrapInitializer(node.initializer);
+        if (init && (ts.isAwaitExpression(init) || (ts.isIdentifier(init) && names.has(init.text)))) {
+          addLoadedNames(node.name, names);
+        }
       }
       if (ts.isPropertyAccessExpression(node) || ts.isQualifiedName(node)) {
         const [left, right] = ts.isQualifiedName(node) ? [node.left, node.right] : [node.expression, node.name];

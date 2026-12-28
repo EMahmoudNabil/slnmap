@@ -75,4 +75,11 @@ public enum RelationshipKind
     /// everything that uses any function of a service object would seem to reach every other one.
     /// </summary>
     UsesMember = 14,
+
+    /// <summary>
+    /// Source C# member names target, a type that can be created, for nothing but a static member or a
+    /// constant of it, or in <c>nameof</c>: it neither creates one nor takes or passes one on. In
+    /// addition to the <see cref="References"/> edge every mention has, and without a place of its own.
+    /// </summary>
+    NamesOnly = 15,
 }

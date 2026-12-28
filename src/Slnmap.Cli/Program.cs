@@ -719,6 +719,14 @@ linkCommand.SetAction(async (parseResult, cancellationToken) =>
         + pal.Number(noMatch.ToString(CultureInfo.InvariantCulture)) + pal.Label(" no match, ")
         + pal.Number(verbMismatch.ToString(CultureInfo.InvariantCulture)) + pal.Label(" verb mismatch")
         + unknownVerbSuffix + ambiguousHostSuffix + pal.Label(")"));
+    int served = byOutcome[CallSiteLinkOutcome.ServedByFrontend].Count();
+    if (served > 0)
+    {
+        Console.WriteLine(
+            pal.Label("Frontend:  ") + pal.Number(served.ToString(CultureInfo.InvariantCulture))
+            + pal.Label(" call site(s) answered by the frontend itself (a route.ts or a file in public/)"));
+    }
+
     if (withHost > 0)
     {
         Console.WriteLine(
@@ -1051,8 +1059,8 @@ var fullOutputOption = new Option<bool>("--full")
 
 var toolsOption = new Option<string>("--tools")
 {
-    Description = "Which tools to offer: 'core' (the six for daily work; an agent pays for every tool definition on every request) or 'all'.",
-    DefaultValueFactory = _ => "all",
+    Description = "Which tools to offer: 'core' (the six for daily work; an agent pays for every tool definition on every request) or 'all'. " +
+        "Default: 'core', and 'all' with --full.",
 };
 toolsOption.AcceptOnlyFromAmong("core", "all");
 
@@ -1102,8 +1110,11 @@ serveCommand.SetAction(async (parseResult, cancellationToken) =>
         }
     }
 
+    // Scripts read --full and call any tool; an agent pays for the definitions of the ones it never calls.
+    bool fullOutput = parseResult.GetValue(fullOutputOption);
+    bool allTools = parseResult.GetValue(toolsOption) is { } tools ? tools == "all" : fullOutput;
     await McpServerHost.RunAsync(
-        store, parseResult.GetValue(fullOutputOption), parseResult.GetValue(toolsOption) != "core",
+        store, fullOutput, allTools,
         parseResult.GetValue(autoUpdateOption) ? store.DatabasePath : null, cancellationToken).ConfigureAwait(false);
     return 0;
 });
@@ -1673,7 +1684,13 @@ static async Task<IReadOnlyList<CallSiteLinkResult>> RelinkAsync(
     var tokenTolerance = CrossStackLinker.BuildTokenTolerance(
         await store.GetDisclosuresAsync(DisclosureKinds.RouteConvention, cancellationToken).ConfigureAwait(false),
         await store.GetDisclosuresAsync(DisclosureKinds.TokenSegments, cancellationToken).ConfigureAwait(false));
-    var results = CrossStackLinker.Link(linkInput, basePath, tokenTolerance, proxies);
+    var handlers = new List<SymbolNode>();
+    foreach (string name in FrontendServed.HandlerNames)
+    {
+        handlers.AddRange(await store.GetNodesByNameAsync(name, cancellationToken).ConfigureAwait(false));
+    }
+
+    var results = CrossStackLinker.Link(linkInput, basePath, tokenTolerance, proxies, FrontendServed.Of(handlers));
     var meta = new Dictionary<string, string>(StringComparer.Ordinal)
     {
         [MetaKeys.LinkerLastRun] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
@@ -1802,7 +1819,7 @@ static string CurrentVersion() =>
 /// two today (they live in different toolchains); a version bump on one side without the other
 /// is a real drift risk worth a manual note in the release checklist.
 /// </summary>
-static string PinnedSlnmapTsVersion() => "0.8.0";
+static string PinnedSlnmapTsVersion() => "0.9.0";
 
 /// <summary>What --proxy was given, in reading order; its validator has refused what is no pair.</summary>
 static IReadOnlyList<ProxyRoute> ProxiesOf(string[]? given) => [.. (given ?? []).Select(ProxyRoute.TryParse).OfType<ProxyRoute>()];
