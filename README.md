@@ -64,7 +64,7 @@ That's it. Ask your agent an architecture question and it will call Slnmap.
 
 ## What you can ask
 
-The server exposes twenty read-only tools (`slnmap serve --tools core` offers only the six for daily work). A fully qualified name always works; a shorter one
+The server has twenty read-only tools. It offers the six for daily work; `slnmap serve --tools all` offers every one. A fully qualified name always works; a shorter one
 (`Repo.Get`, `Order`) works when it can only mean one symbol. Results are paged and counts-first. (A note the tools also carry: an FQN does not reveal whether a member is an explicit
 interface implementation.)
 
@@ -136,8 +136,9 @@ names them), and parameter types without their namespace. The rows of `find_usag
 of code they point at, and tests are listed (or counted) apart from production code.
 `slnmap serve --full` prints names and paths in full and leaves the code out, for scripts that read the answers.
 
-Every tool definition is sent with every request an agent makes, used or not. `slnmap serve --tools core`
-offers six: `find_symbol`, `find_usages`, `impact_analysis`, `find_implementations`, `find_endpoint`, `explain`.
+Every tool definition is sent with every request an agent makes, used or not. So the server offers six unless asked:
+`find_symbol`, `find_usages`, `impact_analysis`, `find_implementations`, `find_endpoint`, `explain`. For the others
+register it with `slnmap serve --tools all`. With `--full`, which is for scripts, every tool is offered.
 
 Wherever a tool takes the name of a symbol (`fqn`, `target`), a unique short name does (`Repo.Get`), in any case, and so does a
 signature copied from the code or a place in a file (`src/Repo.cs:42`). When several symbols fit, they are listed and none is picked.
@@ -180,7 +181,7 @@ slnmap analyze-ts <frontend>     # add TypeScript/React frontend HTTP call sites
 slnmap link                      # join frontend call sites to the C# endpoints they hit
 slnmap check                     # CI gate: fail on new orphan frontend calls, project cycles, unrestored projects
 slnmap watch <solution>          # analyze once, then keep a warm workspace and re-analyze on save
-slnmap serve                     # serve the graph to MCP clients over stdio (--auto-update: run 'update' by itself; --full: absolute paths, qualified parameter types)
+slnmap serve                     # serve the graph to MCP clients over stdio (--tools all: every tool, not only the six for daily work; --auto-update: run 'update' by itself; --full: absolute paths, qualified parameter types)
 slnmap status                    # show node/edge counts, when it was last analyzed, and the commit it was built from
 slnmap viz                       # export the graph as a self-contained interactive HTML file
 slnmap doctor                    # check the environment can run Slnmap

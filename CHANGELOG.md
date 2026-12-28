@@ -15,6 +15,11 @@ All notable changes to Slnmap are documented here. Versions follow [SemVer](http
 
 ### Changed
 
+- **`slnmap serve` offers the six tools for daily work by default** (`find_symbol`, `find_usages`, `impact_analysis`,
+  `find_implementations`, `find_endpoint`, `explain`), what `--tools core` did before. An agent pays for every tool definition
+  on every request, and the measurements of 0.21.0 and 0.22.0 were made with these six. **If you use one of the other fourteen,
+  register the server with `slnmap serve --tools all`.** The server's instructions say what they answer and how to get them.
+  `slnmap serve --full`, for scripts, still offers every tool.
 - **`find_orphan_calls` starts with the calls a page gets to.** Then come those with a base address known only at run time and those
   nothing uses; calls in tests are one line. The reason (`no-match`, `verb-mismatch`, ...) is counted in the first line and is still a filter.
 - **A call that the frontend answers itself is no orphan**: a route handler of a Next.js app (`app/api/session/route.ts` with a `GET`;
