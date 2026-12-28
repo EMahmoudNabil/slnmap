@@ -489,8 +489,8 @@ public sealed partial class SlnmapQueries
 
             // The same for the route pages of a Next.js app: what the user of a shared component wants to know.
             var pages = all.Where(r => r.Node.Kind == NodeKind.FrontendComponent)
-                .Select(r => r.Node.Fqn.Split('#')[0])
-                .Where(file => NextRoutePage().IsMatch(file))
+                .Select(r => RoutePageOf(r.Node))
+                .OfType<string>()
                 .Distinct(StringComparer.Ordinal)
                 .ToList();
             if (pages.Count > 0)
@@ -1236,6 +1236,10 @@ public sealed partial class SlnmapQueries
 
     [GeneratedRegex(@"(^|/)app/(.+/)?page\.[jt]sx?$")]
     private static partial Regex NextRoutePage();
+
+    /// <summary>What the framework puts around every page of a folder; no code of the project renders it.</summary>
+    [GeneratedRegex(@"(^|/)app/(.+/)?(layout|template)\.[jt]sx?$")]
+    private static partial Regex NextRouteLayout();
 
     private static readonly NodeKind[] RequestKinds = [NodeKind.Record, NodeKind.Class, NodeKind.Struct];
 

@@ -11,6 +11,27 @@ import type { ResolutionTier, UnresolvedCategory } from './types.js';
  * self-imposed bound against pathological/adversarial nesting, not a guess. */
 const MAX_RESOLUTION_DEPTH = 8;
 
+/**
+ * Written behind a `{*}` whose value is a number, while a URL is being folded. It is part of the text, so that it
+ * comes along wherever the text goes: through a URL helper, or into a function that is given the URL.
+ * `readNumberHoles` takes it out again, before anything is reported.
+ */
+const NUMBER_MARK = '\u0001';
+
+/** The template without its marks, and which of its holes, counted from 0, had one. */
+export function readNumberHoles(marked: string): { template: string; numberHoles: number[] } {
+  const afterHole = marked.split('{*}').slice(1);
+  return {
+    template: marked.split(NUMBER_MARK).join(''),
+    numberHoles: afterHole.flatMap((text, i) => (text.startsWith(NUMBER_MARK) ? [i] : [])),
+  };
+}
+
+function isNumber(expr: ts.Expression, checker: ts.TypeChecker): boolean {
+  const type = checker.getNonNullableType(checker.getTypeAtLocation(expr));
+  return (type.isUnion() ? type.types : [type]).every((part) => (part.flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.BigIntLike)) !== 0);
+}
+
 export interface FoldFailure {
   category: UnresolvedCategory;
   detail: string;
@@ -205,7 +226,7 @@ export function returnedExpression(fn: FunctionWithBody): ts.Expression | undefi
 }
 
 /** Every expression a function can return, or `undefined` when a `return` has none. */
-function returnedExpressions(fn: FunctionWithBody): ts.Expression[] | undefined {
+export function returnedExpressions(fn: FunctionWithBody): ts.Expression[] | undefined {
   const only = returnedExpression(fn);
   if (only) {
     return [only];
@@ -728,7 +749,7 @@ export function foldUrlArgument(
         // one, v0.12.2 — is exactly an ordinary template hole (§Q3.2 row 6 / Case B's
         // `${module}`/`${taskId}`) — becomes an anonymous {*} token and the template still
         // resolves as a whole.
-        out += '{*}';
+        out += out !== '' && !out.includes('?') && isNumber(span.expression, checker) ? `{*}${NUMBER_MARK}` : '{*}';
         hasHole = true;
       } else {
         // A MORE SPECIFIC failure (dynamic-base-url, non-constant-identifier,

@@ -45,6 +45,7 @@ internal sealed class ShapedFailureTool : DelegatingMcpServerTool
         RequestContext<CallToolRequestParams> request,
         CancellationToken cancellationToken = default)
     {
+        ToolCallValidator.AcceptSubjectNames(ProtocolTool.InputSchema, request.Params?.Arguments);
         if (ToolCallValidator.Validate(ProtocolTool.InputSchema, request.Params?.Arguments) is { } invalid)
         {
             return Failure(invalid);

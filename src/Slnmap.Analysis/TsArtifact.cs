@@ -25,7 +25,8 @@ public sealed record TsArtifactCallSite(
     [property: JsonPropertyName("column")] int Column,
     [property: JsonPropertyName("spanStart")] int SpanStart,
     [property: JsonPropertyName("spanEnd")] int SpanEnd,
-    [property: JsonPropertyName("fromFactory")] bool FromFactory = false);
+    [property: JsonPropertyName("fromFactory")] bool FromFactory = false,
+    [property: JsonPropertyName("numberHoles")] IReadOnlyList<int>? NumberHoles = null);
 
 public sealed record TsArtifactStats(
     [property: JsonPropertyName("resolvedCount")] int ResolvedCount,
@@ -453,7 +454,7 @@ public static class TsArtifactFacts
                     fqn: CallSiteIdentity.Of(site.Verb, location, site.Template, shared.Contains((site.Verb, site.File, site.Line, site.Column))),
                     filePath: absoluteFile,
                     span: span,
-                    memberFlags: site.FromFactory ? CallSiteIdentity.FromFactory : null)
+                    memberFlags: CallSiteIdentity.MemberFlagsOf(site.FromFactory, site.NumberHoles))
                 : SymbolNode.Create(
                     NodeKind.UnresolvedCallSite,
                     name: $"{site.Category}: {site.Reason}",

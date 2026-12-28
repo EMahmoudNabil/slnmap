@@ -223,7 +223,15 @@ public sealed partial class SlnmapQueries
         }
 
         return (users.Count > 0 ? $"; used by {ShortList(users, UserNameCap)}" : string.Empty)
-            + (pages.Count > 0 ? $"; pages: {ShortList([.. pages], PageNameCap)}" : string.Empty);
+            + (pages.Count > 0 ? $"; pages: {ShortList(WithoutThoseUnderALayout(pages), PageNameCap)}" : string.Empty);
+    }
+
+    /// <summary>A layout says "every page under it", so those pages, and the layouts among them, need no name of their own.</summary>
+    private static List<string> WithoutThoseUnderALayout(IReadOnlyCollection<string> pages)
+    {
+        var folders = pages.Where(static p => p.EndsWith(EveryPageUnderIt, StringComparison.Ordinal))
+            .Select(static p => p[..(p.LastIndexOf('/') + 1)]).ToList();
+        return [.. pages.Where(p => !folders.Any(f => p.StartsWith(f, StringComparison.Ordinal) && !(p.EndsWith(EveryPageUnderIt, StringComparison.Ordinal) && p.LastIndexOf('/') + 1 == f.Length)))];
     }
 
     /// <summary>The files that import a module, also through a barrel that re-exports it.</summary>

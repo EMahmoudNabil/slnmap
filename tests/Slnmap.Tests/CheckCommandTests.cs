@@ -283,6 +283,32 @@ public sealed class CheckCommandTests : IDisposable
         Assert.Equal(0, RunCli("check", "--db", DbPath, "--baseline", BaselinePath, "--base-path", "/gateway").ExitCode);
     }
 
+    [Fact]
+    public async Task ProxyRoutes_AreThoseOfTheLastLink_UnlessGivenHere()
+    {
+        var graph = new CodeGraph();
+        graph.AddNode(Endpoint("GET", "/api/sellers"));
+        graph.AddNode(CallSite("GET", "/bff/sellers", "src/sellers.ts:10:3"));
+        await SaveAsync(graph);
+
+        Assert.Equal(1, RunCli("check", "--db", DbPath, "--baseline", BaselinePath).ExitCode);
+        Assert.Equal(0, RunCli("check", "--db", DbPath, "--baseline", BaselinePath, "--proxy", "/bff=/api").ExitCode);
+
+        var link = RunCli("link", "--db", DbPath, "--proxy", "/bff=/api", "--proxy", "/files=/storage");
+        Assert.True(link.ExitCode == 0, link.Stderr);
+        Assert.Contains("Linked:    1/1", link.Stdout, StringComparison.Ordinal);
+        Assert.Contains("1 via proxy route", link.Stdout, StringComparison.Ordinal);
+        Assert.Equal(0, RunCli("check", "--db", DbPath, "--baseline", BaselinePath).ExitCode);
+
+        // A link without the option is a link without proxy routes.
+        Assert.Contains("Linked:    0/1", RunCli("link", "--db", DbPath).Stdout, StringComparison.Ordinal);
+        Assert.Equal(1, RunCli("check", "--db", DbPath, "--baseline", BaselinePath).ExitCode);
+
+        var wrong = RunCli("link", "--db", DbPath, "--proxy", "/bff");
+        Assert.NotEqual(0, wrong.ExitCode);
+        Assert.Contains("--proxy needs a pair of routes", wrong.Stderr, StringComparison.Ordinal);
+    }
+
     // v0.16.0: the baseline's "ignore" list.
 
     [Fact]

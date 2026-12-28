@@ -2,6 +2,47 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
+## 0.25.0
+
+A frontend call is linked to the endpoint it means: through a route the frontend serves itself, and by the type of what its
+URL is filled with. Ships with slnmap-ts 0.8.0, which `analyze-ts` pins. No graph schema change: an existing database keeps
+working; run `slnmap analyze-ts` and `link` once to get the new answers.
+
+### Added
+
+- **`slnmap link --proxy "/bff=/api"`**, for a route the frontend serves itself and hands on to the backend (a catch-all route
+  handler, a BFF, a dev server's proxy). A call of `/bff/orders` is the endpoint `/api/orders` then, marked
+  `via proxy route /bff` wherever links are listed. Repeatable; the longest route wins. Where such a handler sends a path is
+  code that runs, so it is said and not guessed. The graph remembers it for the tools and for `slnmap check`, which also takes
+  the option itself.
+- **A tool takes another name for the thing it asks about.** `find_usages {"symbol": "Order"}` was refused because the parameter
+  is `fqn`. Now `fqn`, `symbol`, `name`, `target` and `query` stand for each other where the tool requires one of them and no
+  other reading is possible. Every other unknown parameter is refused as before.
+
+### Fixed
+
+- **A number is not the name of a sibling route.** ``client.get(`/orders/${orderId}`)`` with `orderId: number` was linked to
+  `/orders/{id}` and to `/orders/open`, `/orders/summary` and every other literal route beside it. In a large private frontend 52 calls
+  had more than one endpoint, one of them 14; 23 have now, and no call lost the one it means.
+- **A hook that returns functions is not one thing.** A page that takes `show` from `const { show } = useFiles()` was a user of all
+  the hook returns, so a call in `remove` was "on" that page. Each function in the object a hook returns is a declaration of its own
+  now (`src/useFiles.ts#useFiles.remove`), and only who takes it uses it.
+- **A layout counts as a page.** `find_orphan_calls`, `impact_analysis` and `explain` left out what a Next.js `layout` or `template`
+  reaches, so a call that is on every page looked like one of the not-found page. It is listed as
+  `src/app/shop/layout.tsx (every page under it)`.
+- **`explain "GET /orders/open"` answers for that endpoint** and no longer asks back whether `/orders/{id}` is meant.
+- **More clients are recognised**: one loaded with `await import('./apiClient')`, one that is only known by its type (a parameter or
+  a return value of type `AxiosInstance`), and Playwright's `request` and `page.request`.
+
+### Changed
+
+- **A mocked request of `msw` is no request.** `http.get('/orders', () => ...)` defines an answer; it is no longer an unresolved call.
+  With the clients above, the unresolved calls of a large private frontend went from 107 to 40, nearly all of them URLs that are
+  only known at run time.
+- **`slnmap check` can find orphans in tests that it did not see before**, because their client is recognised now: a unit test
+  that calls a made-up URL on a mocked client. `--update-baseline`, an entry under `ignore` or `analyze-ts --exclude-tests`
+  settles them.
+
 ## 0.24.0
 
 Frontend calls that a factory makes are linked to their endpoints, and an orphan call says which page gets to it. Ships

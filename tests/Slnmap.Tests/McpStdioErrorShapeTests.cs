@@ -7,7 +7,7 @@ namespace Slnmap.Tests;
 
 /// <summary>
 /// The office-audit repro, replayed end-to-end through a real stdio JSON-RPC handshake against
-/// the built CLI: `find_usages(symbol: …)` — which used to return the opaque protocol-level
+/// the built CLI: a `find_usages` call with a parameter it does not have — which used to return the opaque protocol-level
 /// `isError` "An error occurred invoking 'find_usages'." — must now reach the client as a NORMAL
 /// result whose payload is the canonical corrective shape. Also proves the choke point end to
 /// end for genuinely unexpected in-handler exceptions (the graph db corrupted mid-session):
@@ -43,7 +43,7 @@ public sealed class McpStdioErrorShapeTests : IClassFixture<AnalyzedFixtureGraph
         using var server = StartServer(_fixture.Store.DatabasePath);
         await server.InitializeAsync();
 
-        var response = await server.CallToolAsync("find_usages", "{\"symbol\": \"Fixture.Lib.Circle.Area()\"}");
+        var response = await server.CallToolAsync("find_usages", "{\"member\": \"Fixture.Lib.Circle.Area()\"}");
 
         // Rule 1: a NORMAL result — no protocol-level error flag.
         Assert.False(response.TryGetProperty("error", out _), "got a JSON-RPC error instead of a result");
@@ -54,11 +54,25 @@ public sealed class McpStdioErrorShapeTests : IClassFixture<AnalyzedFixtureGraph
         var payload = McpFailureShapeTests.AssertFailureShape(text, ToolFailure.CodeInvalidParameter, ToolFailure.HintFixCall);
 
         // Rules 3/4: the offending parameter, the valid list, and a corrective sentence.
-        Assert.Equal("symbol", payload.GetProperty("invalid_parameter").GetString());
+        Assert.Equal("member", payload.GetProperty("invalid_parameter").GetString());
         // v0.16.0 added the optional includeImplementations, then offset (paging); fqn is still the only required one.
         Assert.Equal(["fqn", "includeImplementations", "offset", "context"], payload.GetProperty("valid_parameters").EnumerateArray().Select(static p => p.GetString()!).ToArray());
-        Assert.Contains("unknown parameter 'symbol'", payload.GetProperty("message").GetString(), StringComparison.Ordinal);
+        Assert.Contains("unknown parameter 'member'", payload.GetProperty("message").GetString(), StringComparison.Ordinal);
         Assert.Contains("fqn (required", payload.GetProperty("message").GetString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AnotherNameForWhatIsAskedAbout_IsAnsweredLikeTheRightOne()
+    {
+        using var server = StartServer(_fixture.Store.DatabasePath);
+        await server.InitializeAsync();
+
+        static string TextOf(JsonElement response) => response.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
+        string right = TextOf(await server.CallToolAsync("find_usages", "{\"fqn\": \"Fixture.Lib.Circle.Area()\"}"));
+        string other = TextOf(await server.CallToolAsync("find_usages", "{\"symbol\": \"Fixture.Lib.Circle.Area()\"}"));
+
+        Assert.DoesNotContain("invalid_parameter", right, StringComparison.Ordinal);
+        Assert.Equal(right, other);
     }
 
     [Fact]
@@ -128,7 +142,7 @@ public sealed class McpStdioErrorShapeTests : IClassFixture<AnalyzedFixtureGraph
         Assert.Contains("FixtureWeb", text, StringComparison.Ordinal);
         Assert.Contains("Circle", text, StringComparison.Ordinal); // the answer itself follows the note
 
-        var failure = await server.CallToolAsync("find_usages", "{\"symbol\": \"Fixture.Lib.Circle.Area()\"}");
+        var failure = await server.CallToolAsync("find_usages", "{\"member\": \"Fixture.Lib.Circle.Area()\"}");
         string failureText = failure.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
         McpFailureShapeTests.AssertFailureShape(failureText, ToolFailure.CodeInvalidParameter, ToolFailure.HintFixCall);
     }
@@ -162,7 +176,7 @@ public sealed class McpStdioErrorShapeTests : IClassFixture<AnalyzedFixtureGraph
         Assert.StartsWith(expected, negativeText, StringComparison.Ordinal);
         Assert.Contains("No symbols match", negativeText, StringComparison.Ordinal);
 
-        var failure = await server.CallToolAsync("find_usages", "{\"symbol\": \"Fixture.Lib.Circle.Area()\"}");
+        var failure = await server.CallToolAsync("find_usages", "{\"member\": \"Fixture.Lib.Circle.Area()\"}");
         string failureText = failure.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
         McpFailureShapeTests.AssertFailureShape(failureText, ToolFailure.CodeInvalidParameter, ToolFailure.HintFixCall);
     }
@@ -199,7 +213,7 @@ public sealed class McpStdioErrorShapeTests : IClassFixture<AnalyzedFixtureGraph
         Assert.Contains("PropertyWrites.cs", text.Split('\n')[0], StringComparison.Ordinal);
         Assert.DoesNotContain("HEAD is now", text, StringComparison.Ordinal);
 
-        var failure = await server.CallToolAsync("find_usages", "{\"symbol\": \"Fixture.Lib.Circle.Area()\"}");
+        var failure = await server.CallToolAsync("find_usages", "{\"member\": \"Fixture.Lib.Circle.Area()\"}");
         string failureText = failure.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
         McpFailureShapeTests.AssertFailureShape(failureText, ToolFailure.CodeInvalidParameter, ToolFailure.HintFixCall);
     }

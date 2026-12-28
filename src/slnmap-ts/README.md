@@ -24,11 +24,17 @@ Besides call sites, the artifact carries a `structure` object (additive to `sche
 reader that predates it ignores it): `modules` (every source file), `symbols` (components and hooks
 declared at a module's top level, FQN `file#Name`), `edges` (`imports`, `reExports`, `renders`,
 `usesHook`, each with the file/line of the reference), `declarations` (every other function, type and
-value at a module's top level, and the methods of its classes and objects), `uses` (which declaration
-mentions which; `memberOnly` when it is named only to reach a member), `unresolved` (an import, JSX tag or hook
+value at a module's top level, the methods of its classes and objects, and the functions a hook returns
+in one object: `file#useFiles.remove`), `uses` (which declaration mentions which; `memberOnly` when it is named only to reach a member), `unresolved` (an import, JSX tag or hook
 call that could not be pinned to a declaration, with a category — `unresolved-module`,
 `dynamic-import`, `unresolved-symbol`, `dynamic-component`, `dynamic-hook` — and a reason) and
 `stats`. References to packages are counted under `stats.external`, not reported as unresolved.
+
+## Call sites
+
+A receiver is an HTTP client when it comes from `axios.create()` (also through `await import('./client')`), when it is typed as
+an axios instance, or when it is Playwright's request context. `http.get(...)` of `msw` defines a mock and is left out. In a
+resolved `template` every `{*}` is a value known only at run time; `numberHoles` lists the ones that hold a number, counted from 0.
 
 ## Requirements
 

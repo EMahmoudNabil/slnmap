@@ -170,6 +170,13 @@ public sealed partial class SlnmapQueries
             .Where(e => RouteTemplate.Matches(RouteTemplate.Normalize(e.Name), query, RouteConstraints.Parse(e.Name), constraints))
             .OrderBy(static e => e.Fqn, StringComparer.Ordinal)
             .ToList();
+        // "/orders/open" is the endpoint written so and not "/orders/{id}", which is how ASP.NET routes it.
+        var asWritten = found.Where(e => RouteTemplate.Normalize(e.Name) == query).ToList();
+        if (asWritten.Count > 0)
+        {
+            return asWritten;
+        }
+
         var sameShape = found.Where(e => !RouteTemplate.QueryHoleBindsLiteral(RouteTemplate.Normalize(e.Name), query)).ToList();
         return sameShape.Count > 0 ? sameShape : found;
     }

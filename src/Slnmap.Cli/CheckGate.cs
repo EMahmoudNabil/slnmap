@@ -98,7 +98,7 @@ internal static class CheckGate
     /// <summary>Thrown for a baseline file that exists but cannot be used; the message is the user-facing text.</summary>
     public sealed class BaselineException(string message) : Exception(message);
 
-    public static Findings Compute(CodeGraph graph, IReadOnlyDictionary<string, string> meta, string? basePathOverride)
+    public static Findings Compute(CodeGraph graph, IReadOnlyDictionary<string, string> meta, string? basePathOverride, IReadOnlyList<ProxyRoute>? proxyOverride = null)
     {
         ArgumentNullException.ThrowIfNull(graph);
         ArgumentNullException.ThrowIfNull(meta);
@@ -108,8 +108,8 @@ internal static class CheckGate
         if (callSites.Count > 0)
         {
             // The same inputs the MCP tools link with: endpoints + call sites, the base path the
-            // last `slnmap link` used unless overridden, and token tolerance when a transformer
-            // convention is registered.
+            // last `slnmap link` used unless overridden (its proxy routes too), and token tolerance
+            // when a transformer convention is registered.
             var linkable = new CodeGraph();
             foreach (var node in graph.Nodes.Where(static n => n.Kind is NodeKind.Endpoint or NodeKind.FrontendCallSite))
             {
@@ -119,7 +119,8 @@ internal static class CheckGate
             string basePath = basePathOverride
                 ?? (meta.TryGetValue(MetaKeys.LinkerBasePathPrefix, out var stored) ? stored : CrossStackLinker.DefaultBasePathPrefix);
             var tolerance = CrossStackLinker.BuildTokenTolerance(graph.Disclosures, graph.Disclosures);
-            orphans = CrossStackLinker.Link(linkable, basePath, tolerance)
+            var proxies = proxyOverride ?? ProxyRoute.FromStored(meta.GetValueOrDefault(MetaKeys.LinkerProxyRoutes));
+            orphans = CrossStackLinker.Link(linkable, basePath, tolerance, proxies)
                 .Where(static r => r.Outcome is CallSiteLinkOutcome.NoSkeletonMatch or CallSiteLinkOutcome.VerbMismatch
                     or CallSiteLinkOutcome.UnknownVerb or CallSiteLinkOutcome.AmbiguousHost)
                 // Made by a factory: there to be sent, and possibly a member that no page uses.

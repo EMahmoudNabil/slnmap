@@ -354,6 +354,19 @@ links are listed — an inferred link, never shown like a literal one. A templat
 only (a Next.js catch-all forwarder's `{*}/{*}`) is not linked: it is a proxy forwarding whatever
 it is given, not a call site, and stays a disclosed no-match.
 
+Where such a forwarder sends a path is not in the code of the calls, so say it once: with a catch-all handler that serves
+`/bff/orders` from the backend's `/api/orders`,
+
+```console
+slnmap link --db slnmap.db --proxy "/bff=/api"
+```
+
+links those calls and marks them `via proxy route /bff`. The option is repeatable, and `check` and the MCP tools use what the
+last `link` was given. (Git Bash on Windows makes a file path of an argument with a leading slash; write `--proxy "bff=api"` there.)
+
+A hole that holds a number is not taken for the name of a route: `` `/orders/${id}` `` with `id: number` is `/orders/{id}` and
+not `/orders/summary` beside it.
+
 Once linked, `impact_analysis` and `find_usages` continue straight through a C# handler into its
 frontend callers, with no separate query:
 

@@ -166,6 +166,13 @@ public static class MetaKeys
     public const string LinkerBasePathPrefix = "linker_base_path_prefix";
 
     /// <summary>
+    /// The routes of the frontend that the last `slnmap link` run was told lead to the backend (`--proxy
+    /// "/bff=/api"`), one per line; empty when it was told none. Kept for the same reason as
+    /// <see cref="LinkerBasePathPrefix"/>.
+    /// </summary>
+    public const string LinkerProxyRoutes = "linker_proxy_routes";
+
+    /// <summary>
     /// Count of MVC model-convention registrations that can rewrite route templates at startup
     /// (v0.14.0, <see cref="Slnmap.Core.Graph.DisclosureKinds.RouteConvention"/>). The per-location
     /// detail lives in the <c>disclosures</c> table.

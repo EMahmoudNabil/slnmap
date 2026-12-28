@@ -47,6 +47,9 @@ exported declaration.
   `UsesMember` (14) edge, which a walk takes only as its first step: from `save` the way must not lead through
   the object that holds it to everyone who uses another function of that object. A call whose path is the
   route of a Next.js route handler (`app/api/orders/route.ts`) has a `Uses` edge to that handler.
+- **What a hook returns.** The functions in the one object literal a hook returns (also through `useMemo` or a `const`) are
+  declarations `file#useHook.member`. Who destructures or reads a member uses that member; who passes the whole object on, or takes
+  the rest of it, uses them all. What the hook itself does with them (its return statement, a dependency array) is no use.
 - **No `IGraphStore` change.** Nodes go through `ReplaceNodesAsync` (the structure kinds join the
   call-site kinds only when the artifact has a `structure` section), edges through
   `ReplaceEdgesAsync` per kind. No `Contains` edges are written (that kind is shared with C#, and

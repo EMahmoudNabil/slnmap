@@ -48,8 +48,9 @@ public sealed class TsExtractorGapTests
         // 2026-08-28: +3 resolved / +1 unresolved from src/services/httpAgent.ts, the
         // resolveHttpWrapper fixture (a `requests.<verb>` wrapper modeled on the real
         // gothinkster/react-redux-realworld-example-app agent.js shape).
-        Assert.Equal(8, graph.Nodes.Count(n => n.Kind == NodeKind.FrontendCallSite));
-        Assert.Equal(7, graph.Nodes.Count(n => n.Kind == NodeKind.UnresolvedCallSite));
+        // slnmap-ts 0.8.0: the client behind `await import('./apiClient')` is resolved too.
+        Assert.Equal(9, graph.Nodes.Count(n => n.Kind == NodeKind.FrontendCallSite));
+        Assert.Equal(6, graph.Nodes.Count(n => n.Kind == NodeKind.UnresolvedCallSite));
     }
 
     [Fact]
