@@ -126,6 +126,8 @@ public sealed class LiveGraphStore : IGraphStore
         Facts(await _graph.GetMappingPairsFromTypeAsync(sourceTypeId, cancellationToken).ConfigureAwait(false), static f => (f.FilePath, f.SpanStart), static (f, at) => f with { SpanStart = at });
 
     // What follows names no place in a file, or belongs to a writer.
+    public IDisposable KeepOpen() => _graph.KeepOpen();
+
     public Task InitializeAsync(CancellationToken cancellationToken = default) => _graph.InitializeAsync(cancellationToken);
 
     public Task SaveAsync(CodeGraph graph, IEnumerable<FileRecord> files, IReadOnlyDictionary<string, string> meta, CancellationToken cancellationToken = default) =>

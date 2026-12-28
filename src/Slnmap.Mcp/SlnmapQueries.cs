@@ -535,8 +535,10 @@ public sealed partial class SlnmapQueries
 
         var meta = await _store.GetMetaAsync(cancellationToken).ConfigureAwait(false);
 
-        var statistics = await _store.GetStatisticsAsync(cancellationToken).ConfigureAwait(false);
+        // Both read every edge, and neither needs the other.
+        var counting = Task.Run(() => _store.GetStatisticsAsync(cancellationToken), cancellationToken);
         var (dependencies, _) = await CountProjectDependenciesAsync(cancellationToken).ConfigureAwait(false);
+        var statistics = await counting.ConfigureAwait(false);
         var nodesByKind = statistics.NodesByKind;
         var edgesByKind = statistics.EdgesByKind;
         var projects = statistics.Projects.OrderBy(n => n, StringComparer.Ordinal).ToList();

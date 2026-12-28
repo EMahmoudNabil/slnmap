@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using Microsoft.Data.Sqlite;
 using Slnmap.Core.Graph;
@@ -18,6 +19,8 @@ namespace Slnmap.Storage;
 /// </remarks>
 public sealed partial class SqliteGraphStore : IGraphStore
 {
+    private static readonly TimeSpan LongestWaitForReaders = TimeSpan.FromSeconds(30);
+
     private readonly string _databasePath;
 
     public SqliteGraphStore(string databasePath)
@@ -67,7 +70,7 @@ public sealed partial class SqliteGraphStore : IGraphStore
             // The connection is closed and pooling is off, so nothing holds the temp file open.
             // The live database is untouched until this move — an interrupted build above only
             // leaves an orphaned temp file, never a corrupt graph.
-            ReplaceDatabase(tempPath, _databasePath);
+            await ReplaceDatabaseAsync(tempPath, _databasePath, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
@@ -317,7 +320,8 @@ public sealed partial class SqliteGraphStore : IGraphStore
     public async Task<CodeGraph> LoadGraphAsync(CancellationToken cancellationToken = default)
     {
         var graph = new CodeGraph();
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
 
         // A v1 database (built by an older slnmap, not yet rebuilt) has neither the accessibility
         // column nor the fact tables; read what is there rather than failing the whole load.
@@ -394,7 +398,8 @@ public sealed partial class SqliteGraphStore : IGraphStore
     {
         ArgumentException.ThrowIfNullOrEmpty(value);
 
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
         bool hasV2Columns = await HasColumnAsync(connection, "nodes", "member_flags", cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
         command.CommandText = hasV2Columns
@@ -423,7 +428,8 @@ public sealed partial class SqliteGraphStore : IGraphStore
         }
 
         string placeholders = string.Join(",", distinct.Select((_, i) => $"$p{i}"));
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
         bool hasV2Columns = await HasColumnAsync(connection, "nodes", "member_flags", cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
         command.CommandText = hasV2Columns
@@ -445,7 +451,8 @@ public sealed partial class SqliteGraphStore : IGraphStore
 
     public async Task<IReadOnlyList<SymbolNode>> GetNodesByKindAsync(NodeKind kind, CancellationToken cancellationToken = default)
     {
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
         bool hasV2Columns = await HasColumnAsync(connection, "nodes", "member_flags", cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
         command.CommandText = hasV2Columns
@@ -473,7 +480,8 @@ public sealed partial class SqliteGraphStore : IGraphStore
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
 
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
         bool hasV2Columns = await HasColumnAsync(connection, "nodes", "member_flags", cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
         // id breaks ties (several nodes can share an FQN), so the order is total and pages are stable.
@@ -507,8 +515,8 @@ public sealed partial class SqliteGraphStore : IGraphStore
     }
 
     /// <summary>
-    /// Counts in SQL instead of loading the graph: each node's container goes into a temporary
-    /// table (on this connection only, never in the file) and the edges are joined to it twice.
+    /// Holds the container of each node, and reads the two ends of each edge: faster than a temporary table
+    /// joined to the edges twice, and it leaves nothing behind on the connection.
     /// </summary>
     public async Task<IReadOnlyDictionary<(string From, string To), int>> CountEdgesBetweenAsync(
         Func<SymbolNode, string?> containerOf,
@@ -516,65 +524,41 @@ public sealed partial class SqliteGraphStore : IGraphStore
     {
         ArgumentNullException.ThrowIfNull(containerOf);
 
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
-        await ExecuteAsync(
-            connection,
-            "PRAGMA temp_store = MEMORY; CREATE TEMP TABLE node_container (id TEXT PRIMARY KEY, container INTEGER NOT NULL) WITHOUT ROWID;",
-            cancellationToken).ConfigureAwait(false);
+        await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
 
-        var names = new List<string>();
-        var indexes = new Dictionary<string, int>(StringComparer.Ordinal);
-        await using (var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false))
+        var containers = new Dictionary<string, string>(StringComparer.Ordinal);
+        await using (var command = connection.CreateCommand())
         {
-            await using var read = connection.CreateCommand();
-            read.Transaction = transaction;
-            read.CommandText = "SELECT id, kind, name, fqn, file, span_start, span_end FROM nodes;";
-            await using var insert = connection.CreateCommand();
-            insert.Transaction = transaction;
-            insert.CommandText = "INSERT INTO node_container (id, container) VALUES ($id, $container);";
-            var id = insert.Parameters.Add("$id", SqliteType.Text);
-            var container = insert.Parameters.Add("$container", SqliteType.Integer);
-            await using var nodes = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            command.CommandText = "SELECT id, kind, name, fqn, file, span_start, span_end FROM nodes;";
+            await using var nodes = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             while (await nodes.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
                 var node = ReadNode(nodes);
-                if (containerOf(node) is not { } name)
+                if (containerOf(node) is { } name)
                 {
-                    continue;
+                    containers.Add(node.Id, name);
                 }
-
-                if (!indexes.TryGetValue(name, out int index))
-                {
-                    index = names.Count;
-                    names.Add(name);
-                    indexes.Add(name, index);
-                }
-
-                id.Value = node.Id;
-                container.Value = index;
-                await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
-
-            await nodes.CloseAsync().ConfigureAwait(false);
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        await using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT s.container, t.container, COUNT(*)
-            FROM edges e
-            JOIN node_container s ON s.id = e.source_id
-            JOIN node_container t ON t.id = e.target_id
-            WHERE e.kind <> $contains AND e.kind <> $writes AND s.container <> t.container
-            GROUP BY s.container, t.container;
-            """;
-        command.Parameters.AddWithValue("$contains", nameof(RelationshipKind.Contains));
-        command.Parameters.AddWithValue("$writes", nameof(RelationshipKind.Writes)); // each is counted as a reference
         var counts = new Dictionary<(string From, string To), int>();
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        await using (var command = connection.CreateCommand())
         {
-            counts[(names[reader.GetInt32(0)], names[reader.GetInt32(1)])] = reader.GetInt32(2);
+            command.CommandText = "SELECT source_id, target_id FROM edges WHERE kind <> $contains AND kind <> $writes;";
+            command.Parameters.AddWithValue("$contains", nameof(RelationshipKind.Contains));
+            command.Parameters.AddWithValue("$writes", nameof(RelationshipKind.Writes)); // each is counted as a reference
+            await using var edges = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await edges.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                if (containers.TryGetValue(edges.GetString(0), out string? from)
+                    && containers.TryGetValue(edges.GetString(1), out string? to)
+                    && !string.Equals(from, to, StringComparison.Ordinal))
+                {
+                    var pair = (from, to);
+                    counts[pair] = counts.GetValueOrDefault(pair) + 1;
+                }
+            }
         }
 
         return counts;
@@ -584,7 +568,8 @@ public sealed partial class SqliteGraphStore : IGraphStore
     {
         ArgumentException.ThrowIfNullOrEmpty(pattern);
 
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
         await using var command = connection.CreateCommand();
         command.CommandText = "SELECT COUNT(*) FROM nodes WHERE name LIKE $pattern OR fqn LIKE $pattern;";
         command.Parameters.AddWithValue("$pattern", pattern);
@@ -626,7 +611,8 @@ public sealed partial class SqliteGraphStore : IGraphStore
             _ => throw new ArgumentOutOfRangeException(nameof(direction)),
         };
 
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
         bool hasEdgeLocations = await HasColumnAsync(connection, "edges", "span_start", cancellationToken).ConfigureAwait(false);
         bool hasImplicit = hasEdgeLocations && await HasColumnAsync(connection, "edges", "is_implicit", cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
@@ -715,7 +701,8 @@ public sealed partial class SqliteGraphStore : IGraphStore
         string containment = RelationshipKind.Contains.ToString();
         string placeholders = string.Join(",", starts.Select((_, i) => $"$s{i}"));
 
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
         await using var command = connection.CreateCommand();
         command.CommandText = $"""
             WITH RECURSIVE reach(id, depth) AS (
@@ -760,7 +747,8 @@ public sealed partial class SqliteGraphStore : IGraphStore
 
     public async Task<GraphStatistics> GetStatisticsAsync(CancellationToken cancellationToken = default)
     {
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
 
         var nodesByKind = new Dictionary<NodeKind, int>();
         await using (var command = connection.CreateCommand())
@@ -815,7 +803,8 @@ public sealed partial class SqliteGraphStore : IGraphStore
     private async Task<IReadOnlyDictionary<string, string>> ReadPairsAsync(string sql, CancellationToken cancellationToken)
     {
         var result = new Dictionary<string, string>(StringComparer.Ordinal);
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
         await using var command = connection.CreateCommand();
         command.CommandText = sql;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -1300,7 +1289,8 @@ public sealed partial class SqliteGraphStore : IGraphStore
     public async Task<IReadOnlyList<ExternalBase>> GetExternalBasesAsync(string typeId, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(typeId);
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
         return await ReadExternalBasesAsync(
             connection,
             static _ => "b.type_id = $type",
@@ -1316,7 +1306,8 @@ public sealed partial class SqliteGraphStore : IGraphStore
             return [];
         }
 
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
         return await ReadExternalBasesAsync(
             connection,
             _ => $"b.type_id IN ({string.Join(",", typeIds.Select(static (_, i) => $"$type{i}"))})",
@@ -1340,7 +1331,8 @@ public sealed partial class SqliteGraphStore : IGraphStore
         ArgumentNullException.ThrowIfNull(nodeIds);
         ArgumentNullException.ThrowIfNull(kinds);
         var ends = new List<(string, string)>();
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
         string column = direction == EdgeDirection.Outgoing ? "source_id" : "target_id";
         string kindList = string.Join(", ", kinds.Select(static k => $"'{k}'"));
         foreach (string[] chunk in nodeIds.Distinct(StringComparer.Ordinal).Chunk(500))
@@ -1366,7 +1358,8 @@ public sealed partial class SqliteGraphStore : IGraphStore
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(fqn);
         string compact = fqn.Replace(" ", string.Empty, StringComparison.Ordinal);
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
 
         // A name without '<' is a definition, generic or not: "Acme.IStep" or "Acme.IStep<" and on. Both are found in
         // the index of the names ('=' comes right after '<'), which matters because one answer asks for several.
@@ -1432,7 +1425,8 @@ public sealed partial class SqliteGraphStore : IGraphStore
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(prefix);
         var results = new List<ExternalCall>();
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
         if (!await HasTableAsync(connection, "external_targets", cancellationToken).ConfigureAwait(false))
         {
             return results;
@@ -1475,7 +1469,8 @@ public sealed partial class SqliteGraphStore : IGraphStore
     public async Task<IReadOnlyList<(string Namespace, int Pairs)>> GetExternalNamespacesAsync(CancellationToken cancellationToken = default)
     {
         var results = new List<(string, int)>();
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
         if (!await HasTableAsync(connection, "external_targets", cancellationToken).ConfigureAwait(false))
         {
             return results;
@@ -1498,7 +1493,8 @@ public sealed partial class SqliteGraphStore : IGraphStore
     public async Task<IReadOnlyList<DiRegistration>> GetDiRegistrationsAsync(CancellationToken cancellationToken = default)
     {
         var results = new List<DiRegistration>();
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
         if (!await HasTableAsync(connection, "di_registrations", cancellationToken).ConfigureAwait(false))
         {
             return results;
@@ -1530,7 +1526,8 @@ public sealed partial class SqliteGraphStore : IGraphStore
     public async Task<IReadOnlyList<(string AttributeFqn, int Count)>> GetAttributeSummaryAsync(CancellationToken cancellationToken = default)
     {
         var results = new List<(string, int)>();
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
         if (!await HasTableAsync(connection, "attribute_usages", cancellationToken).ConfigureAwait(false))
         {
             return results;
@@ -1551,7 +1548,8 @@ public sealed partial class SqliteGraphStore : IGraphStore
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(attributeFqn);
         var results = new List<AttributeUsage>();
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
         if (!await HasTableAsync(connection, "attribute_usages", cancellationToken).ConfigureAwait(false))
         {
             return results;
@@ -1580,16 +1578,17 @@ public sealed partial class SqliteGraphStore : IGraphStore
     {
         ArgumentNullException.ThrowIfNull(kinds);
         ArgumentNullException.ThrowIfNull(accessibilities);
-        var results = new List<SymbolNode>();
         if (kinds.Count == 0 || accessibilities.Count == 0)
         {
-            return results;
+            return [];
         }
 
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
-        if (!await HasColumnAsync(connection, "nodes", "member_flags", cancellationToken).ConfigureAwait(false))
+        await using (var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            return results;
+            if (!await HasColumnAsync(read.Connection, "nodes", "member_flags", cancellationToken).ConfigureAwait(false))
+            {
+                return [];
+            }
         }
 
         var kindNames = kinds.Select(static k => k.ToString()).ToHashSet(StringComparer.Ordinal);
@@ -1597,51 +1596,37 @@ public sealed partial class SqliteGraphStore : IGraphStore
 
         // Candidates: the requested kinds and accessibilities.
         var candidates = new List<SymbolNode>();
-        await using (var command = connection.CreateCommand())
-        {
-            command.CommandText = "SELECT id, kind, name, fqn, file, span_start, span_end, accessibility, member_flags FROM nodes WHERE accessibility IS NOT NULL;";
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        var readCandidates = ReadRowsAsync(
+            "SELECT id, kind, name, fqn, file, span_start, span_end, accessibility, member_flags FROM nodes WHERE accessibility IS NOT NULL;",
+            reader =>
             {
-                if (!kindNames.Contains(reader.GetString(1)) || !accessNames.Contains(reader.GetString(7)))
+                if (kindNames.Contains(reader.GetString(1)) && accessNames.Contains(reader.GetString(7)))
                 {
-                    continue;
+                    candidates.Add(ReadNode(reader, hasV2Columns: true));
                 }
-
-                candidates.Add(ReadNode(reader) with
-                {
-                    Accessibility = reader.GetString(7),
-                    MemberFlags = reader.IsDBNull(8) ? null : reader.GetString(8),
-                });
-            }
-        }
+            },
+            cancellationToken);
 
         // A node is used when it, or anything it transitively contains, is depended on from
         // OUTSIDE that subtree: a static class whose extension methods are called is never named
         // itself, a type that only groups nested types is used through them — but a type whose
         // members only call each other, or a recursive method, is not used by anything.
         var children = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-        var dependents = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-        await using (var command = connection.CreateCommand())
-        {
-            command.CommandText = "SELECT source_id, target_id, kind FROM edges;";
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            string containment = RelationshipKind.Contains.ToString();
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                var index = reader.GetString(2) == containment ? children : dependents;
-                string key = index == children ? reader.GetString(0) : reader.GetString(1);
-                string value = index == children ? reader.GetString(1) : reader.GetString(0);
-                if (!index.TryGetValue(key, out var list))
-                {
-                    list = [];
-                    index.Add(key, list);
-                }
+        var readChildren = ReadRowsAsync(
+            "SELECT source_id, target_id FROM edges WHERE kind = 'Contains';",
+            reader => AddTo(children, reader.GetString(0), reader.GetString(1)),
+            cancellationToken);
 
-                list.Add(value);
-            }
-        }
+        // Two of the nodes that depend on it are enough for nearly every node: one of them is outside.
+        var dependents = new Dictionary<string, (string First, string Last, int Count)>(StringComparer.Ordinal);
+        var readDependents = ReadRowsAsync(
+            "SELECT target_id, MIN(source_id), MAX(source_id), COUNT(*) FROM edges INDEXED BY idx_edges_target WHERE kind <> 'Contains' GROUP BY target_id;",
+            reader => dependents.Add(reader.GetString(0), (reader.GetString(1), reader.GetString(2), reader.GetInt32(3))),
+            cancellationToken);
+        await Task.WhenAll(readCandidates, readChildren, readDependents).ConfigureAwait(false);
 
+        var unused = new List<(SymbolNode Node, HashSet<string> Subtree)>();
+        var toLookAt = new HashSet<string>(StringComparer.Ordinal);
         foreach (var candidate in candidates.OrderBy(static n => n.Fqn, StringComparer.Ordinal))
         {
             var subtree = new HashSet<string>(StringComparer.Ordinal) { candidate.Id };
@@ -1661,21 +1646,70 @@ public sealed partial class SqliteGraphStore : IGraphStore
                 }
             }
 
-            bool usedFromOutside = subtree.Any(id =>
-                dependents.TryGetValue(id, out var sources) && sources.Any(source => !subtree.Contains(source)));
-            if (!usedFromOutside)
+            if (!subtree.Any(id => dependents.TryGetValue(id, out var by) && !(subtree.Contains(by.First) && subtree.Contains(by.Last))))
             {
-                results.Add(candidate);
+                unused.Add((candidate, subtree));
+                toLookAt.UnionWith(subtree.Where(id => dependents.TryGetValue(id, out var by) && by.Count > 2));
             }
         }
 
-        return results;
+        // The rest, for those whose first and last are inside.
+        var others = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        if (toLookAt.Count > 0)
+        {
+            await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+            await using var command = read.Connection.CreateCommand();
+            command.CommandText = """
+                SELECT target_id, source_id FROM edges
+                WHERE target_id IN (SELECT value FROM json_each($ids)) AND kind <> 'Contains';
+                """;
+            command.Parameters.AddWithValue("$ids", System.Text.Json.JsonSerializer.Serialize(toLookAt));
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                AddTo(others, reader.GetString(0), reader.GetString(1));
+            }
+        }
+
+        return [.. unused
+            .Where(u => !u.Subtree.Any(id => others.TryGetValue(id, out var sources) && sources.Any(source => !u.Subtree.Contains(source))))
+            .Select(static u => u.Node)];
     }
+
+    private static void AddTo(Dictionary<string, List<string>> lists, string key, string value)
+    {
+        if (!lists.TryGetValue(key, out var list))
+        {
+            lists.Add(key, list = []);
+        }
+
+        list.Add(value);
+    }
+
+    /// <summary>
+    /// Reads many rows on a thread and a connection of its own, so that reads which do not need each other
+    /// can run at the same time: SQLite works on the thread that asks.
+    /// </summary>
+    private Task ReadRowsAsync(string sql, Action<SqliteDataReader> take, CancellationToken cancellationToken) =>
+        Task.Run(
+            async () =>
+            {
+                await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+                await using var command = read.Connection.CreateCommand();
+                command.CommandText = sql;
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    take(reader);
+                }
+            },
+            cancellationToken);
 
     public async Task<IReadOnlyList<Disclosure>> GetDisclosuresAsync(string kind, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(kind);
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
         return await ReadDisclosuresAsync(connection, kind, cancellationToken).ConfigureAwait(false);
     }
 
@@ -1853,12 +1887,30 @@ public sealed partial class SqliteGraphStore : IGraphStore
         }
     }
 
-    private static void ReplaceDatabase(string tempPath, string mainPath)
+    /// <summary>
+    /// Windows refuses to replace a file that somebody has open, and a server keeps the database open while it
+    /// answers (<see cref="KeepOpen"/>): seconds at most, so wait for it instead of throwing an analysis away.
+    /// </summary>
+    private static async Task ReplaceDatabaseAsync(string tempPath, string mainPath, CancellationToken cancellationToken)
     {
-        // Sidecars belonging to the OLD main database must not survive next to the NEW file,
-        // or the next open would read a WAL that no longer matches.
-        DeleteSidecars(mainPath);
-        File.Move(tempPath, mainPath, overwrite: true);
+        var waited = Stopwatch.StartNew();
+        while (true)
+        {
+            // Sidecars belonging to the OLD main database must not survive next to the NEW file,
+            // or the next open would read a WAL that no longer matches.
+            DeleteSidecars(mainPath);
+            try
+            {
+                File.Move(tempPath, mainPath, overwrite: true);
+                break;
+            }
+            catch (Exception e) when (e is (IOException or UnauthorizedAccessException) and not (FileNotFoundException or DirectoryNotFoundException)
+                && waited.Elapsed < LongestWaitForReaders)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(50), cancellationToken).ConfigureAwait(false);
+            }
+        }
+
         DeleteSidecars(tempPath);
     }
 

@@ -12,7 +12,8 @@ public sealed partial class SqliteGraphStore
 
     public async Task<IReadOnlyList<FileRecord>> GetSourceFilesAsync(CancellationToken cancellationToken = default)
     {
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
         await using var command = connection.CreateCommand();
         command.CommandText = await HasTableAsync(connection, FileLinesTable, cancellationToken).ConfigureAwait(false)
             ? """
@@ -32,7 +33,8 @@ public sealed partial class SqliteGraphStore
             return [];
         }
 
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
         bool hasV2Columns = await HasColumnAsync(connection, "nodes", "member_flags", cancellationToken).ConfigureAwait(false);
         await using var command = connection.CreateCommand();
         command.CommandText = $"SELECT id, kind, name, fqn, file, span_start, span_end{(hasV2Columns ? ", accessibility, member_flags" : string.Empty)} "
@@ -51,7 +53,8 @@ public sealed partial class SqliteGraphStore
     public async Task<IReadOnlyList<FileRecord>> GetFileLinesAsync(IReadOnlyCollection<string> paths, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(paths);
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
         if (paths.Count == 0 || !await HasTableAsync(connection, FileLinesTable, cancellationToken).ConfigureAwait(false))
         {
             return [];
@@ -92,7 +95,8 @@ public sealed partial class SqliteGraphStore
 
         try
         {
-            await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+            await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
             if (!await HasTableAsync(connection, FileLinesTable, cancellationToken).ConfigureAwait(false))
             {
                 return [];

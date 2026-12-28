@@ -18,7 +18,8 @@ public sealed partial class SqliteGraphStore
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sourceTypeId);
         var results = new List<MappingPair>();
-        await using var connection = await OpenAsync(_databasePath, cancellationToken).ConfigureAwait(false);
+        await using var read = await OpenForReadAsync(cancellationToken).ConfigureAwait(false);
+        var connection = read.Connection;
         if (!await HasTableAsync(connection, MappingPairsTable, cancellationToken).ConfigureAwait(false))
         {
             return results;

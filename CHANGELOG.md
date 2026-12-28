@@ -2,6 +2,22 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
+## Unreleased
+
+### Changed
+
+- **Answers that need many small reads come up to twelve times faster.** Each read opened the database again, with an empty
+  cache, up to hundreds of times for one answer. An answer now keeps one connection until it is given. On a large private solution
+  (131,000 nodes, 713,000 edges): `explain` of an endpoint 1.2 s to 0.3 s, `get_type_hierarchy` of a base class 2.6 s to 0.2 s,
+  `find_orphan_calls` 1.6 s to 0.5 s. The answers are the same, character for character.
+- `find_unused_symbols`, `get_architecture_overview`, `find_circular_dependencies` and `get_project_dependencies` read less and, where
+  they can, at the same time.
+
+### Fixed
+
+- **An analysis no longer fails because somebody reads the graph at the moment it ends.** Windows does not replace a file that is
+  open, so `analyze` threw its result away when a running server was answering just then. It waits for the answer now, up to 30 seconds.
+
 ## 0.25.1
 
 `analyze-ts` on a busy machine: it gets the time it needs, and a run that is stopped leaves nothing behind. Ships with the same

@@ -13,6 +13,22 @@ public partial interface IGraphStore : IAsyncDisposable
     Task InitializeAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Until the result is disposed, the reads of the caller may share what they open. For the many small reads
+    /// of one answer, and no longer: an analysis cannot replace the graph meanwhile.
+    /// </summary>
+    IDisposable KeepOpen() => NothingKept.Instance;
+
+    /// <summary>For a store that opens nothing.</summary>
+    private sealed class NothingKept : IDisposable
+    {
+        public static readonly NothingKept Instance = new();
+
+        public void Dispose()
+        {
+        }
+    }
+
+    /// <summary>
     /// Atomically replaces the stored graph with <paramref name="graph"/>, the file hashes in
     /// <paramref name="files"/>, and the metadata in <paramref name="meta"/>. The new graph is
     /// built in a temporary database and swapped in only on success, so an interrupted call never
