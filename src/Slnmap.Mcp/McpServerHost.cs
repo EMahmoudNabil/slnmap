@@ -20,7 +20,7 @@ public static class McpServerHost
     /// </summary>
     internal static readonly IReadOnlySet<string> CoreTools = new HashSet<string>(StringComparer.Ordinal)
     {
-        "find_symbol", "find_usages", "impact_analysis", "find_implementations", "find_endpoint", "explain",
+        "find_symbol", "find_usages", "impact_analysis", "find_implementations", "find_endpoint", "explain", "changes",
     };
 
     /// <summary>Sent once per session. Without it an agent greps first and checks the graph's answers with grep again.</summary>
@@ -30,7 +30,8 @@ public static class McpServerHost
         "searching or reading files: find_usages for who calls or uses a symbol and, for a property or a DbSet, who " +
         "changes it (with context: 10 when each caller has " +
         "to be reviewed or changed), impact_analysis for what a change " +
-        "reaches (endpoints, frontend calls, route pages), explain for how an endpoint, request, handler, method, " +
+        "reaches (endpoints, frontend calls, route pages), changes for what your edits or a whole branch reach and which " +
+        "tests to run, explain for how an endpoint, request, handler, method, " +
         "entity or frontend function works, and with \"/api/route/*\" for the permissions and checks of a whole feature. explain shows " +
         "the code itself, whole, with line numbers: ask it first and do not open those files again. The lists are " +
         "complete and rows show the line of code, so do not search for the same thing again or open a file only to " +

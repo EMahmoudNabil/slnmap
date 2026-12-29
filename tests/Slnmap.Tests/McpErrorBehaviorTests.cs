@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Text.Json;
 using ModelContextProtocol.Server;
+using Slnmap.Core.Provenance;
 using Slnmap.Mcp;
 using Xunit;
 
@@ -204,6 +205,7 @@ public sealed class McpErrorBehaviorTests : IClassFixture<AnalyzedFixtureGraphSt
             "get_attribute_usages" => _queries.GetAttributeUsagesAsync(Str("attribute")!),
             "get_di_registrations" => _queries.GetDiRegistrationsAsync(Str("project") ?? "all", Str("type")),
             "find_callers_of_external" => _queries.FindCallersOfExternalAsync(Str("target")!, Str("project") ?? "all"),
+            "changes" => _queries.ChangesAsync(new GitCommandReader(), Str("base")),
             _ => throw new InvalidOperationException($"example dispatch is missing tool '{tool}'"),
         };
     }

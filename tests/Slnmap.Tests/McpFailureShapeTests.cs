@@ -69,7 +69,7 @@ public sealed class McpFailureShapeTests
     [Fact]
     public void AllToolsAreUnderTest()
     {
-        Assert.Equal(20, Tools.Count); // 15 + find_unused_symbols, get_attribute_usages, get_di_registrations, find_callers_of_external (v0.14.0) + explain
+        Assert.Equal(21, Tools.Count); // 15 + find_unused_symbols, get_attribute_usages, get_di_registrations, find_callers_of_external (v0.14.0) + explain + changes
     }
 
     // ---- valid_parameters has one source: the advertised schema ---------------------------------

@@ -41,8 +41,8 @@ the `slnmap.db` you just built:
 
 ## The tools
 
-The server offers six read-only tools for daily work: `explain`, `find_symbol`, `find_usages`, `impact_analysis`,
-`find_implementations` and `find_endpoint`. `slnmap serve --tools all` offers fourteen more, among them `get_dependencies`,
+The server offers seven read-only tools for daily work: `explain`, `find_symbol`, `find_usages`, `impact_analysis`,
+`changes`, `find_implementations` and `find_endpoint`. `slnmap serve --tools all` offers fourteen more, among them `get_dependencies`,
 `get_architecture_overview`, `get_type_hierarchy`, `find_tests_for_symbol`, `find_unused_symbols`, `find_circular_dependencies`,
 `list_endpoints`, `find_orphan_calls` and `list_frontend_callsites` (full descriptions in the
 [README](https://github.com/EMahmoudNabil/slnmap#what-you-can-ask)).

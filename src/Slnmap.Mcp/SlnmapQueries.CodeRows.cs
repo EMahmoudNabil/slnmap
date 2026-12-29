@@ -238,7 +238,7 @@ public sealed partial class SlnmapQueries
         return node.Fqn[..end];
     }
 
-    private static string ShortList(IReadOnlyList<string> items, int cap) =>
+    internal static string ShortList(IReadOnlyList<string> items, int cap) =>
         string.Join(", ", items.Take(cap)) + (items.Count > cap ? $", ...and {(items.Count - cap).ToString(CultureInfo.InvariantCulture)} more" : string.Empty);
 
     /// <summary>
