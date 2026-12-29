@@ -64,7 +64,8 @@ public sealed record TsStructureEdge(
     [property: JsonPropertyName("file")] string? File,
     [property: JsonPropertyName("line")] int Line,
     [property: JsonPropertyName("spanStart")] int SpanStart,
-    [property: JsonPropertyName("memberOnly")] bool MemberOnly = false);
+    [property: JsonPropertyName("memberOnly")] bool MemberOnly = false,
+    [property: JsonPropertyName("moreSpanStarts")] IReadOnlyList<int>? MoreSpanStarts = null);
 
 public sealed record TsStructureUnresolved(
     [property: JsonPropertyName("category")] string? Category,
@@ -567,6 +568,7 @@ public static class TsArtifactFacts
                 result[kind].Add(new RelationshipEdge(user, used, kind)
                 {
                     Location = new EdgeLocation(AbsolutePath(frontendRoot, use.File!), use.SpanStart),
+                    MoreSpans = use.MoreSpanStarts ?? [],
                 });
             }
         }
@@ -595,6 +597,7 @@ public static class TsArtifactFacts
             result[kind.Value].Add(new RelationshipEdge(sourceId, targetId, kind.Value)
             {
                 Location = new EdgeLocation(AbsolutePath(frontendRoot, edge.File!), edge.SpanStart),
+                MoreSpans = edge.MoreSpanStarts ?? [],
             });
         }
 

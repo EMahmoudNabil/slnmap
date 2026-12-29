@@ -74,13 +74,13 @@ public sealed class FindUsagesLineTests : IClassFixture<AnalyzedFixtureGraphStor
     }
 
     [Fact]
-    public async Task FluentChain_ReportsTheFirstReference_NotTheChainStartOrTheOutermostCall()
+    public async Task FluentChain_ReportsEveryReference_NotTheChainStart()
     {
         string file = FixtureFile("UsageLines.cs");
         string result = await _queries.FindUsagesAsync("Fixture.Lib.UsageLines.OrderQuery.Where(string)");
 
         Assert.EndsWith(
-            $"UsageLines.cs:{LineOf(file, ".Where(\"open\")")}",
+            $"UsageLines.cs:{LineOf(file, ".Where(\"open\")")},{LineOf(file, ".Where(\"open\")") + 1}",
             UsageLine(result, "Fixture.Lib.UsageLines.OrderQueries.Recent(Fixture.Lib.UsageLines.OrderQuery)"),
             StringComparison.Ordinal);
     }

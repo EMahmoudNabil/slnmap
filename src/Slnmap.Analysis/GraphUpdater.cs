@@ -786,7 +786,7 @@ public sealed class GraphUpdater
             }
 
             var edges = nowEdges.Values.Where(e => oldByKey.TryGetValue((e.SourceId, e.TargetId, e.Kind), out var old)
-                ? old.Location != e.Location || old.IsImplicit != e.IsImplicit
+                ? !old.HasSameReferences(e)
                 : e.Kind != RelationshipKind.Contains || !storedNodes.TryGetValue(e.TargetId, out var target) || target.FilePath is null || read.Contains(target.FilePath)).ToList();
             var facts = new CodeGraph();
             facts.CopyFactsFrom(now);

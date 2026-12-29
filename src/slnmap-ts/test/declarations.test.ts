@@ -237,3 +237,38 @@ test('0.8.0: a hook that returns its functions through useMemo or a const is rea
   // Whatever `run` does with the function, it does when the hook runs: that is the hook's own call.
   assert.deepEqual(usesFrom(s, `${at}useQueried`), ['src/orders.ts#getOrder', `${at}run`]);
 });
+
+test('a function, a component and a hook used several times in one place keep every place', () => {
+  const page = `
+import { getOrder } from './orders';
+import { useOrders } from './useOrders';
+const Row = () => <i />;
+export function Page() {
+  const first = getOrder(1);
+  useOrders();
+  const second = getOrder(2); getOrder(3);
+  useOrders();
+  return <div><Row /><Row />
+    <Row /></div>;
+}
+`;
+  const s = structureOf({ 'src/useOrders.ts': 'export function useOrders() { return 1; }', 'src/Page.tsx': page });
+  const written = (at: number[], name: string): void => {
+    for (const start of at) {
+      assert.ok(page.slice(start).startsWith(name), page.slice(start, start + 20));
+    }
+  };
+  const places = (e: { spanStart: number; moreSpanStarts?: number[] }): number[] => [e.spanStart, ...(e.moreSpanStarts ?? [])];
+
+  const use = s.uses.find((u) => u.from === 'src/Page.tsx#Page' && u.to === 'src/orders.ts#getOrder')!;
+  assert.equal(places(use).length, 3);
+  assert.equal(use.line, 6);
+  written(places(use), 'getOrder(');
+  assert.deepEqual(places(use), [...places(use)].sort((a, b) => a - b));
+
+  const hook = s.edges.find((e) => e.kind === 'usesHook' && e.from === 'src/Page.tsx#Page')!;
+  assert.equal(places(hook).length, 2);
+  const renders = s.edges.find((e) => e.kind === 'renders' && e.to === 'src/Page.tsx#Row')!;
+  assert.equal(places(renders).length, 3);
+  assert.equal(s.uses.find((u) => u.to === 'src/limits.ts#limits' && u.from.endsWith('.touch'))!.moreSpanStarts, undefined);
+});

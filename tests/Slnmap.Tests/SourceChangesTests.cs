@@ -115,6 +115,34 @@ public sealed class SourceChangesTests : IDisposable
     }
 
     [Fact]
+    public async Task AMemberWithSeveralCalls_KeepsTheOnesTheEditLeft_WhereTheyAreNow()
+    {
+        string twice = Orders.Replace("        order.Touch();\n", "        order.Touch();\n        Read(2);\n        Read(3);\n", StringComparison.Ordinal);
+        Write("api/Shop/Orders.cs", twice);
+        await using var live = await LiveAsync(text: twice);
+        async Task<string> RowAsync()
+        {
+            await live.RefreshAsync();
+            string answer = await new SlnmapQueries(live).FindUsagesAsync("Shop.Orders.Read(int)");
+            string row = Assert.Single(answer.Split('\n'), static l => l.Contains("Shop.Orders.Save(", StringComparison.Ordinal)).TrimEnd('\r');
+            return row[(row.LastIndexOf(".cs:", StringComparison.Ordinal) + 4)..];
+        }
+
+        Assert.Equal("14,16,17", await RowAsync());
+
+        Write("api/Shop/Orders.cs", "// above\n" + twice);
+        Assert.Equal("15,17,18", await RowAsync());
+
+        // The first call is gone: the member still calls it twice.
+        Write("api/Shop/Orders.cs", twice.Replace("        Read(1);\n", string.Empty, StringComparison.Ordinal));
+        Assert.Equal("15,16", await RowAsync());
+
+        // A call that was edited is still a call, and one that was deleted is not.
+        Write("api/Shop/Orders.cs", twice.Replace("Read(2)", "Read(20)", StringComparison.Ordinal).Replace("        Read(3);\n", string.Empty, StringComparison.Ordinal));
+        Assert.Equal("14,16", await RowAsync());
+    }
+
+    [Fact]
     public async Task AFileLeftOutOfTheProject_IsNotNew_UntilItIsPutThereLater()
     {
         Write("api/Shop/Excluded.cs", "// not compiled\n");
@@ -424,9 +452,9 @@ public sealed class SourceChangesTests : IDisposable
     private static Dictionary<string, JsonElement> Arguments(string name, string value) =>
         new(StringComparer.Ordinal) { [name] = JsonSerializer.SerializeToElement(value) };
 
-    private async Task<LiveGraphStore> LiveAsync(string? alsoKnown = null, bool withLines = true, int othersThatTouch = 0)
+    private async Task<LiveGraphStore> LiveAsync(string? alsoKnown = null, bool withLines = true, int othersThatTouch = 0, string? text = null)
     {
-        var live = new LiveGraphStore(await StoreAsync(alsoKnown: alsoKnown, withLines: withLines, othersThatTouch: othersThatTouch));
+        var live = new LiveGraphStore(await StoreAsync(alsoKnown: alsoKnown, withLines: withLines, othersThatTouch: othersThatTouch, text: text));
         await live.RefreshAsync();
         return live;
     }
@@ -434,7 +462,7 @@ public sealed class SourceChangesTests : IDisposable
     /// <summary>The graph `analyze` and `analyze-ts` would store of the files, as far as these tests ask.</summary>
     private async Task<SqliteGraphStore> StoreAsync(
         DateTimeOffset? readAt = null, DateTimeOffset? analyzedAt = null, string? alsoKnown = null, bool withLines = true,
-        int othersThatTouch = 0)
+        int othersThatTouch = 0, string? text = null)
     {
         // Files older than the graph, as they are in real life; the clock of a file system can be coarse.
         foreach (string file in Directory.EnumerateFiles(_root, "*", SearchOption.AllDirectories))
@@ -474,11 +502,19 @@ public sealed class SourceChangesTests : IDisposable
         var touch = Add(NodeKind.Method, "Touch", "Shop.Order.Touch()", order, orderText, "Touch", "}");
         var load = Add(NodeKind.Method, "Load", "Shop.Orders.Load(int)", orders, Orders, "Load(", "    }");
         var read = Add(NodeKind.Method, "Read", "Shop.Orders.Read(int)", orders, Orders, "Read(int", ";");
-        var save = Add(NodeKind.Method, "Save", "Shop.Orders.Save(Shop.Order)", orders, Orders, "Save(", "    }");
-        void Use(SymbolNode from, SymbolNode to, RelationshipKind kind, string at) =>
-            graph.AddEdge(new RelationshipEdge(from.Id, to.Id, kind) { Location = new EdgeLocation(orders, Orders.IndexOf(at, StringComparison.Ordinal)) });
+        var save = Add(NodeKind.Method, "Save", "Shop.Orders.Save(Shop.Order)", orders, text ?? Orders, "Save(", "    }");
+        void Use(SymbolNode from, SymbolNode to, RelationshipKind kind, string at)
+        {
+            if ((text ?? Orders).IndexOf(at, StringComparison.Ordinal) is >= 0 and var place)
+            {
+                graph.AddEdge(new RelationshipEdge(from.Id, to.Id, kind) { Location = new EdgeLocation(orders, place) });
+            }
+        }
+
         Use(load, read, RelationshipKind.Calls, "Read(id)");
         Use(save, read, RelationshipKind.Calls, "Read(1)");
+        Use(save, read, RelationshipKind.Calls, "Read(2)");
+        Use(save, read, RelationshipKind.Calls, "Read(3)");
         Use(save, touch, RelationshipKind.Calls, "Touch()");
         Use(read, type, RelationshipKind.References, "Order Read");
 

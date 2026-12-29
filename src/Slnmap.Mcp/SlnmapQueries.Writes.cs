@@ -40,7 +40,7 @@ public sealed partial class SlnmapQueries
         builder.AppendLine($"Changed by ({writers.Count}), tests left out; find_usages also lists who reads it:");
         foreach (var writer in writers.Take(WriterRowCap))
         {
-            builder.AppendLine(CodeRow(writer, writes[writer.Id].Location, string.Empty, source));
+            builder.AppendLine(CodeRow(writer, writes[writer.Id], string.Empty, source));
         }
 
         AppendMore(builder, writers.Count, WriterRowCap);

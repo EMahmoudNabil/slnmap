@@ -8,7 +8,7 @@
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>slnmap</ToolCommandName>
     <PackageId>Slnmap</PackageId>
-    <Version>0.26.0</Version>
+    <Version>0.27.0</Version>
     <RollForward>Major</RollForward>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageIcon>icon.png</PackageIcon>
@@ -16,7 +16,7 @@
     <Copyright>Copyright (c) 2026 the Slnmap authors. All rights reserved.</Copyright>
     <PackageProjectUrl>https://slnmap.dev</PackageProjectUrl>
     <PackageTags>dotnet;roslyn;mcp;ai;code-analysis;claude-code;knowledge-graph</PackageTags>
-    <PackageReleaseNotes>0.26.0 - slnmap serve offers the six tools for daily work by default (--tools all for every one), answers come up to twelve times faster, a name is found the way it is at hand (any case, a copied signature, file:line), find_usages has the constructor calls of a record, and a long explain is shorter. No graph schema change, but build the graph again. Full notes: https://github.com/EMahmoudNabil/slnmap/blob/main/CHANGELOG.md</PackageReleaseNotes>
+    <PackageReleaseNotes>0.27.0 - find_usages, impact_analysis and explain show every line where a member uses the symbol, not only the first (Details.cs:148,183,218), and find_tests_for_symbol finds tests that share their steps in a base class. New graph schema (5): run analyze, analyze-ts and link once. Full notes: https://github.com/EMahmoudNabil/slnmap/blob/main/CHANGELOG.md</PackageReleaseNotes>
   </PropertyGroup>
 
   <ItemGroup>

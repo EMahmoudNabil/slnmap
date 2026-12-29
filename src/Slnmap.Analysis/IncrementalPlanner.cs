@@ -132,7 +132,7 @@ internal static class IncrementalPlanner
             if (sourceKept)
             {
                 baseline.AddEdge(edge.Location is { } location && evicted.Contains(location.FilePath)
-                    ? edge with { Location = null }
+                    ? edge with { Location = null, MoreSpans = [] }
                     : edge);
             }
         }

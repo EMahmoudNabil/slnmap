@@ -1,4 +1,5 @@
 import ts from 'typescript';
+import type { StructureEdge } from './types.js';
 
 // Call wrappers that return the component they were given: `memo(function Row() {...})`.
 const COMPONENT_WRAPPERS = new Set(['memo', 'forwardRef', 'observer']);
@@ -20,6 +21,17 @@ export function unwrapInitializer(expr: ts.Expression | undefined): ts.Expressio
     }
   }
   return current;
+}
+
+/** One more place of a reference that is known already: the first one stays the edge's own, the others are behind it. */
+export function addPlace(kept: Pick<StructureEdge, 'line' | 'spanStart' | 'moreSpanStarts'>, start: number, sf: ts.SourceFile): void {
+  const all = [...new Set([kept.spanStart, ...(kept.moreSpanStarts ?? []), start])].sort((a, b) => a - b);
+  const [first, ...more] = all;
+  kept.spanStart = first!;
+  kept.line = sf.getLineAndCharacterOfPosition(first!).line + 1;
+  if (more.length > 0) {
+    kept.moreSpanStarts = more;
+  }
 }
 
 export function calleeName(expr: ts.Expression): string | undefined {

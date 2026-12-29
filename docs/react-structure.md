@@ -15,7 +15,7 @@ Nothing else (no props, no context, no route tree).
 |---|---|
 | `modules` | every walked source file, project-relative path (excluded files and `.d.ts` are not) |
 | `symbols` | components and hooks declared at module top level: `kind`, `name`, `fqn` (`file#Name`, `file#default`), position/span, `exported` |
-| `edges` | `imports`, `reExports`, `renders`, `usesHook`: `from`/`to` fqns + file/line/spanStart of the first reference |
+| `edges` | `imports`, `reExports`, `renders`, `usesHook`: `from`/`to` fqns + file/line/spanStart of the first reference, and `moreSpanStarts` with the places of the others |
 | `declarations` | every other top-level declaration, in the shape of `symbols`: `function` (also a method of a top-level class or object, `file#owner.name`), `type`, `value` |
 | `uses` | `from` (the innermost declaration around the mention, else the module), `to`, file/line/spanStart of the first mention; what `renders` and `usesHook` say already is left out. `memberOnly: true` = named only to reach a member with a use of its own (`orderService` in `orderService.save()`) |
 | `unresolved` | category (`unresolved-module`, `dynamic-import`, `unresolved-symbol`, `dynamic-component`, `dynamic-hook`), reason, position |

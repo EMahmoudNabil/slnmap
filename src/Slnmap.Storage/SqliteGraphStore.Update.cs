@@ -14,7 +14,7 @@ public sealed partial class SqliteGraphStore : IUpdatableGraphStore
     private const string LocatedEdge = """
         SELECT e.source_id, e.target_id, e.kind, e.span_start,
                CASE WHEN e.span_start IS NULL THEN NULL ELSE COALESCE(e.file, s.file) END,
-               e.is_implicit
+               e.is_implicit, e.more_spans
         FROM edges e JOIN nodes s ON s.id = e.source_id
         """;
 
@@ -49,6 +49,7 @@ public sealed partial class SqliteGraphStore : IUpdatableGraphStore
             {
                 Location = !reader.IsDBNull(3) && !reader.IsDBNull(4) ? new EdgeLocation(reader.GetString(4), reader.GetInt32(3)) : null,
                 IsImplicit = IsImplicit(reader, 5),
+                MoreSpans = MoreSpansOf(reader, 6),
             });
         }
 
@@ -244,13 +245,13 @@ public sealed partial class SqliteGraphStore : IUpdatableGraphStore
             ("$start", SqliteType.Integer, static n => n.Span?.Start), ("$end", SqliteType.Integer, static n => n.Span?.End),
             ("$accessibility", SqliteType.Text, static n => n.Accessibility), ("$flags", SqliteType.Text, static n => n.MemberFlags)).ConfigureAwait(false);
         await RunAsync("""
-            INSERT OR REPLACE INTO edges (source_id, target_id, kind, file, span_start, is_implicit)
-            SELECT $source, $target, $kind, CASE WHEN $file IS (SELECT n.file FROM nodes n WHERE n.id = $source) THEN NULL ELSE $file END, $start, $implicit
+            INSERT OR REPLACE INTO edges (source_id, target_id, kind, file, span_start, is_implicit, more_spans)
+            SELECT $source, $target, $kind, CASE WHEN $file IS (SELECT n.file FROM nodes n WHERE n.id = $source) THEN NULL ELSE $file END, $start, $implicit, $more
             WHERE EXISTS (SELECT 1 FROM nodes WHERE id = $source) AND EXISTS (SELECT 1 FROM nodes WHERE id = $target);
             """, patch.Edges,
             ("$source", SqliteType.Text, static e => e.SourceId), ("$target", SqliteType.Text, static e => e.TargetId), ("$kind", SqliteType.Text, static e => e.Kind.ToString()),
             ("$file", SqliteType.Text, static e => e.Location?.FilePath), ("$start", SqliteType.Integer, static e => e.Location?.SpanStart),
-            ("$implicit", SqliteType.Integer, static e => e.IsImplicit ? 1 : null)).ConfigureAwait(false);
+            ("$implicit", SqliteType.Integer, static e => e.IsImplicit ? 1 : null), ("$more", SqliteType.Text, static e => MoreSpansText(e))).ConfigureAwait(false);
 
         await RunAsync(string.Concat(FactTables.Select(static t => $"DELETE FROM {t} WHERE file = $file;")), patch.Files.Concat(patch.RemovedFiles),
             ("$file", SqliteType.Text, static f => f)).ConfigureAwait(false);

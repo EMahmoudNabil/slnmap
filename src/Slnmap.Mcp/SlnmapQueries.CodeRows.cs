@@ -9,6 +9,7 @@ public sealed partial class SlnmapQueries
 {
     private const int CodeWidth = 160;
     private const int TestRowCap = 10;
+    private const int LinesPerRowCap = 20;
     private const int ImpactRowCap = 60;
     private const int NamesPerFileCap = 4;
     private const int ContextRowCap = 15;
@@ -58,7 +59,27 @@ public sealed partial class SlnmapQueries
     }
 
     /// <summary>One usage as a row: the member that has it, where it is, and what the row says about how.</summary>
-    private readonly record struct UsageRow(SymbolNode User, EdgeLocation? Reference, string Tags);
+    private readonly record struct UsageRow(SymbolNode User, RelationshipEdge? Reference, string Tags);
+
+    /// <summary>
+    /// ":148,183,218": the lines of the member where it uses the symbol. All of them, because whoever changes the
+    /// callers from a list with the first line alone leaves the other calls behind.
+    /// </summary>
+    private static string LinesOf(RelationshipEdge reference, LineResolver source) => LineList(reference.Locations, source);
+
+    private static string LineList(IEnumerable<EdgeLocation> places, LineResolver source)
+    {
+        var lines = places.Select(p => source.LineOf(p.FilePath, p.SpanStart)).Distinct(StringComparer.Ordinal).ToList();
+        return string.Join(',', lines.Take(LinesPerRowCap)) + (lines.Count > LinesPerRowCap ? $" and {lines.Count - LinesPerRowCap} more lines" : string.Empty);
+    }
+
+    /// <summary>For a row of a member that changes the value: where it only reads it, or nothing.</summary>
+    private static string ReadsNote(RelationshipEdge write, RelationshipEdge? all, LineResolver source)
+    {
+        var written = write.Locations.Select(p => source.LineOf(p.FilePath, p.SpanStart)).ToHashSet(StringComparer.Ordinal);
+        string reads = LineList((all?.Locations ?? []).Where(p => !written.Contains(source.LineOf(p.FilePath, p.SpanStart))), source);
+        return reads.Length > 0 ? $" [reads at {reads}]" : string.Empty;
+    }
 
     /// <summary>
     /// The usage list for an agent: production code first, each row with the line of code, then the tests
@@ -82,7 +103,7 @@ public sealed partial class SlnmapQueries
         var shown = new StringBuilder();
         foreach (var row in page)
         {
-            if (context > 0 && row.Reference is { } reference && row.User.Span is not null)
+            if (context > 0 && row.Reference is { Location: not null } reference && row.User.Span is not null)
             {
                 AppendCodeAround(shown, row, reference, Math.Min(context, ContextLinesMax), source);
             }
@@ -111,10 +132,10 @@ public sealed partial class SlnmapQueries
         }
     }
 
-    /// <summary>The usage with the lines around it, inside its member; a signature above that window is shown too.</summary>
-    private static void AppendCodeAround(StringBuilder builder, UsageRow row, EdgeLocation reference, int context, LineResolver source)
+    /// <summary>Each usage with the lines around it, inside its member; a signature above the first window is shown too.</summary>
+    private static void AppendCodeAround(StringBuilder builder, UsageRow row, RelationshipEdge reference, int context, LineResolver source)
     {
-        string file = reference.FilePath;
+        string file = reference.Location!.Value.FilePath;
         if (source.LinesOf(file) is not { } lines || row.User.Span is not { } span)
         {
             builder.AppendLine(CodeRow(row.User, reference, row.Tags, source));
@@ -122,13 +143,14 @@ public sealed partial class SlnmapQueries
         }
 
         int NumberAt(int offset) => int.Parse(source.LineOf(file, Math.Min(offset, source.LengthOf(file))), CultureInfo.InvariantCulture);
-        int at = NumberAt(reference.SpanStart);
+        int[] places = [.. reference.Locations.Select(l => NumberAt(l.SpanStart)).Distinct().Take(LinesPerRowCap)];
+        int at = places[0];
         bool inMember = span != LiveGraphStore.Gone && string.Equals(row.User.FilePath, file, StringComparison.Ordinal);
         int start = inMember ? NumberAt(span.Start) : at;
         int first = inMember ? Math.Max(start, at - context) : at - context;
-        int last = Math.Min(inMember ? NumberAt(span.End) : lines.Length, at + context);
+        int end = inMember ? NumberAt(span.End) : lines.Length;
 
-        builder.AppendLine($"  {file}:{at} {ShortName(row.User)}{row.Tags}");
+        builder.AppendLine($"  {file}:{LinesOf(reference, source)} {ShortName(row.User)}{row.Tags}");
         int signatureEnd = start;
         while (signatureEnd < first - 1 && signatureEnd - start < SignatureLinesMax && !lines[signatureEnd - 1].Contains(')'))
         {
@@ -136,34 +158,43 @@ public sealed partial class SlnmapQueries
         }
 
         var numbers = (first > start ? Enumerable.Range(start, signatureEnd - start + 1) : [])
-            .Concat(Enumerable.Range(Math.Max(first, 1), last - Math.Max(first, 1) + 1)).Distinct()
-            .Where(n => lines[n - 1].Trim().Length > 0).ToList();
-        int indent = numbers.Min(n => lines[n - 1].Length - lines[n - 1].TrimStart().Length);
+            .Concat(places.SelectMany(place =>
+            {
+                int from = Math.Max(Math.Max(first, place - context), 1);
+                return Enumerable.Range(from, Math.Max(Math.Min(end, place + context) - from + 1, 0));
+            })).Distinct().Order().ToList();
+        int indent = numbers.Where(n => lines[n - 1].Trim().Length > 0).Min(n => lines[n - 1].Length - lines[n - 1].TrimStart().Length);
         int previous = 0;
         foreach (int number in numbers)
         {
-            if (previous > 0 && number > signatureEnd && previous == signatureEnd && first > signatureEnd + 1)
+            if (previous > 0 && number > previous + 1)
             {
                 builder.AppendLine("  ...");
             }
 
-            builder.AppendLine($"  {number.ToString(CultureInfo.InvariantCulture)}{CodeSeparator}{lines[number - 1].TrimEnd()[indent..]}");
             previous = number;
+            if (lines[number - 1].Trim().Length == 0)
+            {
+                continue;
+            }
+
+            builder.AppendLine($"  {number.ToString(CultureInfo.InvariantCulture)}{CodeSeparator}{lines[number - 1].TrimEnd()[indent..]}");
         }
     }
 
-    /// <summary>"  path:12 Type.Member [tags] | the code on line 12".</summary>
-    private static string CodeRow(SymbolNode node, EdgeLocation? reference, string tags, LineResolver source)
+    /// <summary>"  path:12,30 Type.Member [tags] | the code on line 12".</summary>
+    private static string CodeRow(SymbolNode node, RelationshipEdge? reference, string tags, LineResolver source)
     {
-        string? file = reference?.FilePath ?? node.FilePath;
+        var place = reference?.Location;
+        string? file = place?.FilePath ?? node.FilePath;
         if (file is null)
         {
             return $"  {ShortName(node)}{tags}";
         }
 
-        int offset = reference?.SpanStart ?? node.Span?.Start ?? 0;
+        int offset = place?.SpanStart ?? node.Span?.Start ?? 0;
         string code = source.TextOf(file, offset);
-        return $"  {file}:{source.LineOf(file, offset)} {ShortName(node)}{tags}{(code.Length > 0 ? CodeSeparator + code : string.Empty)}";
+        return $"  {file}:{(place is null ? source.LineOf(file, offset) : LinesOf(reference!, source))} {ShortName(node)}{tags}{(code.Length > 0 ? CodeSeparator + code : string.Empty)}";
     }
 
     /// <summary>
@@ -395,7 +426,7 @@ public sealed partial class SlnmapQueries
     }
 
     /// <summary>Where each direct user refers to one of the changing symbols, by user id.</summary>
-    private async Task<Dictionary<string, EdgeLocation>> DirectReferencesAsync(
+    private async Task<Dictionary<string, RelationshipEdge>> DirectReferencesAsync(
         IReadOnlyCollection<string> seedIds, IEnumerable<string> userIds, CancellationToken cancellationToken)
     {
         var users = userIds.ToHashSet(StringComparer.Ordinal);
@@ -411,6 +442,6 @@ public sealed partial class SlnmapQueries
             }
         }
 
-        return first.Where(static e => e.Value.Location is not null).ToDictionary(static e => e.Key, static e => e.Value.Location!.Value, StringComparer.Ordinal);
+        return first.Where(static e => e.Value.Location is not null).ToDictionary(StringComparer.Ordinal);
     }
 }

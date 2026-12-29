@@ -132,6 +132,64 @@ public sealed class TestsForSymbolAnalysisFixture : IAsyncLifetime
         }
         """;
 
+    /// <summary>Tests that share their steps in a base class, which calls what each class overrides.</summary>
+    private const string Exports = """
+        using Xunit;
+
+        namespace Demo.Exports;
+
+        public sealed class CsvExport
+        {
+            public IReadOnlyList<string> Rows() => ["a", "b"];
+        }
+
+        public sealed class PdfExport
+        {
+            public IReadOnlyList<int> Pages() => [1, 2];
+        }
+
+        public abstract class ExportTestBase<TRow>
+        {
+            protected abstract IReadOnlyList<TRow> Read();
+
+            protected void ShouldHave(int count)
+            {
+                if (Read().Count != count)
+                {
+                    throw new InvalidOperationException("expectation failed");
+                }
+            }
+
+            [Fact]
+            public void Is_the_same_twice() => ShouldHave(2);
+        }
+
+        public class CsvExportTests : ExportTestBase<string>
+        {
+            protected override IReadOnlyList<string> Read() => new CsvExport().Rows();
+
+            [Fact]
+            public void Has_two_rows() => ShouldHave(2);
+
+            [Fact]
+            public void Reads_nothing() { }
+        }
+
+        public sealed class ZippedCsvExportTests : CsvExportTests
+        {
+            [Fact]
+            public void Has_two_rows_zipped() => ShouldHave(2);
+        }
+
+        public sealed class PdfExportTests : ExportTestBase<int>
+        {
+            protected override IReadOnlyList<int> Read() => new PdfExport().Pages();
+
+            [Fact]
+            public void Has_two_pages() => ShouldHave(2);
+        }
+        """;
+
     private readonly string _directory = Path.Combine(Path.GetTempPath(), "slnmap-tests-for-symbol", Guid.NewGuid().ToString("N"));
 
     internal TestGraph Stored { get; private set; } = null!;
@@ -145,6 +203,7 @@ public sealed class TestsForSymbolAnalysisFixture : IAsyncLifetime
         File.WriteAllText(csproj, Project);
         File.WriteAllText(Path.Combine(_directory, "Ordering.cs"), Ordering);
         File.WriteAllText(Path.Combine(_directory, "OrderTests.cs"), Tests);
+        File.WriteAllText(Path.Combine(_directory, "ExportTests.cs"), Exports);
         DotNet.Run($"restore \"{csproj}\"", _directory);
         var snapshot = await new RoslynSolutionAnalyzer().AnalyzeAsync(csproj);
         Stored = await TestGraph.CreateAsync(snapshot.Graph);
@@ -239,5 +298,38 @@ public sealed class TestsForSymbolAnalysisTests : IClassFixture<TestsForSymbolAn
         Assert.Contains(lines, l => l.Contains("OrderBookTests.Cancel_removes_the_order()", StringComparison.Ordinal));
         Assert.DoesNotContain(lines, l => l.Contains("] Demo.Orders.Tests.OrderBookTests.PlaceTwo()", StringComparison.Ordinal));
         Assert.DoesNotContain(lines, l => l.Contains("] Demo.Orders.Tests.OrderBookTests.ListOrders()", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// S-059: the test calls a method of its base class, and that one calls the abstract member the test
+    /// class overrides. The walk ended at the override, so neither it nor what it calls had a test. The
+    /// classes next to it override the same member with something else: their tests do not count.
+    /// </summary>
+    [Theory]
+    [InlineData("Demo.Exports.CsvExportTests.Read()", 2, "ExportTestBase<TRow>.ShouldHave(int)")]
+    [InlineData("Demo.Exports.CsvExport.Rows()", 3, "ExportTestBase<TRow>.ShouldHave(int) → CsvExportTests.Read()")]
+    public async Task Override_CalledByTheBaseClass_FindsTheTestsOfItsOwnClass(string symbol, int hops, string via)
+    {
+        string result = await _fixture.Queries.FindTestsForSymbolAsync(symbol);
+
+        var lines = ResultLines(result);
+        Assert.Equal(
+            [
+                $"  [{hops} hops] Demo.Exports.CsvExportTests.Has_two_rows()",
+                $"  [{hops} hops] Demo.Exports.ExportTestBase<TRow>.Is_the_same_twice()",
+                $"  [{hops} hops] Demo.Exports.ZippedCsvExportTests.Has_two_rows_zipped()",
+            ],
+            lines.Select(static l => l[..(l.IndexOf(')', StringComparison.Ordinal) + 1)]));
+        Assert.All(lines, l => Assert.EndsWith($" — via {via}", l, StringComparison.Ordinal));
+    }
+
+    /// <summary>The member of the base class itself is what every one of the classes tests.</summary>
+    [Fact]
+    public async Task AbstractMember_IsReachedByTheTestsOfEveryClass()
+    {
+        string result = await _fixture.Queries.FindTestsForSymbolAsync("Demo.Exports.ExportTestBase<TRow>.Read()");
+
+        Assert.Equal(4, ResultLines(result).Count);
+        Assert.Contains("PdfExportTests.Has_two_pages()", result, StringComparison.Ordinal);
     }
 }

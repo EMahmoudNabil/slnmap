@@ -38,6 +38,7 @@ public sealed partial class SlnmapQueries
     /// member — or reading a field/property of the type — reaches it. A graph that records no
     /// test attribute at all (built before schema v2, or a framework not recognised) falls back to
     /// the old heuristic: every member of a project whose name contains "Test", said in the output.
+    /// Where the walk arrives at an override, it goes on from the base member (<see cref="TestsThroughBaseAsync"/>).
     /// </summary>
     /// <param name="offset">
     /// Where in the full, nearest-first list this page starts; <see cref="TestsCap"/> per call and
@@ -101,6 +102,12 @@ public sealed partial class SlnmapQueries
                 ? r.Node.Kind == NodeKind.Method && testMethodIds.Contains(r.Node.Id)
                 : r.Node.Kind is NodeKind.Method or NodeKind.Constructor or NodeKind.Property
                     && attributor.ProjectOf(r.Node.FilePath) is { } project && testProjects.Contains(project))
+            .ToList();
+        var throughBase = byAttribute
+            ? await TestsThroughBaseAsync(seeds.Values, reachedList, testMethodIds, cancellationToken).ConfigureAwait(false)
+            : [];
+        tests = tests
+            .Concat(throughBase.Values.Select(static t => t.Test).Where(t => !reached.ContainsKey(t.Node.Id)))
             .OrderBy(static r => r.Depth)
             .ThenBy(static r => r.Node.Fqn, StringComparer.Ordinal)
             .ThenBy(static r => r.Node.Id, StringComparer.Ordinal)
@@ -149,7 +156,8 @@ public sealed partial class SlnmapQueries
         var resolver = new LineResolver();
         foreach (var test in page)
         {
-            string via = await ViaPathAsync(test, reached, seeds, matches, cancellationToken).ConfigureAwait(false);
+            var through = reached.ContainsKey(test.Node.Id) ? null : throughBase.GetValueOrDefault(test.Node.Id);
+            string via = await ViaPathAsync(test, through, reached, seeds, matches, cancellationToken).ConfigureAwait(false);
             builder.AppendLine($"  [{HopsLabel(test.Depth)}] {test.Node.Fqn}{LocationSuffix(test.Node, resolver)}{via}");
         }
 
@@ -218,19 +226,179 @@ public sealed partial class SlnmapQueries
     }
 
     /// <summary>
-    /// How <paramref name="test"/> reaches the symbol: the members between them, each one hop
-    /// nearer (<c> — via OrderBookTests.PlaceTwo()</c>), plus — when the walk ended on a member of
-    /// the asked type rather than on the type itself — that member. Empty for a test that uses the
-    /// symbol directly. Computed only for the tests on the page: one edge read per hop.
+    /// A test that reaches <paramref name="Override"/> through the base member it overrides.
+    /// <paramref name="Test"/> has the hops of the whole way; <paramref name="Walk"/> is what leads to the base member.
+    /// </summary>
+    private sealed record TestThroughBase(
+        ReachableNode Test,
+        ReachableNode Override,
+        SymbolNode BaseMember,
+        IReadOnlyDictionary<string, ReachableNode> Walk);
+
+    /// <summary>
+    /// Test classes that share their steps in a base class: the test calls a method of the base, and that one
+    /// calls the member the test class overrides, so nothing in the graph points at the override. Finds those
+    /// tests, by id. Only the tests that run with this override count: those of its own class, of the classes
+    /// that inherit it, and of its base classes; the classes next to it have an override of their own.
+    /// </summary>
+    private async Task<Dictionary<string, TestThroughBase>> TestsThroughBaseAsync(
+        IEnumerable<SymbolNode> seeds,
+        IReadOnlyList<ReachableNode> reached,
+        HashSet<string> testMethodIds,
+        CancellationToken cancellationToken)
+    {
+        var found = new Dictionary<string, TestThroughBase>(StringComparer.Ordinal);
+        var members = seeds.Select(static s => new ReachableNode(s, 0))
+            .Concat(reached)
+            .Where(static r => r.Node.Kind is NodeKind.Method or NodeKind.Property or NodeKind.Event && r.Depth < TestsMaxHops)
+            .DistinctBy(static r => r.Node.Id, StringComparer.Ordinal)
+            .ToList();
+        var overrides = (await KeepFlaggedAsync(members, ["override"], cancellationToken).ConfigureAwait(false))
+            .Where(static r => r.Node.MemberFlags is not null) // a graph without flags can't tell an override
+            .ToList();
+        if (overrides.Count == 0)
+        {
+            return found;
+        }
+
+        // Most overrides are not in test classes: look only at those whose class has tests, here or in its family.
+        // Asked from the side of the overrides: a solution has thousands of tests.
+        var typeOf = await ContainersOfAsync(overrides.Select(static r => r.Node.Id), cancellationToken).ConfigureAwait(false);
+        var related = await InheritanceAsync(typeOf.Values, EdgeDirection.Outgoing, cancellationToken).ConfigureAwait(false);
+        related.UnionWith(await InheritanceAsync(typeOf.Values, EdgeDirection.Incoming, cancellationToken).ConfigureAwait(false));
+        var typeOfTest = (await _store.GetEdgesAsync(related, EdgeDirection.Outgoing, RelationshipKind.Contains, cancellationToken).ConfigureAwait(false))
+            .Where(e => testMethodIds.Contains(e.TargetId))
+            .ToDictionary(static e => e.TargetId, static e => e.SourceId, StringComparer.Ordinal);
+        var testTypes = typeOfTest.Values.ToHashSet(StringComparer.Ordinal);
+        var withTests = await InheritanceAsync(testTypes, EdgeDirection.Outgoing, cancellationToken).ConfigureAwait(false);
+        withTests.UnionWith(await InheritanceAsync(testTypes, EdgeDirection.Incoming, cancellationToken).ConfigureAwait(false));
+
+        var walks = new Dictionary<string, IReadOnlyDictionary<string, ReachableNode>>(StringComparer.Ordinal);
+        foreach (var member in overrides.OrderBy(static r => r.Depth).ThenBy(static r => r.Node.Id, StringComparer.Ordinal))
+        {
+            if (!typeOf.TryGetValue(member.Node.Id, out var type) || !withTests.Contains(type))
+            {
+                continue;
+            }
+
+            var bases = await SeedImplementedMembersAsync(member.Node, new(StringComparer.Ordinal), cancellationToken).ConfigureAwait(false);
+            var family = await InheritanceAsync([type], EdgeDirection.Outgoing, cancellationToken).ConfigureAwait(false);
+            family.UnionWith(await InheritorsOfMemberAsync(member.Node, type, cancellationToken).ConfigureAwait(false));
+            foreach (var baseMember in bases.Where(static b => !b.OnInterface).Select(static b => b.Member))
+            {
+                if (!walks.TryGetValue(baseMember.Id, out var walk))
+                {
+                    walk = (await _store.TraverseAsync(baseMember.Id, EdgeDirection.Incoming, TestsMaxHops, ImpactTraversalCap, cancellationToken).ConfigureAwait(false))
+                        .ToDictionary(static r => r.Node.Id, StringComparer.Ordinal);
+                    walks[baseMember.Id] = walk;
+                }
+
+                foreach (var test in walk.Values)
+                {
+                    int hops = member.Depth + test.Depth;
+                    if (hops <= TestsMaxHops
+                        && typeOfTest.TryGetValue(test.Node.Id, out var testType)
+                        && family.Contains(testType)
+                        && (!found.TryGetValue(test.Node.Id, out var known) || hops < known.Test.Depth))
+                    {
+                        found[test.Node.Id] = new TestThroughBase(test with { Depth = hops }, member, baseMember, walk);
+                    }
+                }
+            }
+        }
+
+        return found;
+    }
+
+    /// <summary>The types themselves and all they derive from (outgoing), or all that derive from them (incoming).</summary>
+    private async Task<HashSet<string>> InheritanceAsync(IEnumerable<string> typeIds, EdgeDirection direction, CancellationToken cancellationToken)
+    {
+        var all = typeIds.ToHashSet(StringComparer.Ordinal);
+        List<string> next = [.. all];
+        while (next.Count > 0)
+        {
+            var edges = await _store.GetEdgesAsync(next, direction, RelationshipKind.Inherits, cancellationToken).ConfigureAwait(false);
+            next = [.. edges.Select(e => direction == EdgeDirection.Outgoing ? e.TargetId : e.SourceId).Where(all.Add)];
+        }
+
+        return all;
+    }
+
+    /// <summary>The types that derive from <paramref name="typeId"/> and have its member, not an override of their own.</summary>
+    private async Task<HashSet<string>> InheritorsOfMemberAsync(SymbolNode member, string typeId, CancellationToken cancellationToken)
+    {
+        var all = new HashSet<string>(StringComparer.Ordinal);
+        List<string> next = [typeId];
+        while (next.Count > 0)
+        {
+            var edges = await _store.GetEdgesAsync(next, EdgeDirection.Incoming, RelationshipKind.Inherits, cancellationToken).ConfigureAwait(false);
+            next = [];
+            foreach (var type in await _store.GetNodesByIdsAsync(edges.Select(static e => e.SourceId), cancellationToken).ConfigureAwait(false))
+            {
+                bool own = (await MembersOfAsync(type.Id, cancellationToken).ConfigureAwait(false))
+                    .Any(m => m.Kind == member.Kind
+                        && string.Equals(m.Name, member.Name, StringComparison.Ordinal)
+                        && ParameterCount(m.Fqn) == ParameterCount(member.Fqn));
+                if (!own && all.Add(type.Id))
+                {
+                    next.Add(type.Id);
+                }
+            }
+        }
+
+        return all;
+    }
+
+    /// <summary>
+    /// How <paramref name="test"/> reaches the symbol, as text: <c> — via OrderBookTests.PlaceTwo()</c>. Empty for
+    /// a test that uses the symbol directly. For a test that gets there <paramref name="through"/> a base member,
+    /// the override stands in the place of that member: it is what runs.
     /// </summary>
     private async Task<string> ViaPathAsync(
         ReachableNode test,
+        TestThroughBase? through,
         IReadOnlyDictionary<string, ReachableNode> reached,
         IReadOnlyDictionary<string, SymbolNode> seeds,
         IReadOnlyList<SymbolNode> matches,
         CancellationToken cancellationToken)
     {
         var asked = matches.Select(static m => m.Id).ToHashSet(StringComparer.Ordinal);
+        List<SymbolNode> path;
+        if (through is null)
+        {
+            path = await PathAsync(test, reached, seeds, asked, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            path = await PathAsync(through.Walk[test.Node.Id], through.Walk, NoSeeds, [through.BaseMember.Id], cancellationToken).ConfigureAwait(false);
+            if (!asked.Contains(through.Override.Node.Id))
+            {
+                path.Add(through.Override.Node);
+            }
+
+            if (through.Override.Depth > 0)
+            {
+                path.AddRange(await PathAsync(through.Override, reached, seeds, asked, cancellationToken).ConfigureAwait(false));
+            }
+        }
+
+        return path.Count == 0 ? string.Empty : " — via " + string.Join(" → ", path.Select(static n => ShortMemberName(n.Fqn)));
+    }
+
+    private static readonly Dictionary<string, SymbolNode> NoSeeds = [];
+
+    /// <summary>
+    /// The members between <paramref name="test"/> and what was asked for, each one hop nearer, plus — when the
+    /// walk ended on a member of the asked type rather than on the type itself — that member. Computed only for
+    /// the tests on the page: one edge read per hop.
+    /// </summary>
+    private async Task<List<SymbolNode>> PathAsync(
+        ReachableNode test,
+        IReadOnlyDictionary<string, ReachableNode> reached,
+        IReadOnlyDictionary<string, SymbolNode> seeds,
+        HashSet<string> asked,
+        CancellationToken cancellationToken)
+    {
         var path = new List<SymbolNode>();
         var current = test;
         while (current is not null)
@@ -265,7 +433,7 @@ public sealed partial class SlnmapQueries
             }
         }
 
-        return path.Count == 0 ? string.Empty : " — via " + string.Join(" → ", path.Select(static n => ShortMemberName(n.Fqn)));
+        return path;
     }
 
     /// <summary>
