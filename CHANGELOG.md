@@ -2,9 +2,10 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
-## Unreleased
+## 0.27.0
 
-The graph's schema is version 5: run `slnmap analyze`, `analyze-ts` and `link` once. Needs a new slnmap-ts for the frontend half.
+The caller lists name every line, not only the first of each member. Ships with slnmap-ts 0.10.0. The graph's schema is version 5: run
+`slnmap analyze`, `analyze-ts` and `link` once.
 
 ### Fixed
 
@@ -15,6 +16,9 @@ The graph's schema is version 5: run `slnmap analyze`, `analyze-ts` and `link` o
 - `find_usages` with `context` shows the code around every one of those lines, and a member that both changes and reads a value says
   which lines only read it: `:25,27 Orders.Close [writes] [reads at 23,26]`.
 - After an edit that removes one of the calls, the other ones keep their lines.
+- **`find_tests_for_symbol` finds tests that share their steps in a base class**: the test calls a method of the base, and that one
+  calls the member the test class overrides. Nothing pointed at the override, so neither it nor the code it calls had a test. Only the
+  tests that run with that override are listed, not those of the classes next to it.
 
 ## 0.26.0
 
