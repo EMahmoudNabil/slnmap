@@ -2,6 +2,31 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
+## 0.28.0
+
+From a diff to what it reaches. Works with slnmap-ts 0.10.0 and with a graph of 0.27.0: no new `analyze` is needed.
+
+### Added
+
+- **`slnmap changes`, and the MCP tool `changes`**: what the edits of the work tree reach, without naming a symbol. Git tells which
+  lines differ, the graph which symbols they are in, and from those come the endpoints, the frontend calls, the route pages and the
+  test files, nearest first. Without a base it is the uncommitted changes, untracked files included; with `--base main` everything
+  since the branch left it. `--json` gives a script every list in full.
+  - A changed line counts for the member it is in, an attribute (over several lines too) for what it stands on, what is chained to a
+    registration for the endpoint, a constructor for its type. Comments and blank lines count for nothing.
+  - A changed test is marked, a changed test helper gives the tests that use it, and a symbol that was deleted since the graph was
+    built is followed from where it was.
+  - A file that could not be followed is named with the reason: not source code, not in the graph, changed only outside every symbol.
+  - A solution and a frontend in two repositories are compared each with its own base.
+
+  Measured on the last 60 commits of the two repositories of a large private solution, against the tests those commits changed
+  themselves: in the commits whose files are still as the commit left them it lists 33 of 34 test files of the backend and 31 of 32 of
+  the frontend. Half of the answers take less than half a second, the slowest took 3 seconds.
+
+### Changed
+
+- `slnmap serve` offers seven tools by default instead of six: `changes` is one of them.
+
 ## 0.27.0
 
 The caller lists name every line, not only the first of each member. Ships with slnmap-ts 0.10.0. The graph's schema is version 5: run

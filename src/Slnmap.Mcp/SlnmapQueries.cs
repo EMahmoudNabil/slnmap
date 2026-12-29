@@ -341,88 +341,9 @@ public sealed partial class SlnmapQueries
             return await PerOverloadAsync(resolved, offset, name => ImpactAnalysisAsync(name, 0, cancellationToken)).ConfigureAwait(false) ?? notFound;
         }
 
-        // Seeds are the nodes we traverse dependents from. `changing` is the API surface actually
-        // being modified (it is the change, not something impacted by it) and is removed at the end.
-        var seeds = matches.ToDictionary(n => n.Id, n => n, StringComparer.Ordinal);
-        var changing = new HashSet<string>(matches.Select(m => m.Id), StringComparer.Ordinal);
         int impactDepth = matches.All(m => IsFrontendKind(m.Kind) && m.Kind != NodeKind.FrontendModule) ? FrontendImpactDepth : ImpactDepth;
-        var implementers = new List<SymbolNode>();
-        var contracts = new List<BaseMember>();
-        foreach (var target in matches)
-        {
-            if (target.Kind is NodeKind.Class or NodeKind.Record or NodeKind.Struct)
-            {
-                // Callers name a type's members, or hold the interface it implements, far more often
-                // than they name the type: an injected service would otherwise reach nothing.
-                foreach (var member in await MembersOfAsync(target.Id, cancellationToken).ConfigureAwait(false))
-                {
-                    seeds[member.Id] = member;
-                    changing.Add(member.Id);
-
-                    // The members of a nested type are here too; those look up their own type.
-                    bool own = member.Fqn.StartsWith($"{target.Fqn}.{member.Name}", StringComparison.Ordinal);
-                    contracts.AddRange(await SeedImplementedMembersAsync(member, seeds, cancellationToken, own ? target : null).ConfigureAwait(false));
-                }
-            }
-            else if (target.Kind == NodeKind.Interface)
-            {
-                await ExpandInterfaceTypeAsync(target, seeds, changing, implementers, cancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                // An interface member: its concrete implementations/overrides also break on a change.
-                await ExpandInterfaceMembersAsync(target, seeds, implementers, cancellationToken).ConfigureAwait(false);
-                contracts.AddRange(await SeedImplementedMembersAsync(target, seeds, cancellationToken).ConfigureAwait(false));
-            }
-        }
-
-        // One walk from all seeds: shortest depth from any of them, and a type with a hundred members
-        // costs one query, not a hundred.
-        var walked = await _store.TraverseAsync(seeds.Keys.ToList(), EdgeDirection.Incoming, impactDepth, ImpactTraversalCap, cancellationToken).ConfigureAwait(false);
-        bool capped = walked.Count >= ImpactTraversalCap; // totals below are then a lower bound
-        var impacted = walked.ToDictionary(static r => r.Node.Id, StringComparer.Ordinal);
-
-        // The implementing members themselves are impacted (they must change with the interface).
-        foreach (var member in implementers)
-        {
-            impacted.TryAdd(member.Id, new ReachableNode(member, 1));
-        }
-
-        // A mediator handler is called through its request type, never directly: continue from the request.
-        // The same holds for a class member reached on the way whose callers hold its interface. Each hop can
-        // expose the next one, so repeat until nothing new appears (bounded: a huge blast radius needs no more).
-        int viaRequests = 0;
-        var checkedForRequests = new HashSet<string>(StringComparer.Ordinal);
-        var checkedForContracts = new HashSet<string>(StringComparer.Ordinal);
-        var writtenSince = new WrittenPath();
-        for (int round = 0; round < MaxIndirectRounds && impacted.Count <= IndirectExpansionCap; round++)
-        {
-            int before = impacted.Count;
-            await FollowWrittenLinesAsync(matches, seeds.Values, impacted, changing, impactDepth, writtenSince, cancellationToken).ConfigureAwait(false);
-            viaRequests += await FollowMediatorRequestsAsync(matches, impacted, checkedForRequests, cancellationToken).ConfigureAwait(false);
-            await FollowImplementedMembersAsync(impacted, changing, checkedForContracts, cancellationToken).ConfigureAwait(false);
-            if (impacted.Count == before)
-            {
-                break;
-            }
-        }
-
-        // The depth of the C# side ends about where the frontend begins: go on from the calls to the pages.
-        var calls = impacted.Values.Where(static r => r.Node.Kind == NodeKind.FrontendCallSite).ToDictionary(static r => r.Node.Id, static r => r.Depth, StringComparer.Ordinal);
-        if (calls.Count is > 0 and <= ImpactCallsFollowed && impacted.Count <= IndirectExpansionCap)
-        {
-            int nearest = calls.Values.Min();
-            foreach (var reached in await _store.TraverseAsync(calls.Keys, EdgeDirection.Incoming, FrontendImpactDepth, ImpactTraversalCap, cancellationToken).ConfigureAwait(false))
-            {
-                impacted.TryAdd(reached.Node.Id, reached with { Depth = nearest + reached.Depth });
-            }
-        }
-
-        // The symbols under change (the interface and its own members) are not their own dependents.
-        foreach (var id in changing)
-        {
-            impacted.Remove(id);
-        }
+        var walk = await WalkImpactAsync(matches, impactDepth, WalkLimits.OfOneSymbol, cancellationToken).ConfigureAwait(false);
+        var (seeds, impacted, implementers, contracts, writtenSince) = (walk.Seeds, walk.Impacted, walk.Implementers, walk.Contracts, walk.WrittenSince);
 
         string targetLabel = matches.Count == 1
             ? $"{matches[0].Kind} {matches[0].Fqn}"
@@ -439,7 +360,7 @@ public sealed partial class SlnmapQueries
         var attributor = ProjectAttributor.From(await _store.GetNodesByKindAsync(NodeKind.Project, cancellationToken).ConfigureAwait(false));
 
         var builder = new StringBuilder();
-        string countSuffix = capped ? "+ (traversal capped; totals are a lower bound)" : string.Empty;
+        string countSuffix = walk.Capped ? "+ (traversal capped; totals are a lower bound)" : string.Empty;
         builder.AppendLine($"Impact of changing {targetLabel}: {all.Count}{countSuffix} dependent symbol(s).");
         if (offset > 0)
         {
@@ -465,9 +386,9 @@ public sealed partial class SlnmapQueries
         }
 
         AppendWrittenPath(builder, writtenSince);
-        if (viaRequests > 0)
+        if (walk.ViaRequests > 0)
         {
-            builder.AppendLine($"Continues through {viaRequests} mediator request type(s): handler -> request -> its senders (by the handler's IRequestHandler<TRequest> base).");
+            builder.AppendLine($"Continues through {walk.ViaRequests} mediator request type(s): handler -> request -> its senders (by the handler's IRequestHandler<TRequest> base).");
         }
 
         var inTests = _style.ShowCode ? await TestCodeFilterAsync(cancellationToken).ConfigureAwait(false) : static _ => false;

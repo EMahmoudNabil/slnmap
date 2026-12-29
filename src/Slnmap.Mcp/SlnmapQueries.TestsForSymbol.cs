@@ -170,7 +170,7 @@ public sealed partial class SlnmapQueries
         return builder.ToString().TrimEnd();
     }
 
-    private static string HopsLabel(int hops) => hops == 1 ? "1 hop" : $"{hops.ToString(CultureInfo.InvariantCulture)} hops";
+    internal static string HopsLabel(int hops) => hops == 1 ? "1 hop" : $"{hops.ToString(CultureInfo.InvariantCulture)} hops";
 
     private static string SaturatedNote() =>
         $"note: the walk stopped at {ImpactTraversalCap.ToString("N0", CultureInfo.InvariantCulture)} dependents (nearest first); tests farther away may be missing.";

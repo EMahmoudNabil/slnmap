@@ -288,16 +288,16 @@ public sealed class McpStdioErrorShapeTests : IClassFixture<AnalyzedFixtureGraph
     [InlineData(true, "--full", "--tools", "all")]
     [InlineData(false, "--full", "--tools", "core")]
     [InlineData(false, "--tools", "core")]
-    public async Task Scripts_ThatReadFullAnswers_KeepEveryTool_UnlessTheyAskForTheSix(bool every, params string[] options)
+    public async Task Scripts_ThatReadFullAnswers_KeepEveryTool_UnlessTheyAskForTheCoreOnes(bool every, params string[] options)
     {
         using var server = StartServer(_fixture.Store.DatabasePath, options);
         await server.InitializeAsync();
         Assert.Equal(every ? AllTools : McpServerHost.CoreTools.Order(StringComparer.Ordinal), (await server.ToolNamesAsync()).Order(StringComparer.Ordinal));
     }
 
-    /// <summary>An agent that has only the six must not be sent to one of the others without being told where it is.</summary>
+    /// <summary>An agent that has only the core tools must not be sent to one of the others without being told where it is.</summary>
     [Fact]
-    public void WhatTheSixSayAboutThemselves_NamesNoToolThatIsNotOffered()
+    public void WhatTheCoreToolsSayAboutThemselves_NamesNoToolThatIsNotOffered()
     {
         var others = AllTools.Except(McpServerHost.CoreTools).ToList();
         Assert.Equal(14, others.Count);

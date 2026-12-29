@@ -1059,7 +1059,7 @@ var fullOutputOption = new Option<bool>("--full")
 
 var toolsOption = new Option<string>("--tools")
 {
-    Description = "Which tools to offer: 'core' (the six for daily work; an agent pays for every tool definition on every request) or 'all'. " +
+    Description = "Which tools to offer: 'core' (the seven for daily work; an agent pays for every tool definition on every request) or 'all'. " +
         "Default: 'core', and 'all' with --full.",
 };
 toolsOption.AcceptOnlyFromAmong("core", "all");
@@ -1575,6 +1575,79 @@ checkCommand.SetAction(async (parseResult, cancellationToken) =>
     return fails ? 1 : 0;
 });
 
+var changesBaseOption = new Option<string?>("--base")
+{
+    Description = "Branch, tag or commit to compare with: everything since HEAD left it, uncommitted changes included. Default: the uncommitted changes.",
+};
+var changesJsonOption = new Option<bool>("--json")
+{
+    Description = "Print everything as JSON, for a script: every list in full, paths absolute.",
+};
+var changesCommand = new Command(
+    "changes",
+    "What the changes of the work tree reach: the changed symbols, and from them the endpoints, route pages and test files. " +
+    "Exit 0 = answered, 2 = it could not be told.")
+{
+    dbOption,
+    changesBaseOption,
+    changesJsonOption,
+};
+changesCommand.SetAction(async (parseResult, cancellationToken) =>
+{
+    await using var graphStore = new SqliteGraphStore(parseResult.GetRequiredValue(dbOption));
+    if (!File.Exists(graphStore.DatabasePath))
+    {
+        Console.Error.WriteLine(Palette.Err.Error($"No graph at {graphStore.DatabasePath}."));
+        Console.Error.WriteLine(Palette.Err.Label("Run 'slnmap analyze <solution>' (and 'slnmap analyze-ts <frontend-root>' for the frontend) first."));
+        return 2;
+    }
+
+    string? baseRef = parseResult.GetValue(changesBaseOption);
+    ChangeImpact? impact;
+    string? problem;
+    try
+    {
+        await graphStore.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        if (OlderSchemaMessage(await graphStore.GetMetaAsync(cancellationToken).ConfigureAwait(false), "changes") is { } olderSchema)
+        {
+            Console.Error.WriteLine(Palette.Err.Error(olderSchema));
+            return 2;
+        }
+
+        // The places of the graph are moved to where they are in the files now: the lines git names are those.
+        await using var store = new LiveGraphStore(graphStore);
+        using var reads = store.KeepOpen();
+        await store.RefreshAsync(cancellationToken).ConfigureAwait(false);
+        (impact, problem) = await new SlnmapQueries(store).ReadChangeImpactAsync(new GitCommandReader(), baseRef, cancellationToken).ConfigureAwait(false);
+    }
+    catch (Exception e) when (e is not OperationCanceledException)
+    {
+        Console.Error.WriteLine(Palette.Err.Error($"The graph could not be read: {e.Message}"));
+        return 2;
+    }
+
+    if (impact is null)
+    {
+        Console.Error.WriteLine(Palette.Err.Error(problem!));
+        return 2;
+    }
+
+    if (parseResult.GetValue(changesJsonOption))
+    {
+        Console.WriteLine(impact.ToJson());
+        return 0;
+    }
+
+    if (impact.Note is { } note)
+    {
+        Console.WriteLine(note);
+        Console.WriteLine();
+    }
+
+    Console.WriteLine(impact.Describe(baseRef));
+    return 0;
+});
+
 var rootCommand = new RootCommand("Slnmap — maps a .NET solution into a queryable code graph.")
 {
     analyzeCommand,
@@ -1582,6 +1655,7 @@ var rootCommand = new RootCommand("Slnmap — maps a .NET solution into a querya
     analyzeTsCommand,
     linkCommand,
     checkCommand,
+    changesCommand,
     watchCommand,
     serveCommand,
     statusCommand,

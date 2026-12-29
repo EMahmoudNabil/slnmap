@@ -11,7 +11,7 @@ namespace Slnmap.Core.Provenance;
 /// and the dirty flag needs git's index comparison anyway. Every failure — git missing, not a
 /// repository, no commit yet, a timeout — is a <see langword="null"/> result, never an exception.
 /// </summary>
-public sealed class GitCommandReader : IGitReader
+public sealed partial class GitCommandReader : IGitReader
 {
     /// <summary>Ceiling for <c>git rev-parse</c>, which reads a handful of files: anything near it means a hung git.</summary>
     public static readonly TimeSpan RevParseTimeout = TimeSpan.FromSeconds(3);

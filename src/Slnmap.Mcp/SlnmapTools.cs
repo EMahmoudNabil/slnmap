@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using ModelContextProtocol.Server;
+using Slnmap.Core.Provenance;
 using Slnmap.Core.Storage;
 
 namespace Slnmap.Mcp;
@@ -154,6 +155,18 @@ public static class SlnmapTools
         [Description("Zero-based position to start listing from; the previous page's output names it. Default 0.")] int offset = 0,
         CancellationToken cancellationToken = default)
         => new SlnmapQueries(store).GetTypeHierarchyAsync(fqn, direction, depth, offset, cancellationToken);
+
+    [McpServerTool(Name = "changes")]
+    [Description(
+        "What your edits reach: git tells which lines differ, the graph which symbols they are in, and from those the " +
+        "endpoints, the route pages and the test files, nearest first. Ask it after an edit for the tests to run, and " +
+        "before a review for what a branch touches. Without base: the uncommitted changes. With base: everything " +
+        "since the branch left it, uncommitted changes included. Example: {\"base\": \"origin/main\"}")]
+    public static Task<string> Changes(
+        IGraphStore store,
+        [Description("Branch, tag or commit to compare with. Leave it out for the uncommitted changes.")] string? @base = null,
+        CancellationToken cancellationToken = default)
+        => new SlnmapQueries(store).ChangesAsync(new GitCommandReader(), @base, cancellationToken);
 
     [McpServerTool(Name = "find_tests_for_symbol")]
     [Description(

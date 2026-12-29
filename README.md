@@ -64,7 +64,7 @@ That's it. Ask your agent an architecture question and it will call Slnmap.
 
 ## What you can ask
 
-The server has twenty read-only tools. It offers the six for daily work; `slnmap serve --tools all` offers every one. A fully qualified name always works; a shorter one
+The server has twenty-one read-only tools. It offers the seven for daily work; `slnmap serve --tools all` offers every one. A fully qualified name always works; a shorter one
 (`Repo.Get`, `Order`) works when it can only mean one symbol. Results are paged and counts-first. (A note the tools also carry: an FQN does not reveal whether a member is an explicit
 interface implementation.)
 
@@ -74,6 +74,7 @@ interface implementation.)
 | `explain` | "How does `PUT /api/basket/{id}` work, from the page to the handler's code?" "Which endpoints under `/api/basket/*` have no permission?" "How is `Order` stored?" |
 | `get_dependencies` | "What does `CartController.Index` depend on?" |
 | `impact_analysis` | "What breaks if I change `IBasketService`?" |
+| `changes` | "What do my edits reach, and which tests should I run?" "What does this branch touch since it left `main`?" |
 | `get_architecture_overview` | "Show me the projects and how they depend on each other." |
 | `find_usages` | "Where is `BasketService.GetBasket` used?" |
 | `find_implementations` | "Who implements `IBasketService` / overrides this virtual member?" |
@@ -136,8 +137,8 @@ names them), and parameter types without their namespace. The rows of `find_usag
 of code they point at, and tests are listed (or counted) apart from production code.
 `slnmap serve --full` prints names and paths in full and leaves the code out, for scripts that read the answers.
 
-Every tool definition is sent with every request an agent makes, used or not. So the server offers six unless asked:
-`find_symbol`, `find_usages`, `impact_analysis`, `find_implementations`, `find_endpoint`, `explain`. For the others
+Every tool definition is sent with every request an agent makes, used or not. So the server offers seven unless asked:
+`find_symbol`, `find_usages`, `impact_analysis`, `changes`, `find_implementations`, `find_endpoint`, `explain`. For the others
 register it with `slnmap serve --tools all`. With `--full`, which is for scripts, every tool is offered.
 Claude Code (2.1.285 or later) has `explain`, `find_usages` and `impact_analysis` from the start and finds the others by a search.
 
@@ -156,6 +157,7 @@ signature copied from the code or a place in a file (`src/Repo.cs:42`). When sev
 | `get_type_hierarchy` | `fqn` *(required)*, `direction` *(optional: `up`/`down`/`both`, default `both`)*, `depth` *(optional, 1–10, default 5)*, `offset` *(optional, default 0)* | Base and/or derived type tree as an indented text tree. Going up, base types and interfaces from packages or the framework appear as `[external]` lines (`[unresolved]` when the project isn't restored). |
 | `get_project_dependencies` | `project` *(optional, default `all`)* | Project-to-project reference map with cross-project reference counts and a hotspot line. |
 | `impact_analysis` | `fqn` *(required)*, `offset` *(optional, default 0)* | Every symbol that transitively depends on the given one (depth 5; 30 for a React component or hook) — counts first, then nearest-first, 100 per call. A type includes the callers of its members. Continues through the interface member a method implements and from a mediator handler to the senders of its request; endpoints (on a long answer) and Next.js route pages get their own list. On a property or field, a separate section (never counted as dependents) lists DTO members a Mapster / AutoMapper mapping may fill by name. |
+| `changes` | `base` *(optional: a branch, tag or commit)* | What the edits of the work tree reach. Git tells which lines differ (uncommitted and untracked files included), the graph which symbols they are in, and from those come the endpoints, the frontend calls, the route pages and the test files, nearest first, through interfaces, base members and mediator requests. With `base`: everything since the branch left it (`git merge-base`). A changed attribute counts for what it stands on, a changed constructor for its type; comments and blank lines count for nothing. A changed test is marked, a changed test helper gives the tests that use it, a symbol that was deleted is followed from where it was, and every file that could not be followed is named with the reason. Works over two repositories when the frontend has its own. |
 | `find_tests_for_symbol` | `fqn` *(required)*, `offset` *(optional, default 0)* | Test methods (`[Fact]`/`[Theory]`, `[Test]`/`[TestCase]`/`[TestCaseSource]`, `[TestMethod]`/`[DataTestMethod]`) that transitively exercise a symbol (up to 5 hops), nearest first: each with its hop count, file:line and the helpers it goes through (`via …`) — helpers and test-class constructors are never listed as tests. On a type, tests that call its members or read a field/property of that type count. 60 per call, with the exact total, a count per distance and the `offset` of the next page. A graph with no test attributes falls back to every member of a project whose name contains "Test", and says so. |
 | `find_circular_dependencies` | `scope` *(optional: `project`/`namespace`, default `project`)* | Dependency cycles reported as path chains, worst offenders first. |
 | `list_endpoints` | `verb` *(optional: `GET`/`POST`/`PUT`/`DELETE`/`PATCH`)*, `prefix` *(optional route prefix, e.g. `/api/sellers`)*, `offset` *(optional, default 0)* | HTTP endpoints (Minimal APIs + attribute-routed controllers) grouped by project: `VERB /route → handler — file:line`; 100 per call, with the exact total and the `offset` of the next page; unresolved registrations and conventionally-routed controllers disclosed in trailing notes. |
@@ -181,14 +183,15 @@ slnmap update                    # bring the graph up to the edited C# files, in
 slnmap analyze-ts <frontend>     # add TypeScript/React frontend HTTP call sites to the same graph
 slnmap link                      # join frontend call sites to the C# endpoints they hit
 slnmap check                     # CI gate: fail on new orphan frontend calls, project cycles, unrestored projects
+slnmap changes                   # what your edits (or, with --base main, the whole branch) reach, and which tests to run
 slnmap watch <solution>          # analyze once, then keep a warm workspace and re-analyze on save
-slnmap serve                     # serve the graph to MCP clients over stdio (--tools all: every tool, not only the six for daily work; --auto-update: run 'update' by itself; --full: absolute paths, qualified parameter types)
+slnmap serve                     # serve the graph to MCP clients over stdio (--tools all: every tool, not only the seven for daily work; --auto-update: run 'update' by itself; --full: absolute paths, qualified parameter types)
 slnmap status                    # show node/edge counts, when it was last analyzed, and the commit it was built from
 slnmap viz                       # export the graph as a self-contained interactive HTML file
 slnmap doctor                    # check the environment can run Slnmap
 ```
 
-These ten verbs are the whole CLI. Symbol, usage, and impact querying is MCP-only — there is no
+These eleven verbs are the whole CLI. Apart from `changes`, querying is MCP-only — there is no
 `find`/`usages`/`impact` command; connect an MCP client to `slnmap serve` to query the graph.
 
 `--db <path>` selects the database file (default `slnmap.db`). `analyze` and `watch` also take
@@ -385,6 +388,37 @@ impact_analysis("BasketController.UpdateQuantities"):
 Change the handler, see the exact React call sites that break — one graph, zero guessing.
 Re-run `slnmap link` after `analyze` or `analyze-ts` changes the graph — a one-line note appears
 on both when the stored links may be stale.
+
+## What a change reaches (`changes`)
+
+`slnmap changes` starts from git instead of from a name: it takes the lines that differ, finds the symbols they are in, and
+follows those to the endpoints, the route pages and the test files, nearest first. The same answer is an MCP tool.
+
+```console
+slnmap changes                  # the uncommitted changes, untracked files included
+slnmap changes --base main      # everything since the branch left main, uncommitted changes included
+slnmap changes --base main --json   # for a script: every list in full, absolute paths
+```
+
+```
+Changes since the branch left 'main' (shop at 5fc3e7bb816f), uncommitted ones included: 2 file(s), 2 symbol(s) of the graph.
+Changed symbols (2):
+  src/Basket/BasketService.cs:48 BasketService.AddItemToBasket
+  src/Basket/BasketRules.cs:12 BasketRules
+Endpoints reached, nearest first (1):
+  PUT /api/basket/{id}
+Frontend calls reached: 1.
+Route pages reached, nearest first (1):
+  src/app/basket/page.tsx
+Test files, nearest first (2):
+  tests/Shop.Tests/BasketServiceTests.cs (6 test(s), 1 hop)
+  tests/Shop.Tests/BasketRulesTests.cs (3 test(s), 1 hop) [changed]
+```
+
+It needs no new graph after each edit: places are moved to where they are in the files now. A file that is newer than the graph is
+named as not followed. The list of tests is those that call or refer to the change, up to 5 steps away. A test that reads a
+changed text or configuration file, or talks to the code over HTTP only, is not in it, so it does not replace the full run before a
+release. Exit 0 = answered, 2 = it could not be told (no graph, no repository, no such base).
 
 ## CI gate (`check`)
 
