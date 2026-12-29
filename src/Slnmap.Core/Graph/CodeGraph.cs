@@ -157,7 +157,7 @@ public sealed partial class CodeGraph
 
         foreach (var edge in _edges)
         {
-            if (!other._edges.TryGetValue(edge, out var match) || match.Location != edge.Location || match.IsImplicit != edge.IsImplicit)
+            if (!other._edges.TryGetValue(edge, out var match) || !match.HasSameReferences(edge))
             {
                 return false;
             }

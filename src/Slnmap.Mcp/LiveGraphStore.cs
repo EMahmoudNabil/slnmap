@@ -228,14 +228,14 @@ public sealed class LiveGraphStore : IGraphStore
             {
                 moved.Add(edge);
             }
-            else if (lines.Offset(location.SpanStart) is { } at)
+            else if (edge.MoreSpans.All(at => lines.Offset(at) is not null) && lines.Offset(location.SpanStart) is { } at)
             {
-                moved.Add(edge with { Location = location with { SpanStart = at } });
+                moved.Add(edge with { Location = location with { SpanStart = at }, MoreSpans = [.. edge.MoreSpans.Select(m => lines.Offset(m)!.Value)] });
             }
             else
             {
                 edited.Add((edge, moved.Count));
-                moved.Add(edge with { Location = null });
+                moved.Add(edge with { Location = null, MoreSpans = [] });
             }
         }
 
@@ -244,7 +244,7 @@ public sealed class LiveGraphStore : IGraphStore
             return moved;
         }
 
-        // The line of the reference was edited: it is still there when the code that made it still names the target.
+        // The line of a reference was edited: it is still there when the code that made it still names the target.
         var ends = (await GetNodesByIdsAsync(edited.SelectMany(static e => new[] { e.Edge.SourceId, e.Edge.TargetId }).Distinct(), cancellationToken).ConfigureAwait(false))
             .ToDictionary(static n => n.Id, StringComparer.Ordinal);
         var deleted = new HashSet<int>();
@@ -256,22 +256,31 @@ public sealed class LiveGraphStore : IGraphStore
                 continue;
             }
 
-            if (WrittenName(target) is not { } name)
+            // The other lines first: what an edit did to one reference says nothing about the rest.
+            var lines = LinesOf(location.FilePath)!;
+            string? name = WrittenName(target);
+            int[] still = [.. edge.Locations.Select(l => lines.Offset(l.SpanStart) ?? (name is null ? -1 : lines.IndexInReplacement(name, l.SpanStart))).Where(static at => at >= 0).Distinct().Order()];
+            if (still.Length > 0)
+            {
+                moved[index] = edge with { Location = location with { SpanStart = still[0] }, MoreSpans = still[1..] };
+                continue;
+            }
+
+            if (name is null)
             {
                 continue;
             }
 
-            // In what replaced the line first: the code around it can be there under another name.
-            var lines = LinesOf(location.FilePath)!;
-            int found = lines.IndexInReplacement(name, location.SpanStart);
-            if (found < 0 && source.Span is { } within && within != Gone && string.Equals(source.FilePath, location.FilePath, StringComparison.Ordinal))
+            // None of them is left: the code around them can be there under another name.
+            int found = -1;
+            if (source.Span is { } within && within != Gone && string.Equals(source.FilePath, location.FilePath, StringComparison.Ordinal))
             {
                 found = lines.IndexOfReference(name, within);
             }
 
             if (found >= 0)
             {
-                moved[index] = edge with { Location = location with { SpanStart = found } };
+                moved[index] = edge with { Location = location with { SpanStart = found }, MoreSpans = [] };
             }
             else if (!edge.IsImplicit && target.Kind is NodeKind.Method or NodeKind.Property or NodeKind.Field or NodeKind.EnumMember)
             {

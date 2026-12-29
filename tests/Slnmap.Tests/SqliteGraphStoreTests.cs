@@ -44,7 +44,7 @@ public sealed class SqliteGraphStoreTests : IDisposable
         Assert.Equal(0, stats.EdgeCount);
 
         var meta = await store.GetMetaAsync();
-        Assert.Equal("4", meta[MetaKeys.SchemaVersion]); // schema v4: implicit edge marks
+        Assert.Equal("5", meta[MetaKeys.SchemaVersion]); // schema v5: every place of an edge
     }
 
     [Fact]
@@ -121,7 +121,7 @@ public sealed class SqliteGraphStoreTests : IDisposable
 
         var readMeta = await store.GetMetaAsync();
         Assert.Equal("X.sln", readMeta[MetaKeys.SolutionPath]);
-        Assert.Equal("4", readMeta[MetaKeys.SchemaVersion]); // schema v4: implicit edge marks
+        Assert.Equal("5", readMeta[MetaKeys.SchemaVersion]); // schema v5: every place of an edge
     }
 
     [Fact]
@@ -531,7 +531,7 @@ public sealed class SqliteGraphStoreTests : IDisposable
         var meta = await store.GetMetaAsync();
         Assert.Equal("new", meta[MetaKeys.LinkerLastRun]);
         Assert.Equal("Shop.sln", meta[MetaKeys.SolutionPath]);
-        Assert.Equal("4", meta[MetaKeys.SchemaVersion]); // never overwritten by a caller
+        Assert.Equal("5", meta[MetaKeys.SchemaVersion]); // never overwritten by a caller
         Assert.Equal("h1", (await store.GetFileHashesAsync())["OrdersHandler.cs"]);
     }
 
@@ -731,7 +731,7 @@ public sealed class SqliteGraphStoreTests : IDisposable
             [
                 new RelationshipEdge(place.Id, save.Id, RelationshipKind.Calls) { Location = new EdgeLocation("OrdersPart.cs", 12) }, // moved to the other part
                 new RelationshipEdge(audit.Id, save.Id, RelationshipKind.Calls) { Location = new EdgeLocation("Orders.cs", 300) },
-                new RelationshipEdge(audit.Id, save.Id, RelationshipKind.Calls) { Location = new EdgeLocation("Orders.cs", 250) }, // the earliest wins
+                new RelationshipEdge(audit.Id, save.Id, RelationshipKind.Calls) { Location = new EdgeLocation("Orders.cs", 250) }, // the earliest comes first
             ],
             NoMeta);
 
@@ -742,12 +742,12 @@ public sealed class SqliteGraphStoreTests : IDisposable
         }
 
         expected.AddEdge(new RelationshipEdge(place.Id, save.Id, RelationshipKind.Calls) { Location = new EdgeLocation("OrdersPart.cs", 12) });
-        expected.AddEdge(new RelationshipEdge(audit.Id, save.Id, RelationshipKind.Calls) { Location = new EdgeLocation("Orders.cs", 250) });
+        expected.AddEdge(new RelationshipEdge(audit.Id, save.Id, RelationshipKind.Calls) { Location = new EdgeLocation("Orders.cs", 250), MoreSpans = [300] });
         expected.AddEdge(referenced);
         var loaded = await store.LoadGraphAsync();
         Assert.True(expected.EdgesEqual(loaded));
         Assert.True(graph.FactsEqual(loaded)); // facts are not an edge replacement's to touch
-        Assert.Equal(1, await ExecutePragmaAsync($"SELECT COUNT(*) FROM edges WHERE kind = 'Calls' AND source_id = '{audit.Id}' AND file IS NULL AND span_start = 250;"));
+        Assert.Equal(1, await ExecutePragmaAsync($"SELECT COUNT(*) FROM edges WHERE kind = 'Calls' AND source_id = '{audit.Id}' AND file IS NULL AND span_start = 250 AND more_spans = '300';"));
         Assert.Equal(1, await ExecutePragmaAsync($"SELECT COUNT(*) FROM edges WHERE kind = 'Calls' AND source_id = '{place.Id}' AND file = 'OrdersPart.cs' AND span_start = 12;"));
 
         // A location that goes away is cleared, not kept from the previous run.

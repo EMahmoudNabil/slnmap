@@ -777,6 +777,7 @@ public sealed partial class SlnmapQueries
 
         // Who changes a value matters more than who reads it: those rows come first, at the line that writes.
         var writes = await WritesToAsync(matches, cancellationToken).ConfigureAwait(false);
+        var lineResolver = new LineResolver();
 
         string TagsOf(SymbolNode user)
         {
@@ -786,20 +787,19 @@ public sealed partial class SlnmapQueries
             string baseTag = baseOf.TryGetValue(user.Id, out var baseKind)
                 ? baseKind == RelationshipKind.Inherits ? " [inherits]" : " [implements]"
                 : frontendTag.GetValueOrDefault(user.Id, string.Empty);
-            string writeTag = writes.ContainsKey(user.Id) ? " [writes]" : string.Empty;
+            string writeTag = writes.TryGetValue(user.Id, out var write) ? $" [writes]{ReadsNote(write, firstReference.GetValueOrDefault(user.Id), lineResolver)}" : string.Empty;
             return (firstReference.GetValueOrDefault(user.Id) is { IsImplicit: true } ? " [implicit]" : string.Empty) + baseTag + writeTag + via;
         }
 
-        var lineResolver = new LineResolver();
         var builder = new StringBuilder();
         if (showCode)
         {
             var isTest = await TestCodeFilterAsync(cancellationToken).ConfigureAwait(false);
             int writers = writes.Count == 0 ? 0 : ordered.Count(u => writes.ContainsKey(u.Id) && !isTest(u));
             string writesNote = writers > 0 ? $"; {writers} outside tests change it and come first [writes]" : string.Empty;
-            builder.AppendLine($"{ordered.Count} usage(s) of {matches[0].Fqn}{implementationsNote}{contractsNote}{writesNote}; one row per member, with the first line that uses it:");
+            builder.AppendLine($"{ordered.Count} usage(s) of {matches[0].Fqn}{implementationsNote}{contractsNote}{writesNote}; one row per member, with every line that uses it and the code of the first:");
             var rows = ordered.OrderBy(u => writes.ContainsKey(u.Id) ? 0 : 1)
-                .Select(u => new UsageRow(u, (writes.GetValueOrDefault(u.Id) ?? firstReference.GetValueOrDefault(u.Id))?.Location, TagsOf(u)));
+                .Select(u => new UsageRow(u, writes.GetValueOrDefault(u.Id) ?? firstReference.GetValueOrDefault(u.Id), TagsOf(u)));
             await AppendUsageRowsAsync(builder, [.. rows], offset, context, cancellationToken).ConfigureAwait(false);
             page = [];
         }
@@ -819,7 +819,7 @@ public sealed partial class SlnmapQueries
         {
             firstReference.TryGetValue(user.Id, out var first);
             string location = first?.Location is { } reference
-                ? $"{reference.FilePath}:{lineResolver.LineOf(reference.FilePath, reference.SpanStart)}"
+                ? $"{reference.FilePath}:{LinesOf(first, lineResolver)}"
                 : user.FilePath is { } file
                     ? $"{file}:{lineResolver.LineOf(file, user.Span?.Start ?? 0)}"
                     : "(no source location)";

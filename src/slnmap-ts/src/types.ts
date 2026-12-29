@@ -133,6 +133,8 @@ export interface StructureEdge {
   file: string;
   line: number;
   spanStart: number;
+  /** Where the other references are, in document order. Since 0.10.0; absent when there is one. */
+  moreSpanStarts?: number[];
 }
 
 export interface StructureUnresolved {

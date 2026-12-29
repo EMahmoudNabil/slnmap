@@ -2,6 +2,20 @@
 
 All notable changes to Slnmap are documented here. Versions follow [SemVer](https://semver.org).
 
+## Unreleased
+
+The graph's schema is version 5: run `slnmap analyze`, `analyze-ts` and `link` once. Needs a new slnmap-ts for the frontend half.
+
+### Fixed
+
+- **A member that uses a symbol on several lines shows all of them**: `Details.cs:148,183,218 Handler.Handle`, in `find_usages`,
+  `impact_analysis` and `explain`. Until now the row had the first line only and did not say that there were more, while the answer
+  called itself complete. An agent that changed the callers from the list left the other calls of the same method as they were. In a
+  large private solution 18% of the caller rows hid at least one line.
+- `find_usages` with `context` shows the code around every one of those lines, and a member that both changes and reads a value says
+  which lines only read it: `:25,27 Orders.Close [writes] [reads at 23,26]`.
+- After an edit that removes one of the calls, the other ones keep their lines.
+
 ## 0.26.0
 
 Right answers at the first call, in half the time and with less text. Ships with slnmap-ts 0.9.0. No graph schema change, but two of the

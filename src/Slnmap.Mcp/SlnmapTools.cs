@@ -110,7 +110,7 @@ public static class SlnmapTools
     [McpMeta(AlwaysLoad, true)]
     [Description(
         "Where a symbol is used, in C# and in the frontend (components, hooks, functions, types, constants): " +
-        "every member that uses it, with file and line, 50 per call, with the exact total. Members that " +
+        "every member that uses it, with file and lines, 50 per call, with the exact total. Members that " +
         "change a property, field or DbSet come first, tagged [writes]. Callers that hold the interface or base member count too, tagged [via interface] or [via " +
         "base]. Other tags: [inherits], [implements], [implicit] (var, new() or an argument, the name is not written); " +
         "in React [renders], [uses-hook], [imports], [re-exports]. For a property, mapping sites that may " +

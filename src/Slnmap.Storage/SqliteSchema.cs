@@ -47,8 +47,14 @@ internal static class SqliteSchema
     /// locations on Inherits/Implements edges; a v3 graph has none of it, so the version forces
     /// the rebuild. Read paths tolerate a v3 database: no edge is implicit.
     /// </para>
+    /// <para>
+    /// v5: <c>edges.more_spans</c> — the offsets of the member's other references to the target, behind the first
+    /// one, as "120,344"; NULL for the common edge with one reference. Without it an answer names the first line
+    /// only and hides the rest. A v4 graph does not have them, so the version forces the rebuild. Read paths
+    /// tolerate a v4 database: every edge has its first reference only.
+    /// </para>
     /// </remarks>
-    public const int Version = 4;
+    public const int Version = 5;
 
     /// <summary>
     /// Schema per the E3 plan. <c>nodes.kind</c> / <c>edges.kind</c> store the enum member
@@ -78,6 +84,7 @@ internal static class SqliteSchema
             file       TEXT NULL,
             span_start INTEGER NULL,
             is_implicit INTEGER NULL,
+            more_spans TEXT NULL,
             PRIMARY KEY (source_id, target_id, kind)
         ) WITHOUT ROWID;
 

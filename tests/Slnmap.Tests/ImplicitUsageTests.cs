@@ -104,9 +104,9 @@ public sealed class SchemaV4Tests : IDisposable
     }
 
     [Fact]
-    public void SchemaVersion_Is4()
+    public void SchemaVersion_Is5()
     {
-        Assert.Equal(4, SqliteGraphStore.CurrentSchemaVersion);
+        Assert.Equal(5, SqliteGraphStore.CurrentSchemaVersion);
     }
 
     [Fact]

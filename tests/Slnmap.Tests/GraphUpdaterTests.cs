@@ -61,6 +61,35 @@ public sealed class GraphUpdaterTests(GraphUpdaterTests.Solution fixture) : ICla
     }
 
     [Fact]
+    public async Task SeveralCallsInOneMember_AreAllKept_AsTheyComeAndGo()
+    {
+        const string File = "FixtureLib/Added.cs";
+        async Task<string> LinesAsync()
+        {
+            var graph = await fixture.Store.LoadGraphAsync();
+            var area = Assert.Single(graph.Nodes, static n => n.Fqn == "Fixture.Lib.Circle.Area()");
+            var use = Assert.Single(graph.Nodes, static n => n.Name == "Use" && n.Fqn.StartsWith("Fixture.Lib.Added.", StringComparison.Ordinal));
+            var call = Assert.Single(graph.IncomingEdges(area.Id, RelationshipKind.Calls), e => e.SourceId == use.Id);
+            string text = fixture.Read(File);
+            Assert.All(call.Locations, l => Assert.StartsWith("Area()", text[l.SpanStart..], StringComparison.Ordinal));
+            return string.Join(',', call.Locations.Select(l => text[..l.SpanStart].Count(static c => c == '\n') + 1));
+        }
+
+        fixture.Edit(File, static _ => "namespace Fixture.Lib;\npublic class Added\n{\n    public double Use(Circle c) =>\n        c.Area()\n        + c.Area()\n        + 1\n        + c.Area();\n}\n");
+        await fixture.UpdateAndCompareAsync();
+        Assert.Equal("5,6,8", await LinesAsync());
+
+        // Only a later one changes: the edge and its first place are the same as before.
+        fixture.Edit(File, static t => t.Replace("+ 1\n        + c.Area()", "+ c.Area()", StringComparison.Ordinal));
+        await fixture.UpdateAndCompareAsync();
+        Assert.Equal("5,6,7", await LinesAsync());
+
+        fixture.Edit(File, static t => t.Replace("        c.Area()\n        + c.Area()", "        2\n        + 3", StringComparison.Ordinal));
+        await fixture.UpdateAndCompareAsync();
+        Assert.Equal("7", await LinesAsync());
+    }
+
+    [Fact]
     public async Task RemovedType_IsGoneForItsUsers_AndBackWhenItReturns()
     {
         fixture.Delete(Shapes);

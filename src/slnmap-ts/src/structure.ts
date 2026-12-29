@@ -3,7 +3,7 @@ import ts from 'typescript';
 import { extractDeclarations } from './declarations.js';
 import type { LoadedProgram } from './program.js';
 import { exportTakenOut } from './resolve.js';
-import { calleeName, isFunctionLike, unwrapInitializer } from './syntax.js';
+import { addPlace, calleeName, isFunctionLike, unwrapInitializer } from './syntax.js';
 import type {
   StructureEdge,
   StructureEdgeKind,
@@ -153,7 +153,8 @@ export function extractStructure(loaded: LoadedProgram): StructureSection {
     const key = `${kind}|${from}|${to}`;
     const start = node.getStart(sf);
     const kept = edges.get(key);
-    if (kept && kept.spanStart <= start) {
+    if (kept) {
+      addPlace(kept, start, sf);
       return;
     }
     edges.set(key, {

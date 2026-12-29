@@ -72,7 +72,7 @@ public sealed partial class SlnmapQueries
                 continue;
             }
 
-            string place = edge.Location is { } location ? $"{FileOfFrontend(user)}:{source.LineOf(location.FilePath, location.SpanStart)}" : user.Fqn;
+            string place = edge.Location is not null ? $"{FileOfFrontend(user)}:{LinesOf(edge, source)}" : user.Fqn;
             string inside = user.Kind == NodeKind.FrontendModule
                 ? string.Empty
                 : $"  (in {ShortName(user)}{(rows.Count < CallerRowCap ? await UsersAndPagesAsync(user, isTest, cancellationToken).ConfigureAwait(false) : string.Empty)})";

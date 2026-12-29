@@ -1,7 +1,7 @@
 import ts from 'typescript';
 import type { LoadedProgram } from './program.js';
 import { constInitializer, exportTakenOut, holdsModule, returnedExpressions, unwrap, type FunctionWithBody } from './resolve.js';
-import { calleeName, isFunctionLike, unwrapInitializer } from './syntax.js';
+import { addPlace, calleeName, isFunctionLike, unwrapInitializer } from './syntax.js';
 import type { StructureDeclaration, StructureDeclarationKind, StructureUse } from './types.js';
 
 /**
@@ -279,10 +279,11 @@ export function extractDeclarations(
     if (kept && !memberOnly) {
       delete kept.memberOnly;
     }
-    if (kept && kept.spanStart <= start) {
+    if (kept) {
+      addPlace(kept, start, sf);
       return;
     }
-    uses.set(key, { from, to, file: loaded.relativePath(sf.fileName), line: sf.getLineAndCharacterOfPosition(start).line + 1, spanStart: start, ...(memberOnly && (!kept || kept.memberOnly) ? { memberOnly } : {}) });
+    uses.set(key, { from, to, file: loaded.relativePath(sf.fileName), line: sf.getLineAndCharacterOfPosition(start).line + 1, spanStart: start, ...(memberOnly ? { memberOnly } : {}) });
   }
 
   /** The names a mention of a module-scope declaration can be written with here: its own ones and the imported ones. */
